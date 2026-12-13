@@ -2,32 +2,6 @@ import SQLite3
 import XCTest
 @testable import ScopyKit
 
-private actor ControlledSearchBuild {
-    private var arrived = false
-    private var released = false
-    private var arrivals: [CheckedContinuation<Void, Never>] = []
-    private var releaseWaiter: CheckedContinuation<Void, Never>?
-
-    func run() async {
-        arrived = true
-        arrivals.forEach { $0.resume() }
-        arrivals.removeAll()
-        if !released {
-            await withCheckedContinuation { releaseWaiter = $0 }
-        }
-    }
-
-    func waitUntilRunning() async {
-        if !arrived { await withCheckedContinuation { arrivals.append($0) } }
-    }
-
-    func release() {
-        released = true
-        releaseWaiter?.resume()
-        releaseWaiter = nil
-    }
-}
-
 /// SearchEngineImpl modes, paging, index lifetimes and SQL paths on real storage. Exact search
 /// against an independent oracle lives in SearchDifferentialOracleTests.
 @MainActor
@@ -1837,30 +1811,30 @@ final class SearchIndexLifetimeTests: XCTestCase {
         let engine = SearchEngineImpl(dbPath: path, commitJournal: repository.commitJournal)
         try await engine.open()
 
-        let retired = ControlledSearchBuild()
+        let retired = TestGate()
         let retiredCancelled = expectation(description: "The first build was cancelled")
         let retiredTask = Task.detached {
             await withTaskCancellationHandler {
-                await retired.run()
+                await retired.wait()
             } onCancel: {
                 retiredCancelled.fulfill()
             }
         }
-        await retired.waitUntilRunning()
+        await retired.waitForEntry()
         await engine.debugInstallPendingShortQueryIndexBuild(retiredTask)
         await engine.invalidateCache()
         await fulfillment(of: [retiredCancelled], timeout: 2)
 
-        let active = ControlledSearchBuild()
+        let active = TestGate()
         let closeEntered = expectation(description: "Close cancelled the current build")
         let activeTask = Task.detached {
             await withTaskCancellationHandler {
-                await active.run()
+                await active.wait()
             } onCancel: {
                 closeEntered.fulfill()
             }
         }
-        await active.waitUntilRunning()
+        await active.waitForEntry()
         await engine.debugInstallPendingShortQueryIndexBuild(activeTask)
         let returned = expectation(description: "Close returned before the retired worker finished")
         returned.isInverted = true
@@ -1880,11 +1854,11 @@ final class SearchIndexLifetimeTests: XCTestCase {
             await engine.close()
             secondReturned.fulfill()
         }
-        await active.release()
+        active.open()
         await activeTask.value
         // The active worker ended, but the earlier invalidation still owns real unfinished work.
         await fulfillment(of: [returned, secondReturned], timeout: 0.05)
-        await retired.release()
+        retired.open()
         await closeTask.value
         await secondClose.value
         try await engine.open()

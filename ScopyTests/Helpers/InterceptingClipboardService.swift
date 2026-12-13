@@ -19,27 +19,6 @@ final class InterceptingClipboardService: ClipboardServiceProtocol {
         var errorDescription: String? { "Injected test failure" }
     }
 
-    /// Holds suspended calls until the test opens it; `entered` counts the calls that reached it.
-    @MainActor
-    final class Gate {
-        private(set) var entered = 0
-        private var isOpen = false
-        private var continuations: [CheckedContinuation<Void, Never>] = []
-
-        func wait() async {
-            entered += 1
-            guard !isOpen else { return }
-            await withCheckedContinuation { continuations.append($0) }
-        }
-
-        func open() {
-            isOpen = true
-            let waiting = continuations
-            continuations.removeAll()
-            waiting.forEach { $0.resume() }
-        }
-    }
-
     let base: ClipboardServiceProtocol
 
     var onStart: Around<Void, Void>?

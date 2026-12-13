@@ -6,22 +6,6 @@ import XCTest
 @testable import Scopy
 @testable import ScopyKit
 
-private actor PreviewWorkerGate {
-    private var continuation: CheckedContinuation<Void, Never>?
-
-    func wait(started: XCTestExpectation) async {
-        await withCheckedContinuation { continuation in
-            self.continuation = continuation
-            started.fulfill()
-        }
-    }
-
-    func release() {
-        continuation?.resume()
-        continuation = nil
-    }
-}
-
 private final class RenderProbe: @unchecked Sendable {
     private let lock = NSLock()
     private var rendered = false
@@ -86,26 +70,25 @@ final class HoverPreviewTests: XCTestCase {
 
     func testCancelledPreviewWorkerKeepsItsPermitUntilWorkReturns() async {
         let pool = AsyncPermitPool(limit: 1, maxPending: 1)
-        let started = expectation(description: "worker started")
         let cancelled = expectation(description: "worker received cancellation")
-        let gate = PreviewWorkerGate()
+        let gate = TestGate()
         let task = Task {
             await HistoryHoverPreviewPipeline.runBudgetedDetached(using: pool, priority: .utility) {
                 await withTaskCancellationHandler {
-                    await gate.wait(started: started)
+                    await gate.wait()
                     return 42
                 } onCancel: {
                     cancelled.fulfill()
                 }
             }
         }
-        await fulfillment(of: [started], timeout: 1)
+        await gate.waitForEntry()
         task.cancel()
         await fulfillment(of: [cancelled], timeout: 1)
 
         let occupied = await pool.snapshot()
         XCTAssertEqual(occupied.activeCount, 1, "Cancellation must not release a running decoder's permit")
-        await gate.release()
+        gate.open()
         let result = await task.value
         XCTAssertNil(result, "A cancelled worker must not deliver a late result")
         let finished = await pool.snapshot()

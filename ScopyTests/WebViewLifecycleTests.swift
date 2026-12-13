@@ -262,7 +262,7 @@ final class WebViewLifecycleTests: XCTestCase {
         let png = try Data(contentsOf: URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent().deletingLastPathComponent()
             .appendingPathComponent("ScopyTests/Fixtures/Markdown/Assets/chatgpt-rich/favicon-hsbc-hk-32.png"))
-        let icon = InterceptingClipboardService.Gate()
+        let icon = TestGate()
         defer { icon.open() }
         let handler = SourceIconSchemeHandler(load: { _ in
             await icon.wait()

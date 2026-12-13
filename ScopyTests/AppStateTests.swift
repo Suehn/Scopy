@@ -219,7 +219,7 @@ final class AppStateTests: XCTestCase {
 
         await state.start()
 
-        await assertEventually(timeout: 2.0, pollInterval: 0.01, {
+        await waitForCondition(timeout: 2.0, pollInterval: 0.01, {
             state.startupPhase == .running && state.historyViewModel.items.count == 3
         }, message: "Retry should recover startup and load history")
 
@@ -272,7 +272,7 @@ final class AppStateTests: XCTestCase {
         settings.hotkeyModifiers += 1
         _ = try await stack.client.updateSettings(SettingsPatch.from(baseline: current, draft: settings))
 
-        await assertEventually(timeout: 2.0, pollInterval: 0.01, {
+        await waitForCondition(timeout: 2.0, pollInterval: 0.01, {
             hotkeyApplied
         }, message: "Hotkey handler should be called on settingsChanged")
 
@@ -293,7 +293,7 @@ final class AppStateTests: XCTestCase {
         settings.thumbnailHeight = current.thumbnailHeight + 8
         _ = try await stack.client.updateSettings(SettingsPatch.from(baseline: current, draft: settings))
 
-        await assertEventually(timeout: 2.0, pollInterval: 0.01, {
+        await waitForCondition(timeout: 2.0, pollInterval: 0.01, {
             stack.client.historyPageCursors.count > pageReadsAfterStart
         }, message: "thumbnail settings changes should reload history so thumbnail paths are refreshed")
         XCTAssertEqual(state.historyViewModel.items.count, 3)
@@ -316,7 +316,7 @@ final class AppStateTests: XCTestCase {
             expectedContentHash: target.contentHash,
             thumbnailPath: thumbnailPath
         ))
-        await assertEventually(timeout: 1.0, pollInterval: 0.01, {
+        await waitForCondition(timeout: 1.0, pollInterval: 0.01, {
             state.historyViewModel.items.first(where: { $0.id == target.id })?.thumbnailPath == thumbnailPath
         }, message: "Thumbnail path should be updated in place")
 
@@ -337,7 +337,7 @@ final class AppStateTests: XCTestCase {
             expectedContentHash: target.contentHash,
             thumbnailPath: validPath
         ))
-        await assertEventually(timeout: 1.0, pollInterval: 0.01, {
+        await waitForCondition(timeout: 1.0, pollInterval: 0.01, {
             state.historyViewModel.items.first(where: { $0.id == target.id })?.thumbnailPath == validPath
         }, message: "Current thumbnail should be applied")
 
@@ -350,7 +350,7 @@ final class AppStateTests: XCTestCase {
         // The real pin commit follows the injected event in the stream: once pinning is visible,
         // the stale thumbnail event ahead of it has also been handled.
         try await stack.client.pin(itemID: target.id)
-        await assertEventually(timeout: 2.0, pollInterval: 0.01, {
+        await waitForCondition(timeout: 2.0, pollInterval: 0.01, {
             state.historyViewModel.items.first(where: { $0.id == target.id })?.isPinned == true
         }, message: "Sentinel event should be processed")
 
@@ -369,7 +369,7 @@ final class AppStateTests: XCTestCase {
             storageRef: target.storageRef, useCount: target.useCount
         )
         stack.client.inject(try await stack.syntheticCommit(.itemsChanged([replacement], kind: .content)))
-        await assertEventually(timeout: 1.0, pollInterval: 0.01, {
+        await waitForCondition(timeout: 1.0, pollInterval: 0.01, {
             state.historyViewModel.items.first(where: { $0.id == target.id })?.contentHash == replacement.contentHash
         }, message: "Replacement content should be applied")
         XCTAssertNil(

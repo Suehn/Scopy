@@ -186,7 +186,7 @@ final class ClipboardMonitorTests: XCTestCase {
 
         await monitor.checkClipboard()
         await monitor.checkClipboard()
-        await assertEventually(timeout: 2.0, pollInterval: 0.01, {
+        await waitForCondition(timeout: 2.0, pollInterval: 0.01, {
             !log.items.isEmpty
         }, message: "The replacement copy should be captured on the next poll")
         XCTAssertEqual(log.items.map(\.type), [.text])
@@ -1166,7 +1166,7 @@ final class ClipboardMonitorTests: XCTestCase {
         monitor.setPollingInterval(0.2)
 
         await fulfillment(of: [expectation], timeout: 5.0)
-        await assertEventually(timeout: 2.0, pollInterval: 0.05, {
+        await waitForCondition(timeout: 2.0, pollInterval: 0.05, {
             self.pendingEnvelopeCount() == 0
         }, message: "Ingest envelopes should be acknowledged after delivery")
     }
@@ -1188,7 +1188,7 @@ final class ClipboardMonitorTests: XCTestCase {
         pasteboard.clearContents()
         pasteboard.setData(tiffData, forType: .tiff)
 
-        await assertEventually(timeout: 5.0, pollInterval: 0.05, {
+        await waitForCondition(timeout: 5.0, pollInterval: 0.05, {
             self.pendingEnvelopeCount() > 0
         }, message: "Pending envelope should be persisted before restart")
         monitor.stopMonitoring()
@@ -1209,7 +1209,7 @@ final class ClipboardMonitorTests: XCTestCase {
         monitor.startMonitoring()
 
         await fulfillment(of: [expectation], timeout: 5.0)
-        await assertEventually(timeout: 2.0, pollInterval: 0.05, {
+        await waitForCondition(timeout: 2.0, pollInterval: 0.05, {
             self.pendingEnvelopeCount() == 0
         }, message: "Replayed ingest envelope should be acknowledged after storage")
     }
@@ -1247,7 +1247,7 @@ final class ClipboardMonitorTests: XCTestCase {
         pasteboard.setData(tiffData, forType: .tiff)
 
         await fulfillment(of: [expectation], timeout: 5.0)
-        await assertEventually(timeout: 2.0, pollInterval: 0.05, {
+        await waitForCondition(timeout: 2.0, pollInterval: 0.05, {
             self.pendingEnvelopeCount() == 0
         }, message: "Envelope should be acknowledged after validation")
     }
@@ -1262,7 +1262,7 @@ final class ClipboardMonitorTests: XCTestCase {
         pasteboard.setString("after missing payload", forType: .string)
         await monitor.checkClipboard()
 
-        await assertEventually(timeout: 2.0, pollInterval: 0.01, {
+        await waitForCondition(timeout: 2.0, pollInterval: 0.01, {
             log.items.count == 1
         }, message: "A payload that no longer exists must not block later captures")
         XCTAssertEqual(log.items.map(\.plainText), ["after missing payload"])
@@ -1284,7 +1284,7 @@ final class ClipboardMonitorTests: XCTestCase {
         pasteboard.setString("after quarantine", forType: .string)
         await monitor.checkClipboard()
 
-        await assertEventually(timeout: 2.0, pollInterval: 0.01, {
+        await waitForCondition(timeout: 2.0, pollInterval: 0.01, {
             log.items.count == 1
         }, message: "A malformed envelope should not permanently block later captures")
         XCTAssertEqual(log.items.map(\.plainText), ["after quarantine"])
@@ -1350,7 +1350,7 @@ final class ClipboardMonitorTests: XCTestCase {
         pasteboard.setString("small", forType: .string)
         await monitor.checkClipboard()
 
-        await assertEventually(timeout: 3.0, pollInterval: 0.05, {
+        await waitForCondition(timeout: 3.0, pollInterval: 0.05, {
             log.items.count == 2
         }, message: "Both captures should be delivered")
         XCTAssertEqual(log.items.map(\.sizeBytes), [large.utf8.count, "small".utf8.count])

@@ -11,7 +11,6 @@ import XCTest
 /// text, a bulk commit) are synthesized over rows that really changed.
 @MainActor
 final class HistoryViewModelRegressionTests: XCTestCase {
-    typealias Gate = InterceptingClipboardService.Gate
 
     // MARK: - Undo and deletion
 
@@ -34,7 +33,7 @@ final class HistoryViewModelRegressionTests: XCTestCase {
         let liveAfterDelete = try await isLive(stack, target.id)
         XCTAssertFalse(liveAfterDelete, "The backend delete is committed at once")
 
-        await waitUntil(timeout: 2.0) { viewModel.undoableDeletionID == nil }
+        await waitForCondition(timeout: 2.0) { viewModel.undoableDeletionID == nil }
         XCTAssertNil(viewModel.undoableDeletionID, "The Undo offer ends with its window")
         await viewModel.handleEvent(try await stack.nextHistoryEvent())
         XCTAssertEqual(viewModel.totalCount, 2)
@@ -141,7 +140,7 @@ final class HistoryViewModelRegressionTests: XCTestCase {
         for searches in [false, true] {
             let stack = try await makeStack { _ = try await $0.insertItems(4) }
             let viewModel = makeViewModel(stack)
-            let firstDelete = Gate()
+            let firstDelete = TestGate()
             var deletes = 0
             var restored: [UUID] = []
             stack.client.onDelete = { _, proceed in
@@ -158,18 +157,18 @@ final class HistoryViewModelRegressionTests: XCTestCase {
                 viewModel.searchQuery = "item"
                 viewModel.searchMode = .exact
                 viewModel.search()
-                await waitUntil(timeout: 2.0) { !viewModel.isLoading && !stack.client.searchRequests.isEmpty }
+                await waitForCondition(timeout: 2.0) { !viewModel.isLoading && !stack.client.searchRequests.isEmpty }
             }
             let (first, second, third, fourth) = (viewModel.items[0], viewModel.items[1], viewModel.items[2], viewModel.items[3])
 
             let firstTask = Task { await viewModel.delete(first) }
-            await waitUntil(timeout: 1.0) { firstDelete.entered == 1 }
+            await firstDelete.waitForEntry()
             await viewModel.delete(second)
             XCTAssertEqual(viewModel.undoableDeletionID, second.id)
             firstDelete.open()
             await firstTask.value
             XCTAssertEqual(viewModel.undoableDeletionID, second.id, "The resumed older delete keeps its hands off the slot")
-            await waitUntil(timeout: 1.0) { !viewModel.isLoading }
+            await waitForCondition(timeout: 1.0) { !viewModel.isLoading }
 
             await viewModel.undoPendingDeletion()
             if searches { await waitForSearchToFinish(in: viewModel) }
@@ -192,13 +191,13 @@ final class HistoryViewModelRegressionTests: XCTestCase {
                 viewModel.searchQuery = "item"
                 viewModel.searchMode = .exact
                 viewModel.search()
-                await waitUntil(timeout: 2.0) { !viewModel.isLoading && !stack.client.searchRequests.isEmpty }
+                await waitForCondition(timeout: 2.0) { !viewModel.isLoading && !stack.client.searchRequests.isEmpty }
             }
 
             await viewModel.delete(viewModel.items[0])
             await viewModel.delete(viewModel.items[0])
             await viewModel.handleEvent(try await stack.nextHistoryEvent())
-            await waitUntil(timeout: 2.0) { !viewModel.isLoading }
+            await waitForCondition(timeout: 2.0) { !viewModel.isLoading }
             await viewModel.loadMore()
 
             XCTAssertEqual(viewModel.items.map(\.id), Array(all.dropFirst(2)), "No duplicate and no gap")
@@ -257,7 +256,7 @@ final class HistoryViewModelRegressionTests: XCTestCase {
         let items = try await stack.insertItems(4).map(\.id)
         try await stack.start()
         let viewModel = makeViewModel(stack)
-        let firstDelete = Gate()
+        let firstDelete = TestGate()
         var deletes = 0
         stack.client.onDelete = { _, proceed in
             deletes += 1
@@ -268,7 +267,7 @@ final class HistoryViewModelRegressionTests: XCTestCase {
         viewModel.selectedID = items[0]
 
         let first = Task { await viewModel.deleteSelectedItem() }
-        await waitUntil(timeout: 1.0) { firstDelete.entered == 1 }
+        await firstDelete.waitForEntry()
         XCTAssertEqual(viewModel.selectedID, items[1], "The selection moves before the delete suspends")
 
         await viewModel.deleteSelectedItem()
@@ -389,7 +388,7 @@ final class HistoryViewModelRegressionTests: XCTestCase {
         XCTAssertEqual(viewModel.pinnedItems.map(\.id), Array(items.prefix(30)))
         XCTAssertEqual(viewModel.unpinnedItems.count, HistoryViewModel.initialPageSize)
         XCTAssertEqual(viewModel.loadedCount, 80)
-        await waitUntil(timeout: 2.0) { settings.storageStats.itemCount == 120 }
+        await waitForCondition(timeout: 2.0) { settings.storageStats.itemCount == 120 }
         XCTAssertEqual(settings.storageStats.itemCount, 120)
         XCTAssertTrue(viewModel.canLoadMore)
         await viewModel.loadMore()
@@ -533,12 +532,12 @@ final class HistoryViewModelRegressionTests: XCTestCase {
         model.scrollDidStart()
         model.rowDidAppear(itemID: trigger.id)
         model.scrollDidEnd()
-        await waitUntil(timeout: 3) { !model.isLoading && model.loadedCount == 120 }
+        await waitForCondition(timeout: 3) { !model.isLoading && model.loadedCount == 120 }
         XCTAssertEqual(stack.client.searchRequests.map(\.offset), [0, HistoryViewModel.initialPageSize])
         try await search(model, stack, "item")
         model.selectedID = model.items[9].id
         model.highlightNext()
-        await waitUntil(timeout: 3) { !model.isLoading && model.loadedCount == 120 }
+        await waitForCondition(timeout: 3) { !model.isLoading && model.loadedCount == 120 }
         XCTAssertEqual(stack.client.searchRequests.last?.offset, HistoryViewModel.initialPageSize)
         XCTAssertEqual(model.selectedID, trigger.id)
     }
@@ -566,12 +565,12 @@ final class HistoryViewModelRegressionTests: XCTestCase {
         model.rowLiveState.register(row) { state in
             if let context = state.evidence { delivered.append(context) }
         }
-        await waitUntil(timeout: 3) { delivered.count == 1 }
+        await waitForCondition(timeout: 3) { delivered.count == 1 }
         XCTAssertEqual(delivered, [expected])
         try await search(model, stack, "beta")
         let note = try await stack.client.base.search(query: SearchRequest(query: "beta", mode: .exact))
         let expectedNote = try XCTUnwrap(note.hits.first?.matchContext)
-        await waitUntil(timeout: 3) { delivered.last == expectedNote }
+        await waitForCondition(timeout: 3) { delivered.last == expectedNote }
         XCTAssertEqual(delivered, [expected, expectedNote])
         XCTAssertEqual(model.searchMatchContext(for: id), expectedNote)
         model.rowLiveState.unregister(row)
@@ -588,7 +587,7 @@ final class HistoryViewModelRegressionTests: XCTestCase {
     func testConcurrentLoadMoreCallsShareTheInFlightRequest() async throws {
         let stack = try await makeStack { _ = try await $0.insertItems(700) }
         let viewModel = makeViewModel(stack)
-        let paging = Gate()
+        let paging = TestGate()
         stack.client.onFetchHistoryPage = { cursor, proceed in
             if cursor != nil { await paging.wait() }
             return try await proceed()
@@ -597,7 +596,7 @@ final class HistoryViewModelRegressionTests: XCTestCase {
         await viewModel.load()
 
         let first = Task { await viewModel.loadMore() }
-        await waitUntil(timeout: 1.0) { paging.entered == 1 }
+        await paging.waitForEntry()
 
         let secondStarted = expectation(description: "Second load-more call started")
         let second = Task {
@@ -652,7 +651,7 @@ final class HistoryViewModelRegressionTests: XCTestCase {
 
     func testSlowDetailedStorageStatsDoesNotBlockFirstScreenLoad() async throws {
         let stack = try await makeStack { _ = try await $0.insertItems(3) }
-        let detailedStats = Gate()
+        let detailedStats = TestGate()
         stack.client.onDetailedStorageStats = { _, proceed in
             await detailedStats.wait()
             return try await proceed()
@@ -671,7 +670,7 @@ final class HistoryViewModelRegressionTests: XCTestCase {
         }
 
         await fulfillment(of: [loadReturned], timeout: 2.0)
-        await waitUntil(timeout: 2.0) { detailedStats.entered == 1 }
+        await detailedStats.waitForEntry()
         XCTAssertEqual(detailedStats.entered, 1, "Detailed storage stats started")
         XCTAssertEqual(viewModel.items.count, 3)
         XCTAssertFalse(viewModel.isLoading)
@@ -918,7 +917,7 @@ final class HistoryViewModelRegressionTests: XCTestCase {
         viewModel.searchMode = .exact
         viewModel.searchQuery = "needle"
         viewModel.search()
-        await waitUntil(timeout: 5) { viewModel.items.count == 2 && !viewModel.isLoading }
+        await waitForCondition(timeout: 5) { viewModel.items.count == 2 && !viewModel.isLoading }
         let target = try XCTUnwrap(viewModel.items.first { $0.plainText == "needle alpha" })
         let kept = try XCTUnwrap(viewModel.items.first { $0.plainText == "needle beta" })
         // Warm the in-memory indexes so the deletion must reach them through the commit journal.
@@ -928,7 +927,7 @@ final class HistoryViewModelRegressionTests: XCTestCase {
         }
 
         await viewModel.delete(target)
-        await waitUntil(timeout: 5) { viewModel.items.map(\.id) == [kept.id] && !viewModel.isLoading }
+        await waitForCondition(timeout: 5) { viewModel.items.map(\.id) == [kept.id] && !viewModel.isLoading }
         XCTAssertEqual(viewModel.items.map(\.id), [kept.id])
         for request in Self.searchesForAlpha {
             let page = try await service.search(query: request)
@@ -939,13 +938,13 @@ final class HistoryViewModelRegressionTests: XCTestCase {
 
         viewModel.searchQuery = "gamma"
         viewModel.search()
-        await waitUntil(timeout: 5) { viewModel.items.count == 1 && !viewModel.isLoading }
+        await waitForCondition(timeout: 5) { viewModel.items.count == 1 && !viewModel.isLoading }
         await viewModel.undoPendingDeletion()
-        await waitUntil(timeout: 5) { !viewModel.isLoading }
+        await waitForCondition(timeout: 5) { !viewModel.isLoading }
         XCTAssertEqual(viewModel.items.map(\.plainText), ["other gamma"], "The restored row does not match the query on screen")
         viewModel.searchQuery = "alpha"
         viewModel.search()
-        await waitUntil(timeout: 5) { viewModel.items.map(\.id) == [target.id] && !viewModel.isLoading }
+        await waitForCondition(timeout: 5) { viewModel.items.map(\.id) == [target.id] && !viewModel.isLoading }
         XCTAssertEqual(viewModel.items.map(\.id), [target.id], "The restored row is searchable again")
         for request in Self.searchesForAlpha {
             let page = try await service.search(query: request)
@@ -999,7 +998,7 @@ final class HistoryViewModelRegressionTests: XCTestCase {
 
         try await service.pin(itemID: original[200].id)
         _ = try await service.delete(itemID: original[3].id)
-        await waitUntil(timeout: 2) { commits.count == 2 }
+        await waitForCondition(timeout: 2) { commits.count == 2 }
         await viewModel.loadMore()
         for commit in commits { await viewModel.handleEvent(.history(commit)) }
         await viewModel.handleEvent(.history(commits[0]))
@@ -1008,18 +1007,18 @@ final class HistoryViewModelRegressionTests: XCTestCase {
 
         // Pause a real, already-read page before its single UI commit. Newer events
         // must win even when the returned cursor and rows predate both writes.
-        let gate = Gate()
+        let gate = TestGate()
         client.onFetchHistoryPage = { _, proceed in
             let page = try await proceed()
             await gate.wait()
             return page
         }
         let pagination = Task { await viewModel.loadMore() }
-        await waitUntil(timeout: 2) { gate.entered == 1 }
+        await gate.waitForEntry()
         XCTAssertEqual(gate.entered, 1)
         try await service.pin(itemID: original[690].id)
         _ = try await service.delete(itemID: original[600].id)
-        await waitUntil(timeout: 2) { commits.count == 4 }
+        await waitForCondition(timeout: 2) { commits.count == 4 }
         for commit in commits.dropFirst(2) { await viewModel.handleEvent(.history(commit)) }
         gate.open()
         await pagination.value
@@ -1093,7 +1092,7 @@ final class HistoryViewModelRegressionTests: XCTestCase {
         let other = try await stack.insert("other", lastUsedAt: Date().addingTimeInterval(-2))
         let match = try await stack.insert("needle match", lastUsedAt: Date().addingTimeInterval(-1))
         try await stack.start()
-        let refine = Gate()
+        let refine = TestGate()
         stack.client.onSearch = { request, proceed in
             guard request.forceFullFuzzy else { return try await proceed() }
             await refine.wait()
@@ -1107,7 +1106,7 @@ final class HistoryViewModelRegressionTests: XCTestCase {
         viewModel.searchMode = .fuzzy
         viewModel.searchQuery = "ndlmtch"
         viewModel.search()
-        await waitUntil(timeout: 5) { refine.entered == 1 }
+        await refine.waitForEntry()
         let staged = try await stack.client.base.search(query: SearchRequest(query: "ndlmtch", mode: .fuzzy))
         XCTAssertEqual(staged.coverage, .stagedRefine)
         XCTAssertTrue(staged.hits.isEmpty, "The real prefilter found nothing")
@@ -1125,7 +1124,7 @@ final class HistoryViewModelRegressionTests: XCTestCase {
         XCTAssertEqual(viewModel.searchCoverage, .incomplete)
         stack.client.onSearch = nil
         viewModel.search()
-        await waitUntil(timeout: 5) { viewModel.searchCoverage == .complete && !viewModel.isLoading }
+        await waitForCondition(timeout: 5) { viewModel.searchCoverage == .complete && !viewModel.isLoading }
         XCTAssertEqual(viewModel.items.map(\.id), [match.id])
         XCTAssertEqual(viewModel.projectionGeneration, revision + 1, "The refine replaces the rows once")
         XCTAssertEqual(viewModel.searchCoverage, .complete)
@@ -1192,7 +1191,7 @@ final class HistoryViewModelRegressionTests: XCTestCase {
         XCTAssertEqual(viewModel.loadedCount, pageDepth)
 
         // The refresh for a capture is held in flight; a page requested meanwhile waits for it.
-        let refresh = Gate()
+        let refresh = TestGate()
         var holdsNextSearch = true
         stack.client.onSearch = { _, proceed in
             if holdsNextSearch {
@@ -1203,7 +1202,7 @@ final class HistoryViewModelRegressionTests: XCTestCase {
         }
         let captured = try await stack.capture("needle")
         let refreshing = Task { await viewModel.handleEvent(try await stack.nextHistoryEvent()) }
-        await waitUntil(timeout: 5) { refresh.entered == 1 }
+        await refresh.waitForEntry()
         let requestCount = stack.client.searchRequests.count
         let paging = Task { await viewModel.loadMore() }
         await Task.yield() // the main-actor task runs up to its wait on the paging slot
@@ -1264,7 +1263,7 @@ final class HistoryViewModelRegressionTests: XCTestCase {
             _ = try await self.insertHeavyFiller($0)
             _ = try await $0.insert("needle original")
         }
-        let refine = Gate()
+        let refine = TestGate()
         stack.client.onSearch = { request, proceed in
             guard request.forceFullFuzzy else { return try await proceed() }
             await refine.wait()
@@ -1276,7 +1275,7 @@ final class HistoryViewModelRegressionTests: XCTestCase {
         viewModel.searchMode = .fuzzy
         viewModel.searchQuery = "needle"
         viewModel.search()
-        await waitUntil(timeout: 5) { refine.entered == 1 }
+        await refine.waitForEntry()
         XCTAssertEqual(viewModel.searchCoverage, .stagedRefine)
 
         stack.client.onSearch = { _, _ in throw InterceptingClipboardService.InjectedFailure() }
@@ -1300,7 +1299,7 @@ final class HistoryViewModelRegressionTests: XCTestCase {
             _ = try await self.insertHeavyFiller($0)
             _ = try await $0.insertItems(60, prefix: "needle")
         }
-        let refine = Gate()
+        let refine = TestGate()
         stack.client.onSearch = { request, proceed in
             guard request.forceFullFuzzy else { return try await proceed() }
             await refine.wait()
@@ -1312,7 +1311,7 @@ final class HistoryViewModelRegressionTests: XCTestCase {
         viewModel.searchMode = .fuzzy
         viewModel.searchQuery = "needle"
         viewModel.search()
-        await waitUntil(timeout: 5) { refine.entered == 1 }
+        await refine.waitForEntry()
         XCTAssertTrue(viewModel.searchCoverage.isStagedRefine)
         let selected = try XCTUnwrap(viewModel.items.first).id
         viewModel.selectedID = selected
@@ -1341,7 +1340,7 @@ final class HistoryViewModelRegressionTests: XCTestCase {
         stack.client.onSearch = nil
         viewModel.search()
         // Loading ends with the staged page; the refine lands after it.
-        await waitUntil(timeout: 5) { viewModel.searchCoverage == .complete }
+        await waitForCondition(timeout: 5) { viewModel.searchCoverage == .complete }
 
         XCTAssertEqual(viewModel.searchCoverage, .complete)
         XCTAssertTrue(stack.client.searchRequests.last?.forceFullFuzzy == true)
@@ -1488,7 +1487,7 @@ final class HistoryViewModelRegressionTests: XCTestCase {
                 _ = try await self.insertHeavyFiller($0)
                 _ = try await $0.insertItems(Self.firstTwoPages + 25, prefix: "needle")
             }
-            let refine = Gate()
+            let refine = TestGate()
             stack.client.onSearch = { request, proceed in
                 if request.forceFullFuzzy { await refine.wait() }
                 return try await proceed()
@@ -1497,7 +1496,7 @@ final class HistoryViewModelRegressionTests: XCTestCase {
             viewModel.searchMode = mode
             viewModel.searchQuery = "needle"
             viewModel.search()
-            await waitUntil(timeout: 5) { refine.entered == 1 }
+            await refine.waitForEntry()
             XCTAssertEqual(viewModel.searchCoverage, .stagedRefine, "\(mode)")
             let refined = expectation(description: "Full ranking published for \(mode)")
             withObservationTracking {
@@ -1590,7 +1589,7 @@ final class HistoryViewModelRegressionTests: XCTestCase {
             _ = try await $0.insertItems(49, prefix: "needle")
             _ = try await $0.insert("needle " + String(repeating: "long ", count: 2500))
         }
-        let refine = Gate()
+        let refine = TestGate()
         stack.client.onSearch = { request, proceed in
             if request.forceFullFuzzy { await refine.wait() }
             return try await proceed()
@@ -1600,7 +1599,7 @@ final class HistoryViewModelRegressionTests: XCTestCase {
         viewModel.searchMode = .fuzzy
         viewModel.searchQuery = "needle"
         viewModel.search()
-        await waitUntil(timeout: 5) { refine.entered == 1 && !viewModel.isLoading }
+        await waitForCondition(timeout: 5) { refine.entered == 1 && !viewModel.isLoading }
         XCTAssertEqual(viewModel.searchCoverage, .stagedRefine)
         XCTAssertEqual(viewModel.items.count, 50)
         // Resolve the long, visible row before the full ranking arrives. Its evidence
@@ -1609,7 +1608,7 @@ final class HistoryViewModelRegressionTests: XCTestCase {
         let token = HistoryRowLiveStateFanout.RegistrationToken(itemID: long.id)
         viewModel.rowLiveState.register(token) { _ in }
         defer { viewModel.rowLiveState.unregister(token) }
-        await waitUntil(timeout: 2) { viewModel.searchMatchContext(for: long.id) != nil }
+        await waitForCondition(timeout: 2) { viewModel.searchMatchContext(for: long.id) != nil }
         XCTAssertNotNil(viewModel.searchMatchContext(for: long.id))
         let revision = viewModel.projectionGeneration
         let refined = expectation(description: "Refine completes")
@@ -1757,7 +1756,7 @@ final class HistoryViewModelRegressionTests: XCTestCase {
         viewModel.searchMode = mode
         viewModel.searchQuery = query
         viewModel.search()
-        await waitUntil(timeout: 5) { stack.client.searchRequests.count > requests && !viewModel.isLoading }
+        await waitForCondition(timeout: 5) { stack.client.searchRequests.count > requests && !viewModel.isLoading }
         XCTAssertFalse(viewModel.isLoading, "Search for \(query) finished")
     }
 
@@ -1800,19 +1799,12 @@ final class HistoryViewModelRegressionTests: XCTestCase {
     }
 
     private func waitForSearchToFinish(in viewModel: HistoryViewModel) async {
-        await waitUntil(timeout: 5) { !viewModel.isLoading }
+        await waitForCondition(timeout: 5) { !viewModel.isLoading }
         XCTAssertFalse(viewModel.isLoading)
     }
 
     /// The rows loaded after the first page and one load-more page.
     private static let firstTwoPages = HistoryViewModel.initialPageSize + HistoryViewModel.loadMorePageSize
-
-    private func waitUntil(timeout: TimeInterval, _ condition: () -> Bool) async {
-        let deadline = Date().addingTimeInterval(timeout)
-        while !condition(), Date() < deadline {
-            try? await Task.sleep(nanoseconds: 10_000_000)
-        }
-    }
 
     private func waitForNextItemsRevision(in viewModel: HistoryViewModel) async {
         let changed = expectation(description: "History projection changed")

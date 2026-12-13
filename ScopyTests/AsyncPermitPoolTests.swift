@@ -2,110 +2,26 @@ import XCTest
 
 @testable import ScopyKit
 
-private actor BoolBox {
-    private var value = false
-
-    func setTrue() {
-        value = true
-    }
-
-    func get() -> Bool {
-        value
-    }
-}
-
-private actor PermitGrantGate {
-    private var didPause = false
-    private var pauseWaiters: [CheckedContinuation<Void, Never>] = []
-    private var releaseWaiter: CheckedContinuation<Void, Never>?
-
-    func pause() async {
-        didPause = true
-        let waiters = pauseWaiters
-        pauseWaiters.removeAll()
-        for waiter in waiters {
-            waiter.resume()
-        }
-        await withCheckedContinuation { continuation in
-            releaseWaiter = continuation
-        }
-    }
-
-    func waitUntilPaused() async {
-        if didPause { return }
-        await withCheckedContinuation { continuation in
-            pauseWaiters.append(continuation)
-        }
-    }
-
-    func release() {
-        releaseWaiter?.resume()
-        releaseWaiter = nil
-    }
-}
-
+@MainActor
 final class AsyncPermitPoolTests: XCTestCase {
-    func testReleaseUnblocksNextWaiter() async throws {
-        let pool = AsyncPermitPool(limit: 1)
-        let didAcquireSecond = BoolBox()
-
-        let firstAcquire = await pool.acquire()
-        XCTAssertTrue(firstAcquire)
-
-        let waiter = Task {
-            let granted = await pool.acquire()
-            if granted {
-                await didAcquireSecond.setTrue()
-            }
-            return granted
-        }
-
-        try await Task.sleep(nanoseconds: 50_000_000)
-        let acquiredBeforeRelease = await didAcquireSecond.get()
-        XCTAssertFalse(acquiredBeforeRelease)
-
-        await pool.release()
-
-        let waiterGranted = await waiter.value
-        let acquiredAfterRelease = await didAcquireSecond.get()
-        XCTAssertTrue(waiterGranted)
-        XCTAssertTrue(acquiredAfterRelease)
-        await pool.release()
-    }
-
-    func testCancelledWaiterDoesNotLeakPermit() async throws {
-        let pool = AsyncPermitPool(limit: 1)
-
-        let firstAcquire = await pool.acquire()
-        XCTAssertTrue(firstAcquire)
-
-        let waiter = Task {
-            await pool.acquire()
-        }
-
-        try await Task.sleep(nanoseconds: 50_000_000)
-        waiter.cancel()
-
-        let waiterGranted = await waiter.value
-        XCTAssertFalse(waiterGranted)
-
-        await pool.release()
-
-        let reacquired = await pool.acquire()
-        XCTAssertTrue(reacquired)
-        await pool.release()
-    }
-
     func testBoundedPendingQueueRejectsExcessWaiterWithoutConsumingPermit() async throws {
         let pool = AsyncPermitPool(limit: 1, maxPending: 1)
 
         let firstGranted = await pool.acquire()
         XCTAssertTrue(firstGranted)
         let queued = Task { await pool.acquire() }
-        try await Task.sleep(nanoseconds: 50_000_000)
+        await waitForCondition { await pool.queuedWaiterCount() == 1 }
 
-        let excessGranted = await pool.acquire()
-        XCTAssertFalse(excessGranted)
+        let excess = Task { await pool.acquire() }
+        let rejected = expectation(description: "A full queue rejects without waiting for release")
+        let observer = Task {
+            let granted = await excess.value
+            XCTAssertFalse(granted)
+            rejected.fulfill()
+        }
+        await fulfillment(of: [rejected], timeout: 2)
+        excess.cancel()
+        await observer.value
 
         await pool.release()
         let queuedGranted = await queued.value
@@ -120,10 +36,9 @@ final class AsyncPermitPoolTests: XCTestCase {
     func testAlreadyCancelledTaskDoesNotConsumeImmediatePermit() async {
         let pool = AsyncPermitPool(limit: 1)
         let cancelled = Task {
-            try? await Task.sleep(nanoseconds: 50_000_000)
+            withUnsafeCurrentTask { $0?.cancel() }
             return await pool.acquire()
         }
-        cancelled.cancel()
 
         let cancelledGranted = await cancelled.value
         XCTAssertFalse(cancelledGranted)
@@ -133,23 +48,21 @@ final class AsyncPermitPoolTests: XCTestCase {
     }
 
     func testCancellationAfterQueuedGrantReturnsPermitToNextCaller() async {
-        let grantGate = PermitGrantGate()
+        let grantGate = TestGate()
         let pool = AsyncPermitPool(
             limit: 1,
-            afterQueuedGrant: { await grantGate.pause() }
+            afterQueuedGrant: { await grantGate.wait() }
         )
         let firstGranted = await pool.acquire()
         XCTAssertTrue(firstGranted)
 
         let waiter = Task { await pool.acquire() }
-        while await pool.queuedWaiterCount() == 0 {
-            await Task.yield()
-        }
+        await waitForCondition { await pool.queuedWaiterCount() == 1 }
 
         await pool.release()
-        await grantGate.waitUntilPaused()
+        await grantGate.waitForEntry()
         waiter.cancel()
-        await grantGate.release()
+        grantGate.open()
 
         let cancelledGrant = await waiter.value
         XCTAssertFalse(cancelledGrant)
@@ -164,9 +77,7 @@ final class AsyncPermitPoolTests: XCTestCase {
         XCTAssertTrue(ownerGranted)
 
         let cancelledCaller = Task { await pool.acquire() }
-        while await pool.queuedWaiterCount() == 0 {
-            await Task.yield()
-        }
+        await waitForCondition { await pool.queuedWaiterCount() == 1 }
         cancelledCaller.cancel()
 
         let cancelledGranted = await cancelledCaller.value
@@ -176,9 +87,7 @@ final class AsyncPermitPoolTests: XCTestCase {
         XCTAssertEqual(afterCancellation.queuedCount, 0)
 
         let nextCaller = Task { await pool.acquire() }
-        while await pool.queuedWaiterCount() == 0 {
-            await Task.yield()
-        }
+        await waitForCondition { await pool.queuedWaiterCount() == 1 }
         let whileOwnerActive = await pool.snapshot()
         XCTAssertEqual(whileOwnerActive.activeCount, 1)
         XCTAssertEqual(whileOwnerActive.queuedCount, 1)

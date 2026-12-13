@@ -55,7 +55,7 @@ final class ClipboardServiceContentFilteringIntegrationTests: XCTestCase {
 
         let ingestDirectory = tempDirectory.appendingPathComponent("ingest", isDirectory: true)
         XCTAssertTrue(FileManager.default.fileExists(atPath: ingestDirectory.path))
-        await waitForConditionAsync(timeout: 2.0, pollInterval: 0.01) {
+        await waitForCondition(timeout: 2.0, pollInterval: 0.01) {
             (try? Self.pendingIngestArtifactNames(in: ingestDirectory).isEmpty) ?? false
         }
         XCTAssertEqual(try Self.pendingIngestArtifactNames(in: ingestDirectory), [])
@@ -119,7 +119,7 @@ final class ClipboardServiceContentFilteringIntegrationTests: XCTestCase {
                 }
             }
             defer { observer.cancel() }
-            await waitForConditionAsync(timeout: 2.0, pollInterval: 0.01) { readStates.contains(true) }
+            await waitForCondition(timeout: 2.0, pollInterval: 0.01) { readStates.contains(true) }
             XCTAssertEqual(readStates, [true])
 
             let baseline = await ClipboardIngestMetrics.shared.getSummary().changeJumpCount
@@ -136,7 +136,7 @@ final class ClipboardServiceContentFilteringIntegrationTests: XCTestCase {
             await waitForHistoryItem(plainText: later)
             let recoveredItems = try await runningService.fetchRecent(limit: 20, offset: 0)
             XCTAssertEqual(Array(recoveredItems.prefix(2).map(\.plainText)), [later, first])
-            await waitForConditionAsync(timeout: 2.0, pollInterval: 0.01) {
+            await waitForCondition(timeout: 2.0, pollInterval: 0.01) {
                 (try? Self.pendingIngestArtifactNames(in: ingestDirectory).isEmpty) ?? false
             }
             XCTAssertEqual(try Self.pendingIngestArtifactNames(in: ingestDirectory), [])
@@ -164,14 +164,14 @@ final class ClipboardServiceContentFilteringIntegrationTests: XCTestCase {
     }
 
     private func waitForMonitorRead(afterChangeJumpCount baseline: Int) async {
-        await waitForConditionAsync(timeout: 2.0, pollInterval: 0.01) {
+        await waitForCondition(timeout: 2.0, pollInterval: 0.01) {
             let summary = await ClipboardIngestMetrics.shared.getSummary()
             return summary.changeJumpCount > baseline
         }
     }
 
     private func waitForHistoryItem(plainText: String) async {
-        await waitForConditionAsync(timeout: 2.0, pollInterval: 0.01) { [service] in
+        await waitForCondition(timeout: 2.0, pollInterval: 0.01) { [service] in
             guard let service else { return false }
             let items = try? await service.fetchRecent(limit: 20, offset: 0)
             return items?.contains { $0.type == .text && $0.plainText == plainText } ?? false

@@ -89,7 +89,7 @@ final class HistoryContentRevisionRegistryTests: XCTestCase {
 
         let target = try XCTUnwrap(viewModel.items.first)
         // The first search stalls past its cancellation, like a backend that cannot stop promptly.
-        let stale = InterceptingClipboardService.Gate()
+        let stale = TestGate()
         var startedSearches = 0
         var finishedSearches = 0
         stack.client.onSearch = { _, proceed in
@@ -100,19 +100,19 @@ final class HistoryContentRevisionRegistryTests: XCTestCase {
         }
         viewModel.searchQuery = "item"
         viewModel.search()
-        await assertEventually(timeout: 1.0, pollInterval: 0.01, { stale.entered == 1 })
+        await waitForCondition(timeout: 1.0, pollInterval: 0.01, { stale.entered == 1 })
 
         _ = try await stack.client.delete(itemID: target.id)
         await viewModel.handleEvent(try await stack.nextHistoryEvent())
 
-        await assertEventually(timeout: 2.0, pollInterval: 0.01, {
+        await waitForCondition(timeout: 2.0, pollInterval: 0.01, {
             startedSearches == 2 && finishedSearches == 1 && !viewModel.isLoading
         }, message: "An authoritative delete should replace the in-flight filtered projection")
         XCTAssertFalse(viewModel.items.contains { $0.id == target.id })
         XCTAssertEqual(viewModel.items.count, 2)
 
         stale.open()
-        await assertEventually(timeout: 2.0, pollInterval: 0.01, {
+        await waitForCondition(timeout: 2.0, pollInterval: 0.01, {
             finishedSearches == 2
         }, message: "The stale request should finish without overwriting the refresh")
         XCTAssertFalse(viewModel.items.contains { $0.id == target.id })
@@ -129,7 +129,7 @@ final class HistoryContentRevisionRegistryTests: XCTestCase {
         let revision = ClipboardItemContentRevision(item: target)
         viewModel.searchQuery = "item"
         viewModel.search()
-        await assertEventually(timeout: 2.0, pollInterval: 0.01, {
+        await waitForCondition(timeout: 2.0, pollInterval: 0.01, {
             !stack.client.searchRequests.isEmpty && !viewModel.isLoading && viewModel.items.count == 10
         })
 

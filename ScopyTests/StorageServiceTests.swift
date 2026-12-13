@@ -1,65 +1,6 @@
 import XCTest
 @testable import ScopyKit
 
-private actor StorageMetadataUpdateGate {
-    private var isPaused = false
-    private var arrivalWaiters: [CheckedContinuation<Void, Never>] = []
-    private var releaseWaiter: CheckedContinuation<Void, Never>?
-
-    func pause() async {
-        isPaused = true
-        let waiters = arrivalWaiters
-        arrivalWaiters.removeAll()
-        for waiter in waiters {
-            waiter.resume()
-        }
-        await withCheckedContinuation { continuation in
-            releaseWaiter = continuation
-        }
-    }
-
-    func waitUntilPaused() async {
-        if isPaused { return }
-        await withCheckedContinuation { continuation in
-            arrivalWaiters.append(continuation)
-        }
-    }
-
-    func release() {
-        releaseWaiter?.resume()
-        releaseWaiter = nil
-    }
-}
-
-private actor FirstMetadataDTOGate {
-    private var didPause = false
-    private var arrivalWaiters: [CheckedContinuation<Void, Never>] = []
-    private var releaseWaiter: CheckedContinuation<Void, Never>?
-
-    func pauseFirst() async {
-        guard !didPause else { return }
-        didPause = true
-        let waiters = arrivalWaiters
-        arrivalWaiters.removeAll()
-        waiters.forEach { $0.resume() }
-        await withCheckedContinuation { continuation in
-            releaseWaiter = continuation
-        }
-    }
-
-    func waitUntilPaused() async {
-        if didPause { return }
-        await withCheckedContinuation { continuation in
-            arrivalWaiters.append(continuation)
-        }
-    }
-
-    func release() {
-        releaseWaiter?.resume()
-        releaseWaiter = nil
-    }
-}
-
 private actor StorageIntBox {
     private var value = 0
 
@@ -253,16 +194,16 @@ final class StorageServiceTests: XCTestCase {
     func testAtomicNoteUpdateReturnsPayloadReplacementThatWonBeforeTransaction() async throws {
         let (primary, competing) = try await makeCompetingDiskStorages(prefix: "note-payload-race")
         let item = try await primary.upsertItem(makeTestContent(text: "note race"))
-        let gate = StorageMetadataUpdateGate()
+        let gate = TestGate()
         await primary.repository.setMetadataUpdateInterlockForTesting { kind, id in
             guard case .note = kind, id == item.id else { return }
-            await gate.pause()
+            await gate.wait()
         }
 
         let noteUpdate = Task {
             try await primary.updateNote(id: item.id, note: "latest note")
         }
-        await gate.waitUntilPaused()
+        await gate.waitForEntry()
 
         let replacementData = Data("replacement payload".utf8)
         let replacementHash = "replacement-\(UUID().uuidString)"
@@ -275,10 +216,10 @@ final class StorageServiceTests: XCTestCase {
                 rawData: replacementData
             )
         } catch {
-            await gate.release()
+            gate.open()
             throw error
         }
-        await gate.release()
+        gate.open()
 
         let noteUpdateResult = try await noteUpdate.value
         let updated = try XCTUnwrap(noteUpdateResult)
@@ -297,24 +238,24 @@ final class StorageServiceTests: XCTestCase {
     func testAtomicNoteUpdateReturnsNilWhenDeleteWinsBeforeTransaction() async throws {
         let (primary, competing) = try await makeCompetingDiskStorages(prefix: "note-delete-race")
         let item = try await primary.upsertItem(makeTestContent(text: "note delete race"))
-        let gate = StorageMetadataUpdateGate()
+        let gate = TestGate()
         await primary.repository.setMetadataUpdateInterlockForTesting { kind, id in
             guard case .note = kind, id == item.id else { return }
-            await gate.pause()
+            await gate.wait()
         }
 
         let noteUpdate = Task {
             try await primary.updateNote(id: item.id, note: "must not become a ghost")
         }
-        await gate.waitUntilPaused()
+        await gate.waitForEntry()
         do {
             let deletion = try await competing.softDeleteItem(item.id)
             XCTAssertTrue(deletion.deleted)
         } catch {
-            await gate.release()
+            gate.open()
             throw error
         }
-        await gate.release()
+        gate.open()
 
         let noteUpdateResult = try await noteUpdate.value
         let persisted = try await primary.findByID(item.id)
@@ -325,16 +266,16 @@ final class StorageServiceTests: XCTestCase {
     func testAtomicFileSizeUpdateRejectsPayloadReplacementThatWonBeforeTransaction() async throws {
         let (primary, competing) = try await makeCompetingDiskStorages(prefix: "file-size-payload-race")
         let item = try await primary.upsertItem(makeTestContent(text: "file size race", type: .file))
-        let gate = StorageMetadataUpdateGate()
+        let gate = TestGate()
         await primary.repository.setMetadataUpdateInterlockForTesting { kind, id in
             guard case .fileSizeBytes = kind, id == item.id else { return }
-            await gate.pause()
+            await gate.wait()
         }
 
         let fileSizeUpdate = Task {
             try await primary.updateFileSizeBytes(expected: item, fileSizeBytes: 4_096)
         }
-        await gate.waitUntilPaused()
+        await gate.waitForEntry()
 
         let replacementData = Data("new file payload".utf8)
         let replacementHash = "replacement-\(UUID().uuidString)"
@@ -347,10 +288,10 @@ final class StorageServiceTests: XCTestCase {
                 rawData: replacementData
             )
         } catch {
-            await gate.release()
+            gate.open()
             throw error
         }
-        await gate.release()
+        gate.open()
 
         let fileSizeUpdateResult = try await fileSizeUpdate.value
         XCTAssertNil(fileSizeUpdateResult)
@@ -365,24 +306,24 @@ final class StorageServiceTests: XCTestCase {
     func testAtomicFileSizeUpdateReturnsNilWhenDeleteWinsBeforeTransaction() async throws {
         let (primary, competing) = try await makeCompetingDiskStorages(prefix: "file-size-delete-race")
         let item = try await primary.upsertItem(makeTestContent(text: "file size delete race", type: .file))
-        let gate = StorageMetadataUpdateGate()
+        let gate = TestGate()
         await primary.repository.setMetadataUpdateInterlockForTesting { kind, id in
             guard case .fileSizeBytes = kind, id == item.id else { return }
-            await gate.pause()
+            await gate.wait()
         }
 
         let fileSizeUpdate = Task {
             try await primary.updateFileSizeBytes(expected: item, fileSizeBytes: 8_192)
         }
-        await gate.waitUntilPaused()
+        await gate.waitForEntry()
         do {
             let deletion = try await competing.softDeleteItem(item.id)
             XCTAssertTrue(deletion.deleted)
         } catch {
-            await gate.release()
+            gate.open()
             throw error
         }
-        await gate.release()
+        gate.open()
 
         let fileSizeUpdateResult = try await fileSizeUpdate.value
         let persisted = try await primary.findByID(item.id)
@@ -1007,17 +948,17 @@ final class StorageServiceTests: XCTestCase {
         cleanupPolicy.maxItems = 1
         cleanupPolicy.maxContentBytes = 200 * 1024 * 1024
         cleanupPolicy.maxExternalBytes = 800 * 1024 * 1024
-        let gate = StorageMetadataUpdateGate()
+        let gate = TestGate()
         await primary.setCleanupInterlockForTesting { point in
             guard case .afterPlanBeforeCommit(let itemIDs) = point,
                   itemIDs.contains(candidate.id) else { return }
-            await gate.pause()
+            await gate.wait()
         }
 
         let cleanup = Task { [cleanupPolicy] in try await primary.performCleanup(mode: .light, policy: cleanupPolicy) }
-        await gate.waitUntilPaused()
+        await gate.waitForEntry()
         try await competing.setPin(candidate.id, pinned: true)
-        await gate.release()
+        gate.open()
         let result = try await cleanup.value
 
         let persistedResult = try await primary.findByID(candidate.id)
@@ -1054,15 +995,15 @@ final class StorageServiceTests: XCTestCase {
         cleanupPolicy.maxItems = 1
         cleanupPolicy.maxContentBytes = 200 * 1024 * 1024
         cleanupPolicy.maxExternalBytes = 800 * 1024 * 1024
-        let gate = StorageMetadataUpdateGate()
+        let gate = TestGate()
         await primary.setCleanupInterlockForTesting { point in
             guard case .afterPlanBeforeCommit(let itemIDs) = point,
                   itemIDs.contains(candidate.id) else { return }
-            await gate.pause()
+            await gate.wait()
         }
 
         let cleanup = Task { [cleanupPolicy] in try await primary.performCleanup(mode: .light, policy: cleanupPolicy) }
-        await gate.waitUntilPaused()
+        await gate.waitForEntry()
 
         let replacementData = Data(repeating: 0x3C, count: 256 * 1024)
         let stageURL = URL(fileURLWithPath: oldRef)
@@ -1077,7 +1018,7 @@ final class StorageServiceTests: XCTestCase {
             sizeBytes: replacementData.count
         )
         let replaced = try XCTUnwrap(replacedResult)
-        await gate.release()
+        gate.open()
         let result = try await cleanup.value
 
         let persistedResult = try await primary.findByID(candidate.id)
@@ -1502,13 +1443,13 @@ final class StorageServiceTests: XCTestCase {
         let staleStatData = Data(repeating: 0x31, count: 1_111)
         try staleStatData.write(to: oldURL, options: .atomic)
 
-        let gate = StorageMetadataUpdateGate()
+        let gate = TestGate()
         await primary.setExternalSizeSyncInterlockForTesting { point in
             guard case .afterStatBeforeCommit = point else { return }
-            await gate.pause()
+            await gate.wait()
         }
         let sync = Task { try await primary.syncExternalImageSizeBytesFromDisk() }
-        await gate.waitUntilPaused()
+        await gate.waitForEntry()
 
         let optimizedData = Data(repeating: 0x52, count: 777)
         let stagedURL = oldURL.deletingLastPathComponent()
@@ -1524,10 +1465,10 @@ final class StorageServiceTests: XCTestCase {
                 sizeBytes: optimizedData.count
             )
         } catch {
-            await gate.release()
+            gate.open()
             throw error
         }
-        await gate.release()
+        gate.open()
 
         XCTAssertNotNil(committed)
         let updatedCount = try await sync.value
@@ -1567,13 +1508,13 @@ final class StorageServiceTests: XCTestCase {
             .appendingPathComponent("\(UUID().uuidString).dat")
         try Data([0x19]).write(to: orphanURL)
 
-        let gate = StorageMetadataUpdateGate()
+        let gate = TestGate()
         await diskStorage.setOrphanCleanupInterlockForTesting { point in
             guard case .afterEnumerationBeforeOwnershipValidation = point else { return }
-            await gate.pause()
+            await gate.wait()
         }
         let cleanup = Task { try await diskStorage.cleanupOrphanedFiles() }
-        await gate.waitUntilPaused()
+        await gate.waitForEntry()
 
         let restored: StorageService.ExternalSourceReconciliationResult? = await diskStorage.withExternalImageSourceLease(sourceURL: oldURL) { lease in
             await diskStorage.reconcileExternalImageSourceOwnership(
@@ -1582,7 +1523,7 @@ final class StorageServiceTests: XCTestCase {
                 sourceLease: lease
             )
         }
-        await gate.release()
+        gate.open()
         try await cleanup.value
 
         XCTAssertEqual(restored, StorageService.ExternalSourceReconciliationResult.adopted)
@@ -1616,14 +1557,14 @@ final class StorageServiceTests: XCTestCase {
         )
         let optimized = try XCTUnwrap(optimizedResult)
 
-        let gate = StorageMetadataUpdateGate()
+        let gate = TestGate()
         await diskStorage.setOrphanCleanupInterlockForTesting { point in
             guard case .afterOwnershipValidationBeforeRemove(let path) = point,
                   URL(fileURLWithPath: path).resolvingSymlinksInPath().standardizedFileURL.path == oldReservationKey else { return }
-            await gate.pause()
+            await gate.wait()
         }
         let cleanup = Task { try await diskStorage.cleanupOrphanedFiles() }
-        await gate.waitUntilPaused()
+        await gate.waitForEntry()
 
         let reconcile = Task {
             await competingStorage.withExternalImageSourceLease(sourceURL: oldURL) { lease in
@@ -1635,7 +1576,7 @@ final class StorageServiceTests: XCTestCase {
             }
         }
         await Task.yield()
-        await gate.release()
+        gate.open()
         try await cleanup.value
         let reconciliation: StorageService.ExternalSourceReconciliationResult? = await reconcile.value
 

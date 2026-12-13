@@ -3,36 +3,6 @@ import XCTest
 
 @testable import ScopyKit
 
-private actor ImageOptimizationInterlockGate {
-    private var isPaused = false
-    private var arrivalWaiters: [CheckedContinuation<Void, Never>] = []
-    private var releaseWaiter: CheckedContinuation<Void, Never>?
-
-    func pause() async {
-        isPaused = true
-        let waiters = arrivalWaiters
-        arrivalWaiters.removeAll()
-        for waiter in waiters {
-            waiter.resume()
-        }
-        await withCheckedContinuation { continuation in
-            releaseWaiter = continuation
-        }
-    }
-
-    func waitUntilPaused() async {
-        if isPaused { return }
-        await withCheckedContinuation { continuation in
-            arrivalWaiters.append(continuation)
-        }
-    }
-
-    func release() {
-        releaseWaiter?.resume()
-        releaseWaiter = nil
-    }
-}
-
 @MainActor
 final class ClipboardServiceImageOptimizationTests: XCTestCase {
     private struct Fixture {
@@ -492,12 +462,12 @@ final class ClipboardServiceImageOptimizationTests: XCTestCase {
     }
 
     func testPostCASReplacementKeepsTheCommittedEventButSuppressesCurrentPayloadProof() async throws {
-        let publicationGate = ImageOptimizationInterlockGate()
+        let publicationGate = TestGate()
         let fixture = try await startFixture(
             compressorScript: Self.blockingInlineCompressorScript,
             imageOptimizationInterlock: { point, _ in
                 guard case .beforeResultValidation = point else { return }
-                await publicationGate.pause()
+                await publicationGate.wait()
             }
         )
         let replacementData = Self.makePNGFixtureData(fillByte: 0x47)
@@ -521,7 +491,7 @@ final class ClipboardServiceImageOptimizationTests: XCTestCase {
         }
         try await waitForFile(fixture.compressorReadyURL)
         try Data().write(to: fixture.compressorGateURL)
-        await publicationGate.waitUntilPaused()
+        await publicationGate.waitForEntry()
 
         let competingStorage = StorageService(databasePath: fixture.databasePath)
         try await competingStorage.open()
@@ -532,7 +502,7 @@ final class ClipboardServiceImageOptimizationTests: XCTestCase {
             storageRef: nil,
             rawData: replacementData
         )
-        await publicationGate.release()
+        publicationGate.open()
 
         let outcome = try await optimization.value
         guard case .failed = outcome.result else {
@@ -550,12 +520,12 @@ final class ClipboardServiceImageOptimizationTests: XCTestCase {
     }
 
     func testPostCASMetadataChangesPublishTheirOwnTransactionValuesInOrder() async throws {
-        let resultGate = ImageOptimizationInterlockGate()
+        let resultGate = TestGate()
         let fixture = try await startFixture(
             compressorScript: Self.blockingInlineCompressorScript,
             imageOptimizationInterlock: { point, _ in
                 guard case .beforeResultValidation = point else { return }
-                await resultGate.pause()
+                await resultGate.wait()
             }
         )
         let changesDelivered = expectation(description: "content, note and pin commits delivered")
@@ -577,10 +547,10 @@ final class ClipboardServiceImageOptimizationTests: XCTestCase {
         let optimization = Task { try await fixture.service.optimizeImage(itemID: fixture.itemID) }
         try await waitForFile(fixture.compressorReadyURL)
         try Data().write(to: fixture.compressorGateURL)
-        await resultGate.waitUntilPaused()
+        await resultGate.waitForEntry()
         try await fixture.service.updateNote(itemID: fixture.itemID, note: "post-CAS note")
         try await fixture.service.pin(itemID: fixture.itemID)
-        await resultGate.release()
+        resultGate.open()
 
         let outcome = try await optimization.value
         await fulfillment(of: [changesDelivered], timeout: 2)
@@ -600,13 +570,13 @@ final class ClipboardServiceImageOptimizationTests: XCTestCase {
             fillByte: 0xA5,
             totalByteCount: StorageService.externalStorageThreshold + 1_024
         )
-        let postCommitGate = ImageOptimizationInterlockGate()
+        let postCommitGate = TestGate()
         let fixture = try await startFixture(
             compressorScript: Self.blockingExternalCompressorScript,
             originalData: originalData,
             imageOptimizationInterlock: { point, _ in
                 guard case .afterExternalPayloadCommit = point else { return }
-                await postCommitGate.pause()
+                await postCommitGate.wait()
             }
         )
         let sourceURL = URL(fileURLWithPath: try XCTUnwrap(fixture.storageRef))
@@ -631,10 +601,10 @@ final class ClipboardServiceImageOptimizationTests: XCTestCase {
         }
         try await waitForFile(fixture.compressorReadyURL)
         try Data().write(to: fixture.compressorGateURL)
-        await postCommitGate.waitUntilPaused()
+        await postCommitGate.waitForEntry()
 
         try liveData.write(to: sourceURL, options: .atomic)
-        await postCommitGate.release()
+        postCommitGate.open()
 
         let outcome = try await optimization.value
         guard case .failed = outcome.result else {
@@ -668,13 +638,13 @@ final class ClipboardServiceImageOptimizationTests: XCTestCase {
             fillByte: 0xA5,
             totalByteCount: StorageService.externalStorageThreshold + 1_024
         )
-        let postCommitGate = ImageOptimizationInterlockGate()
+        let postCommitGate = TestGate()
         let fixture = try await startFixture(
             compressorScript: Self.blockingExternalCompressorScript,
             originalData: originalData,
             imageOptimizationInterlock: { point, _ in
                 guard case .afterExternalPayloadCommit = point else { return }
-                await postCommitGate.pause()
+                await postCommitGate.wait()
             }
         )
         let sourceURL = URL(fileURLWithPath: try XCTUnwrap(fixture.storageRef))
@@ -697,9 +667,9 @@ final class ClipboardServiceImageOptimizationTests: XCTestCase {
         }
         try await waitForFile(fixture.compressorReadyURL)
         try Data().write(to: fixture.compressorGateURL)
-        await postCommitGate.waitUntilPaused()
+        await postCommitGate.waitForEntry()
         try FileManager.default.removeItem(at: sourceURL)
-        await postCommitGate.release()
+        postCommitGate.open()
 
         let outcome = try await optimization.value
         await fulfillment(of: [contentUpdated], timeout: 2)
@@ -722,17 +692,17 @@ final class ClipboardServiceImageOptimizationTests: XCTestCase {
             fillByte: 0xA5,
             totalByteCount: StorageService.externalStorageThreshold + 1_024
         )
-        let postCommitGate = ImageOptimizationInterlockGate()
-        let verificationGate = ImageOptimizationInterlockGate()
+        let postCommitGate = TestGate()
+        let verificationGate = TestGate()
         let fixture = try await startFixture(
             compressorScript: Self.blockingExternalCompressorScript,
             originalData: originalData,
             imageOptimizationInterlock: { point, _ in
                 switch point {
                 case .afterExternalPayloadCommit:
-                    await postCommitGate.pause()
+                    await postCommitGate.wait()
                 case .afterExternalSourceAdoptionBeforeVerification(let attempt) where attempt == 0:
-                    await verificationGate.pause()
+                    await verificationGate.wait()
                 default:
                     break
                 }
@@ -762,17 +732,17 @@ final class ClipboardServiceImageOptimizationTests: XCTestCase {
         }
         try await waitForFile(fixture.compressorReadyURL)
         try Data().write(to: fixture.compressorGateURL)
-        await postCommitGate.waitUntilPaused()
+        await postCommitGate.waitForEntry()
         let liveData = Self.makePNGFixtureData(
             fillByte: 0x7C,
             totalByteCount: originalData.count
         )
         try liveData.write(to: sourceURL, options: .atomic)
-        await postCommitGate.release()
+        postCommitGate.open()
 
-        await verificationGate.waitUntilPaused()
+        await verificationGate.waitForEntry()
         try FileManager.default.removeItem(at: sourceURL)
-        await verificationGate.release()
+        verificationGate.open()
 
         let outcome = try await optimization.value
         guard case .failed = outcome.result else {

@@ -294,7 +294,7 @@ final class HistoryItemRowDescriptorTests: XCTestCase {
         let worker = cache.prewarm(items: staleItems)
         XCTAssertNotNil(worker)
 
-        await assertEventually(pollInterval: 0.001, {
+        await waitForCondition(pollInterval: 0.001, {
             cache.activePrewarmInFlightCountForTesting > 0
         }, message: "The stale prewarm should be admitted before it is superseded")
 

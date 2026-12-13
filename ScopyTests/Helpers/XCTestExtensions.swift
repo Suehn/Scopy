@@ -1,87 +1,52 @@
 import XCTest
 
-// Shared asynchronous waits used by the test suites.
-extension XCTestCase {
-
-    @MainActor
-    func waitForCondition(
-        timeout: TimeInterval = 5.0,
-        pollInterval: TimeInterval = 0.1,
-        _ condition: @MainActor @escaping () -> Bool,
-        file: StaticString = #filePath,
-        line: UInt = #line
-    ) async {
-        let deadline = Date().addingTimeInterval(timeout)
-
-        while Date() < deadline {
-            if condition() {
-                return
-            }
-            try? await Task.sleep(nanoseconds: UInt64(pollInterval * 1_000_000_000))
+/// Wait for an observable result. The timeout is a failure bound, never a success condition.
+@MainActor
+func waitForCondition(
+    timeout: TimeInterval = 5,
+    pollInterval: TimeInterval = 0.005,
+    _ condition: @MainActor () async -> Bool,
+    message: String = "Condition not met",
+    file: StaticString = #filePath,
+    line: UInt = #line
+) async {
+    let deadline = ContinuousClock.now + .seconds(timeout)
+    while !(await condition()) {
+        guard !Task.isCancelled, ContinuousClock.now < deadline else {
+            XCTFail("\(message) within \(timeout) seconds", file: file, line: line)
+            return
         }
+        try? await Task.sleep(for: .seconds(pollInterval))
+    }
+}
 
-        XCTFail("Condition not met within \(timeout) seconds", file: file, line: line)
+/// Hold real work at a known point. Opening before arrival is safe and releases every caller.
+@MainActor
+final class TestGate {
+    private(set) var entered = 0
+    private var isOpen = false
+    private var waiting: [CheckedContinuation<Void, Never>] = []
+
+    func wait() async {
+        entered += 1
+        guard !isOpen else { return }
+        await withCheckedContinuation { waiting.append($0) }
     }
 
-    @MainActor
-    func waitForValue<T>(
-        timeout: TimeInterval = 5.0,
-        pollInterval: TimeInterval = 0.1,
-        _ getter: @MainActor @escaping () -> T?,
-        file: StaticString = #filePath,
-        line: UInt = #line
-    ) async -> T? {
-        let deadline = Date().addingTimeInterval(timeout)
-
-        while Date() < deadline {
-            if let value = getter() {
-                return value
-            }
-            try? await Task.sleep(nanoseconds: UInt64(pollInterval * 1_000_000_000))
-        }
-
-        XCTFail("Value not available within \(timeout) seconds", file: file, line: line)
-        return nil
+    func pauseFirst() async {
+        guard entered == 0 else { return }
+        await wait()
     }
 
-    @MainActor
-    func assertEventually(
-        timeout: TimeInterval = 5.0,
-        pollInterval: TimeInterval = 0.1,
-        _ assertion: @escaping () -> Bool,
-        message: String = "Assertion did not become true",
-        file: StaticString = #filePath,
-        line: UInt = #line
-    ) async {
-        let deadline = Date().addingTimeInterval(timeout)
-
-        while Date() < deadline {
-            if assertion() {
-                return
-            }
-            try? await Task.sleep(nanoseconds: UInt64(pollInterval * 1_000_000_000))
-        }
-
-        XCTFail(message, file: file, line: line)
+    func waitForEntry(file: StaticString = #filePath, line: UInt = #line) async {
+        await waitForCondition(pollInterval: 0.001, { entered > 0 },
+                               message: "Work did not reach the gate", file: file, line: line)
     }
 
-    @MainActor
-    func waitForConditionAsync(
-        timeout: TimeInterval = 5.0,
-        pollInterval: TimeInterval = 0.1,
-        _ condition: @MainActor @escaping () async -> Bool,
-        file: StaticString = #filePath,
-        line: UInt = #line
-    ) async {
-        let deadline = Date().addingTimeInterval(timeout)
-
-        while Date() < deadline {
-            if await condition() {
-                return
-            }
-            try? await Task.sleep(nanoseconds: UInt64(pollInterval * 1_000_000_000))
-        }
-
-        XCTFail("Condition not met within \(timeout) seconds", file: file, line: line)
+    func open() {
+        isOpen = true
+        let continuations = waiting
+        waiting.removeAll()
+        for continuation in continuations { continuation.resume() }
     }
 }

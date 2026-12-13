@@ -4,59 +4,6 @@ import SQLite3
 import XCTest
 @testable import ScopyKit
 
-private actor BackendLifecycleGate {
-    private var paused = false
-    private var arrivals: [CheckedContinuation<Void, Never>] = []
-    private var releaseWaiter: CheckedContinuation<Void, Never>?
-
-    func pause() async {
-        guard !paused else { return }
-        paused = true
-        arrivals.forEach { $0.resume() }
-        arrivals.removeAll()
-        await withCheckedContinuation { releaseWaiter = $0 }
-    }
-
-    func waitUntilPaused() async {
-        guard !paused else { return }
-        await withCheckedContinuation { arrivals.append($0) }
-    }
-
-    func release() {
-        releaseWaiter?.resume()
-        releaseWaiter = nil
-    }
-}
-
-private actor CleanupCommitGate {
-    private var didPause = false
-    private var arrivalWaiters: [CheckedContinuation<Void, Never>] = []
-    private var releaseWaiter: CheckedContinuation<Void, Never>?
-
-    func pause() async {
-        guard !didPause else { return }
-        didPause = true
-        let waiters = arrivalWaiters
-        arrivalWaiters.removeAll()
-        waiters.forEach { $0.resume() }
-        await withCheckedContinuation { continuation in
-            releaseWaiter = continuation
-        }
-    }
-
-    func waitUntilPaused() async {
-        if didPause { return }
-        await withCheckedContinuation { continuation in
-            arrivalWaiters.append(continuation)
-        }
-    }
-
-    func release() {
-        releaseWaiter?.resume()
-        releaseWaiter = nil
-    }
-}
-
 /// ClipboardBackend start, stop, publication and cleanup lifetimes on real storage.
 @MainActor
 final class ClipboardBackendLifecycleTests: XCTestCase {
@@ -94,25 +41,25 @@ final class ClipboardBackendLifecycleTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: directory) }
         let pasteboard = NSPasteboard.withUniqueName()
         let monitor = ClipboardMonitor(pasteboard: pasteboard, pollingInterval: 60, ingestSpoolDirectory: spool)
-        let gate = BackendLifecycleGate()
-        monitor.beforeDurablePersistenceForTesting = { await gate.pause() }
+        let gate = TestGate()
+        monitor.beforeDurablePersistenceForTesting = { await gate.pauseFirst() }
         monitor.startMonitoring()
         let text = String(repeating: "durable capture at shutdown ", count: 4_000) + "end"
         pasteboard.clearContents()
         XCTAssertTrue(pasteboard.setString(text, forType: .string))
 
         let capture = Task { await monitor.checkClipboard() }
-        await gate.waitUntilPaused()
+        await gate.waitForEntry()
         var didStop = false
         let shutdown = Task {
             await monitor.stopAndWait()
             didStop = true
         }
-        await waitForConditionAsync(timeout: 2, pollInterval: 0.01) {
+        await waitForCondition(timeout: 2, pollInterval: 0.01) {
             monitor.isShuttingDownForTesting
         }
         XCTAssertFalse(didStop, "An in-flight durable write still owns the spool")
-        await gate.release()
+        gate.open()
         await capture.value
         await shutdown.value
 
@@ -133,7 +80,7 @@ final class ClipboardBackendLifecycleTests: XCTestCase {
             monitorPollingInterval: 60
         )
         try await backend.start()
-        await waitForConditionAsync(timeout: 3, pollInterval: 0.01) {
+        await waitForCondition(timeout: 3, pollInterval: 0.01) {
             let items = try? await backend.fetchRecent(limit: 10, offset: 0)
             return items?.count == 1 && IngestSpool.discoverPendingEnvelopeURLs(in: spool).isEmpty
         }
@@ -197,8 +144,8 @@ final class ClipboardBackendLifecycleTests: XCTestCase {
 
     func testCommitPublisherPreservesTransactionValuesAndClearWaitsForPublication() async throws {
         let fixture = try await makeHistoryFixture()
-        let gate = BackendLifecycleGate()
-        await fixture.backend.setHistoryPublicationInterlockForTesting { _ in await gate.pause() }
+        let gate = TestGate()
+        await fixture.backend.setHistoryPublicationInterlockForTesting { _ in await gate.pauseFirst() }
         let clearDelivered = expectation(description: "clear commit published after both note commits")
         var changes: [CommittedHistoryChange] = []
         let observer = Task {
@@ -214,16 +161,16 @@ final class ClipboardBackendLifecycleTests: XCTestCase {
         defer { observer.cancel() }
 
         try await fixture.backend.updateNote(itemID: fixture.itemID, note: "first committed note")
-        await gate.waitUntilPaused()
+        await gate.waitForEntry()
         try await fixture.backend.updateNote(itemID: fixture.itemID, note: "second committed note")
         let clear = Task { try await fixture.backend.clearAll() }
-        await waitForConditionAsync(timeout: 2, pollInterval: 0.01) {
+        await waitForCondition(timeout: 2, pollInterval: 0.01) {
             await fixture.backend.isDrainingHistoryForTesting
         }
         let clearedSnapshot = try await fixture.backend.fetchHistoryPage(limit: 10, after: nil)
         XCTAssertEqual(clearedSnapshot.total, 0)
         XCTAssertTrue(changes.isEmpty, "A paused publisher cannot complete the clear publication barrier")
-        await gate.release()
+        gate.open()
         try await clear.value
         await fulfillment(of: [clearDelivered], timeout: 2)
         await fixture.backend.stop()
@@ -272,8 +219,8 @@ final class ClipboardBackendLifecycleTests: XCTestCase {
 
     func testSlowPublisherReportsResnapshotWhenItsCommitLogPositionExpires() async throws {
         let fixture = try await makeHistoryFixture()
-        let gate = BackendLifecycleGate()
-        await fixture.backend.setHistoryPublicationInterlockForTesting { _ in await gate.pause() }
+        let gate = TestGate()
+        await fixture.backend.setHistoryPublicationInterlockForTesting { _ in await gate.pauseFirst() }
         let gapDelivered = expectation(description: "expired log cursor requests a snapshot")
         var deliveredSequences: [Int64] = []
         var gapSequence: Int64?
@@ -294,12 +241,12 @@ final class ClipboardBackendLifecycleTests: XCTestCase {
         defer { observer.cancel() }
 
         try await fixture.backend.updateNote(itemID: fixture.itemID, note: "held commit")
-        await gate.waitUntilPaused()
+        await gate.waitForEntry()
         for index in 0...StorageCommitJournal.capacity {
             try await fixture.backend.updateNote(itemID: fixture.itemID, note: "later commit \(index)")
         }
         let snapshot = try await fixture.backend.fetchHistoryPage(limit: 10, after: nil)
-        await gate.release()
+        gate.open()
         await fulfillment(of: [gapDelivered], timeout: 3)
         await fixture.backend.stop()
 
@@ -383,7 +330,7 @@ final class ClipboardBackendLifecycleTests: XCTestCase {
         try await Task.sleep(for: .milliseconds(1_000))
         XCTAssertEqual(sqlite3_exec(locker, "COMMIT", nil, nil, nil), SQLITE_OK)
 
-        await waitForConditionAsync(timeout: 3, pollInterval: 0.02) {
+        await waitForCondition(timeout: 3, pollInterval: 0.02) {
             let items = try? await fixture.backend.fetchRecent(limit: 10, offset: 0)
             return items?.contains { $0.plainText == "captured while locked" } == true
         }
@@ -432,7 +379,7 @@ final class ClipboardBackendLifecycleTests: XCTestCase {
         pasteboard.clearContents()
         XCTAssertTrue(pasteboard.setData(data, forType: .png))
         let pidURL = URL(fileURLWithPath: binary.path + ".pid")
-        await waitForConditionAsync(timeout: 3, pollInterval: 0.01) {
+        await waitForCondition(timeout: 3, pollInterval: 0.01) {
             FileManager.default.fileExists(atPath: pidURL.path)
         }
         let pid = try XCTUnwrap(Int32(String(contentsOf: pidURL, encoding: .utf8)))
@@ -516,15 +463,15 @@ final class ClipboardBackendLifecycleTests: XCTestCase {
         )
         try await service.start()
 
-        let gate = CleanupCommitGate()
-        let publicationGate = CleanupCommitGate()
+        let gate = TestGate()
+        let publicationGate = TestGate()
         await service.setHistoryPublicationInterlockForTesting { _ in
-            await publicationGate.pause()
+            await publicationGate.pauseFirst()
         }
         await service.setCleanupInterlockForTesting { point in
             guard case .afterCommitBeforeFileCleanup(let deletedItemIDs) = point,
                   deletedItemIDs.contains(oldest.id) else { return }
-            await gate.pause()
+            await gate.pauseFirst()
         }
 
         let removalDelivered = expectation(description: "committed cleanup bulk event delivered")
@@ -546,11 +493,11 @@ final class ClipboardBackendLifecycleTests: XCTestCase {
             try await service.updateSettings(patch)
         }
 
-        await gate.waitUntilPaused()
-        await publicationGate.waitUntilPaused()
+        await gate.waitForEntry()
+        await publicationGate.waitForEntry()
         updateTask.cancel()
         let stopTask = Task { await service.stop() }
-        await waitForConditionAsync(timeout: 2, pollInterval: 0.01) {
+        await waitForCondition(timeout: 2, pollInterval: 0.01) {
             await service.isDrainingStorageRequestsForTesting
         }
         do {
@@ -573,8 +520,8 @@ final class ClipboardBackendLifecycleTests: XCTestCase {
             XCTAssertEqual(error as? StorageRootLock.HeldByAnotherProcess, .init(rootPath: directory.path))
         }
 
-        await gate.release()
-        await waitForConditionAsync(timeout: 2, pollInterval: 0.01) {
+        gate.open()
+        await waitForCondition(timeout: 2, pollInterval: 0.01) {
             await service.isDrainingHistoryForTesting
         }
         do {
@@ -584,7 +531,7 @@ final class ClipboardBackendLifecycleTests: XCTestCase {
         } catch {
             XCTAssertEqual(error as? StorageRootLock.HeldByAnotherProcess, .init(rootPath: directory.path))
         }
-        await publicationGate.release()
+        publicationGate.open()
         await fulfillment(of: [removalDelivered], timeout: 2.0)
         _ = try? await updateTask.value
         await stopTask.value

@@ -6,7 +6,6 @@ import XCTest
 /// holds or fails a request; every result comes from SQLite and the search engine.
 @MainActor
 final class SearchStateMachineTests: XCTestCase {
-    typealias Gate = InterceptingClipboardService.Gate
 
     /// A started service stack seeded through `seed`, and a view model over it.
     private func makeViewModel(
@@ -34,7 +33,7 @@ final class SearchStateMachineTests: XCTestCase {
             try await stack.insertItems(60, prefix: "alpha")
             try await stack.insert("recent", lastUsedAt: Date().addingTimeInterval(60))
         }
-        let paging = Gate()
+        let paging = TestGate()
         stack.client.onSearch = { request, proceed in
             if request.offset > 0 { await paging.wait() }
             return try await proceed()
@@ -69,8 +68,8 @@ final class SearchStateMachineTests: XCTestCase {
             try await stack.insertItems(HistoryViewModel.initialPageSize + 1, prefix: "alpha")
             try await stack.insert("beta result")
         }
-        let alphaMore = Gate()
-        let beta = Gate()
+        let alphaMore = TestGate()
+        let beta = TestGate()
         stack.client.onSearch = { request, proceed in
             if request.query == "alpha", request.offset > 0 { await alphaMore.wait() }
             if request.query == "beta" { await beta.wait() }
@@ -118,7 +117,7 @@ final class SearchStateMachineTests: XCTestCase {
             try await stack.insert("alpha result")
             try await stack.insert("beta result")
         }
-        let alpha = Gate()
+        let alpha = TestGate()
         var finishedAlpha = 0
         stack.client.onSearch = { request, proceed in
             guard request.query == "alpha" else { return try await proceed() }
@@ -151,7 +150,7 @@ final class SearchStateMachineTests: XCTestCase {
         let (stack, viewModel) = try await makeViewModel { stack in
             try await stack.insertItems(200, prefix: "Test item")
         }
-        let slow = Gate()
+        let slow = TestGate()
         var finished: [String] = []
         stack.client.onSearch = { request, proceed in
             defer { finished.append(request.query) }
@@ -163,18 +162,18 @@ final class SearchStateMachineTests: XCTestCase {
             viewModel.searchQuery = query
             viewModel.search()
         }
-        await assertEventually(timeout: 2.0, pollInterval: 0.01, {
+        await waitForCondition(timeout: 2.0, pollInterval: 0.01, {
             finished == ["Test item 2"] && !viewModel.isLoading
         }, message: "Unstarted queries should coalesce into the latest input")
         XCTAssertEqual(Set(viewModel.items.map(\.plainText)), Set(["Test item 2"] + (20...29).map { "Test item \($0)" }))
 
         search(viewModel, "1")
-        await assertEventually(timeout: 2.0, pollInterval: 0.01, {
+        await waitForCondition(timeout: 2.0, pollInterval: 0.01, {
             slow.entered == 1
         }, message: "The slow search starts before the newer search supersedes it")
 
         search(viewModel, "2")
-        await assertEventually(timeout: 2.0, pollInterval: 0.01, {
+        await waitForCondition(timeout: 2.0, pollInterval: 0.01, {
             finished.last == "2" && !viewModel.isLoading && !viewModel.items.isEmpty
         }, message: "The newer search completes first")
         let newer = viewModel.items.map(\.id)
@@ -182,7 +181,7 @@ final class SearchStateMachineTests: XCTestCase {
         XCTAssertEqual(newer.count, 38, "Every number below 200 with the digit 2")
 
         slow.open()
-        await assertEventually(timeout: 2.0, pollInterval: 0.01, {
+        await waitForCondition(timeout: 2.0, pollInterval: 0.01, {
             finished.contains("1")
         }, message: "The slow search eventually completes")
         await Task.yield()
@@ -194,7 +193,7 @@ final class SearchStateMachineTests: XCTestCase {
         let (stack, viewModel) = try await makeViewModel { stack in
             try await stack.insertItems(200, prefix: "Test item")
         }
-        let load = Gate()
+        let load = TestGate()
         stack.client.onFetchHistoryPage = { _, proceed in
             let page = try await proceed()
             await load.wait()
@@ -202,12 +201,12 @@ final class SearchStateMachineTests: XCTestCase {
         }
 
         let loadTask = Task { await viewModel.load() }
-        await assertEventually(timeout: 1.0, pollInterval: 0.01, {
+        await waitForCondition(timeout: 1.0, pollInterval: 0.01, {
             load.entered == 1
         }, message: "The plain load must start before the newer query")
 
         search(viewModel, "199")
-        await assertEventually(timeout: 2.0, pollInterval: 0.01, {
+        await waitForCondition(timeout: 2.0, pollInterval: 0.01, {
             viewModel.items.map(\.plainText) == ["Test item 199"] && !viewModel.isLoading
         }, message: "Newer search should complete before the held load returns")
 

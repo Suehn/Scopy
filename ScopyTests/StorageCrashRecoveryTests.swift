@@ -151,7 +151,7 @@ final class StorageCrashRecoveryTests: XCTestCase {
         let service = try XCTUnwrap(stack.service)
         try await service.start()
         var replayed: [ClipboardItemDTO] = []
-        await waitForConditionAsync(timeout: 5.0, pollInterval: 0.02) {
+        await waitForCondition(timeout: 5.0, pollInterval: 0.02) {
             replayed = (try? await service.fetchRecent(limit: 10, offset: 0)) ?? []
             return replayed.count >= expected.count
         }
@@ -161,7 +161,7 @@ final class StorageCrashRecoveryTests: XCTestCase {
             XCTAssertEqual(item.createdAt.timeIntervalSince1970, capture.capturedAt.timeIntervalSince1970, accuracy: 0.001)
             XCTAssertEqual(item.lastUsedAt.timeIntervalSince1970, capture.capturedAt.timeIntervalSince1970, accuracy: 0.001)
         }
-        await waitForConditionAsync(timeout: 2.0, pollInterval: 0.02) {
+        await waitForCondition(timeout: 2.0, pollInterval: 0.02) {
             let names = (try? FileManager.default.contentsOfDirectory(atPath: ingest.path)) ?? []
             return names.allSatisfy { $0.hasSuffix(".quarantine") }
         }
