@@ -10,8 +10,8 @@ final class MarkdownExportServiceTests: XCTestCase {
     func testWritePNGToPasteboardWritesPNG() throws {
         let pngData = try makePNGData()
 
-        let pasteboardName = NSPasteboard.Name("ScopyTests.MarkdownExportServiceTests.\(UUID().uuidString)")
-        let pasteboard = NSPasteboard(name: pasteboardName)
+        let pasteboard = makeTestPasteboard()
+        defer { pasteboard.releaseGlobally() }
         pasteboard.clearContents()
         pasteboard.setString("stale-text", forType: .string)
         pasteboard.setData(Data("<p>stale-html</p>".utf8), forType: .html)
@@ -57,8 +57,8 @@ final class MarkdownExportServiceTests: XCTestCase {
 
     func testDeniedPasteboardAuthorizationPreservesEveryExistingRepresentation() throws {
         let pngData = try makePNGData()
-        let pasteboardName = NSPasteboard.Name("ScopyTests.MarkdownExportServiceTests.\(UUID().uuidString)")
-        let pasteboard = NSPasteboard(name: pasteboardName)
+        let pasteboard = makeTestPasteboard()
+        defer { pasteboard.releaseGlobally() }
         let originalString = "preserve-text"
         let originalHTML = Data("<p>preserve-html</p>".utf8)
         pasteboard.clearContents()
@@ -81,8 +81,8 @@ final class MarkdownExportServiceTests: XCTestCase {
 
     func testChangedPasteboardDeniesCommitWritesOnlyErrorDumpAndPreservesNewerCopy() throws {
         let pngData = try makePNGData()
-        let pasteboardName = NSPasteboard.Name("ScopyTests.MarkdownExportLease.\(UUID().uuidString)")
-        let pasteboard = NSPasteboard(name: pasteboardName)
+        let pasteboard = makeTestPasteboard()
+        defer { pasteboard.releaseGlobally() }
         pasteboard.clearContents()
         pasteboard.setString("before-export", forType: .string)
         let lease = MarkdownExportService.PasteboardWriteLease(pasteboard: pasteboard)
@@ -125,8 +125,8 @@ final class MarkdownExportServiceTests: XCTestCase {
     }
 
     func testPasteboardEncodingFailureDoesNotCreateSuccessDumpOrClearClipboard() throws {
-        let pasteboardName = NSPasteboard.Name("ScopyTests.MarkdownExportFailure.\(UUID().uuidString)")
-        let pasteboard = NSPasteboard(name: pasteboardName)
+        let pasteboard = makeTestPasteboard()
+        defer { pasteboard.releaseGlobally() }
         pasteboard.clearContents()
         pasteboard.setString("keep-me", forType: .string)
         let lease = MarkdownExportService.PasteboardWriteLease(pasteboard: pasteboard)
@@ -222,8 +222,8 @@ final class MarkdownExportServiceTests: XCTestCase {
     func testWritePNGToPasteboardPreservesPalettedPrimaryPNGBytes() throws {
         let pngData = try loadRealPalettedFixturePNGData()
 
-        let pasteboardName = NSPasteboard.Name("ScopyTests.MarkdownExportServiceTests.\(UUID().uuidString)")
-        let pasteboard = NSPasteboard(name: pasteboardName)
+        let pasteboard = makeTestPasteboard()
+        defer { pasteboard.releaseGlobally() }
         try MarkdownExportService.writePNGToPasteboard(pngData: pngData, pasteboard: pasteboard)
 
         XCTAssertEqual(pasteboard.data(forType: .png), pngData)

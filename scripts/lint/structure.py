@@ -131,13 +131,13 @@ def check_orphan_env_hooks(root: Path) -> list[dict]:
 def check_test_pasteboard(root: Path) -> list[dict]:
     """Service constructors already require a destination. Catch explicit shared destinations."""
     shared = re.compile(
-        r"\bNSPasteboard\s*\.\s*general\b|"
+        r"\bNSPasteboard\s*\.\s*(?:general|withUniqueName)\b|"
         r"\b(?:pasteboard|to|NSPasteboard)\s*[:=]\s*\.general\b|"
         r'\bmonitorPasteboardName\s*:\s*(?:nil\b|"")'
     )
     return [
         {"rule": "test-pasteboard", "path": f"{path.relative_to(root)}:{number}",
-         "detail": "Use RealStack.pasteboard or NSPasteboard.withUniqueName() in native tests"}
+         "detail": "Use RealStack.pasteboard or makeTestPasteboard() in native tests"}
         for path in sorted((root / "ScopyTests").rglob("*.swift"))
         for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1)
         if shared.search(line.split("//", 1)[0])

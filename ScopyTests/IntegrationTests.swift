@@ -14,7 +14,7 @@ final class ScopyWorkflowTests: XCTestCase {
         var settings = SettingsDTO.default
         settings.clipboardPollingIntervalMs = 2000
         await store.save(settings)
-        let board = NSPasteboard.withUniqueName()
+        let board = makeTestPasteboard()
         let backend = ClipboardBackend(
             databasePath: root.appendingPathComponent("clipboard.db").path,
             settingsStore: store,
@@ -229,7 +229,7 @@ final class SoftDeleteStartupPurgeTests: XCTestCase {
             .appendingPathComponent("scopy-soft-delete-crash-\(UUID())", isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let path = directory.appendingPathComponent("clipboard.db").path
-        let pasteboard = NSPasteboard.withUniqueName()
+        let pasteboard = makeTestPasteboard()
         let privatePasteboardName = pasteboard.name.rawValue
         addTeardownBlock {
             await MainActor.run {

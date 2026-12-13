@@ -47,7 +47,7 @@ final class RealStack {
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         databasePath = root.appendingPathComponent("clipboard.db").path
         settingsStore = SettingsStore(suiteName: root.appendingPathComponent("settings").path)
-        pasteboard = NSPasteboard.withUniqueName()
+        pasteboard = makeTestPasteboard()
     }
 
     // MARK: - Factories

@@ -32,7 +32,7 @@ class StructureLintTests(unittest.TestCase):
             self.assertEqual(len(ft), 1)
             self.assertIn("leakedForTesting", ft[0]["detail"])
 
-    def test_clipboard_tests_cannot_observe_or_overwrite_the_general_pasteboard(self):
+    def test_clipboard_tests_reject_shared_or_colliding_destinations(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / "ScopyTests").mkdir()
@@ -40,11 +40,13 @@ class StructureLintTests(unittest.TestCase):
                 'let copied = NSPasteboard.general.string(forType: .string)\n'
                 'state.copyStartupDiagnostics(to: .general)\n'
                 'let service = ClipboardServiceFactory.create(monitorPasteboardName: nil)\n'
+                'let first = NSPasteboard.withUniqueName()\n'
+                'let second = makeTestPasteboard()\n'
                 'state.copyStartupDiagnostics(to: stack.pasteboard)\n'
             )
             self.assertEqual(
                 [f["path"] for f in structure.check_test_pasteboard(root)],
-                [f"ScopyTests/AppStateTests.swift:{i}" for i in (1, 2, 3)],
+                [f"ScopyTests/AppStateTests.swift:{i}" for i in (1, 2, 3, 4)],
             )
 
     def test_detects_zero_assertion_test(self):

@@ -411,7 +411,8 @@ final class StorageCommitProtocolTests: XCTestCase {
 
     func testTerminalAcknowledgementIsRecoverableAndContained() throws {
         let spool = try makeTemporaryDirectory(prefix: "scopy-ingest-terminal")
-        let pasteboard = NSPasteboard(name: NSPasteboard.Name("scopy-terminal-\(UUID().uuidString)"))
+        let pasteboard = makeTestPasteboard()
+        defer { pasteboard.releaseGlobally() }
         let monitor = ClipboardMonitor(pasteboard: pasteboard, ingestSpoolDirectory: spool)
         let id = UUID()
         let payload = Data(repeating: 0x2A, count: 4_096)
@@ -449,7 +450,8 @@ final class StorageCommitProtocolTests: XCTestCase {
     func testPayloadTraversalAndSymlinkEscapeFailClosed() throws {
         let spool = try makeTemporaryDirectory(prefix: "scopy-ingest-containment")
         let outside = try makeTemporaryDirectory(prefix: "scopy-ingest-outside")
-        let pasteboard = NSPasteboard(name: NSPasteboard.Name("scopy-containment-\(UUID().uuidString)"))
+        let pasteboard = makeTestPasteboard()
+        defer { pasteboard.releaseGlobally() }
         let monitor = ClipboardMonitor(pasteboard: pasteboard, ingestSpoolDirectory: spool)
 
         let traversalID = UUID()
@@ -489,7 +491,8 @@ final class StorageCommitProtocolTests: XCTestCase {
         let id = UUID()
         let payload = Data(repeating: 0x7C, count: 8_192)
         let legacyEnvelope = try writeEnvelope(id: id, payload: payload, in: legacy)
-        let pasteboard = NSPasteboard(name: NSPasteboard.Name("scopy-migration-\(UUID().uuidString)"))
+        let pasteboard = makeTestPasteboard()
+        defer { pasteboard.releaseGlobally() }
 
         await Task.detached(priority: .utility) {
             ClipboardMonitor.prepareIngestSpoolDirectory(
@@ -552,8 +555,10 @@ final class StorageCommitProtocolTests: XCTestCase {
 
     func testAcknowledgingAPendingEnvelopeBesideItsTerminalMarkerRemovesThePendingCopy() throws {
         let spool = try makeTemporaryDirectory(prefix: "scopy-ingest-terminal-duplicate")
+        let pasteboard = makeTestPasteboard()
+        defer { pasteboard.releaseGlobally() }
         let monitor = ClipboardMonitor(
-            pasteboard: NSPasteboard(name: NSPasteboard.Name("scopy-terminal-dup-\(UUID().uuidString)")),
+            pasteboard: pasteboard,
             ingestSpoolDirectory: spool
         )
         let id = UUID()

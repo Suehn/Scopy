@@ -807,7 +807,7 @@ final class ClipboardServiceImageOptimizationTests: XCTestCase {
         )
         await seedStorage.close()
 
-        let board = NSPasteboard.withUniqueName()
+        let board = makeTestPasteboard()
         pasteboard = board
         let clipboardService = ClipboardBackend(
             databasePath: databasePath,

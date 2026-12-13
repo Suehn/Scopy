@@ -11,7 +11,7 @@ final class ClipboardServiceContentFilteringIntegrationTests: XCTestCase {
     private var settingsStore: SettingsStore!
 
     override func setUp() async throws {
-        pasteboard = NSPasteboard.withUniqueName()
+        pasteboard = makeTestPasteboard()
 
         tempDirectory = FileManager.default.temporaryDirectory
             .appendingPathComponent("scopy-content-filtering-integration-\(UUID().uuidString)")

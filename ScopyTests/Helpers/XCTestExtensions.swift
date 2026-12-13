@@ -1,4 +1,12 @@
+import AppKit
 import XCTest
+
+/// Two simultaneous XCTest hosts have received the same name from AppKit.
+/// Release the board with releaseGlobally() once its consumers have stopped.
+@MainActor
+func makeTestPasteboard() -> NSPasteboard {
+    NSPasteboard(name: NSPasteboard.Name("ScopyTests.\(UUID().uuidString)"))
+}
 
 /// Wait for an observable result. The timeout is a failure bound, never a success condition.
 @MainActor

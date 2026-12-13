@@ -11,7 +11,7 @@ final class ClipboardMonitorTests: XCTestCase {
     private var ingestSpoolDirectory: URL!
 
     override func setUp() async throws {
-        pasteboard = NSPasteboard.withUniqueName()
+        pasteboard = makeTestPasteboard()
         ingestSpoolDirectory = FileManager.default.temporaryDirectory
             .appendingPathComponent("scopy-clipboard-monitor-ingest-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: ingestSpoolDirectory, withIntermediateDirectories: true)

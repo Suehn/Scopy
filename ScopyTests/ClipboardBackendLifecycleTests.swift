@@ -13,7 +13,7 @@ final class ClipboardBackendLifecycleTests: XCTestCase {
         let spool = directory.appendingPathComponent("ingest", isDirectory: true)
         try FileManager.default.createDirectory(at: spool, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
-        let pasteboard = NSPasteboard.withUniqueName()
+        let pasteboard = makeTestPasteboard()
         defer { pasteboard.releaseGlobally() }
         let monitor = ClipboardMonitor(pasteboard: pasteboard, pollingInterval: 60, ingestSpoolDirectory: spool)
         let gate = TestGate()
@@ -332,7 +332,7 @@ final class ClipboardBackendLifecycleTests: XCTestCase {
         settings.pngquantCopyImageEnabled = true
         settings.showImageThumbnails = false
         await settingsStore.save(settings)
-        let pasteboard = NSPasteboard.withUniqueName()
+        let pasteboard = makeTestPasteboard()
         let backend = ClipboardBackend(
             databasePath: directory.appendingPathComponent("clipboard.db").path,
             settingsStore: settingsStore, monitorPasteboardName: pasteboard.name.rawValue,
@@ -391,7 +391,7 @@ final class ClipboardBackendLifecycleTests: XCTestCase {
         await seed.close()
         let settings = SettingsStore(suiteName: directory.appendingPathComponent("settings").path)
         await settings.save(.default)
-        let pasteboard = NSPasteboard.withUniqueName()
+        let pasteboard = makeTestPasteboard()
         let backend = ClipboardBackend(
             databasePath: databasePath, settingsStore: settings,
             monitorPasteboardName: pasteboard.name.rawValue, monitorPollingInterval: monitorPollingInterval
@@ -428,7 +428,7 @@ final class ClipboardBackendLifecycleTests: XCTestCase {
         let settingsStore = SettingsStore(suiteName: directory.appendingPathComponent("settings").path)
         await settingsStore.save(.default)
 
-        let pasteboard = NSPasteboard.withUniqueName()
+        let pasteboard = makeTestPasteboard()
         defer { pasteboard.releaseGlobally() }
         let service = ClipboardBackend(
             databasePath: databasePath,
