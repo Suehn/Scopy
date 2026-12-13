@@ -83,6 +83,7 @@
 		1D55B8531231065B01EF89B1 /* KaTeX_Fraktur-Regular.ttf in Resources */ = {isa = PBXBuildFile; fileRef = A690791438CF49B62239C05F /* KaTeX_Fraktur-Regular.ttf */; };
 		1D9DCE923835D9DC887A7D90 /* LaunchAtLogin.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB829154EBE8562BE8C6E2ED /* LaunchAtLogin.swift */; };
 		1DDF3DB3DA964EBA8630A8A7 /* HistoryListHoverWebViewTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 66FBCACE7E0DE466D0E73231 /* HistoryListHoverWebViewTests.swift */; };
+		1DEACC5A393F71BF6B26FDBA /* HistoryTableView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 77B948041847C405028654F3 /* HistoryTableView.swift */; };
 		1E32DCAA15E8B64396D2CBED /* HistoryItemInteractionState.swift in Sources */ = {isa = PBXBuildFile; fileRef = 514610AEEA6EF3C593119BDE /* HistoryItemInteractionState.swift */; };
 		1EE8D91926401AF1FEE54592 /* WebViewLifecycleTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 916B40014CC1AF81D9893229 /* WebViewLifecycleTests.swift */; };
 		1EF748B0035D35C6E05C23AE /* PinnedPreviewControllerTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 753E825FB74D799376C6A8B4 /* PinnedPreviewControllerTests.swift */; };
@@ -428,6 +429,7 @@
 		A4433C4ACC64F0D5DF5DA717 /* ScopyApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1072DE11C8E9ECC684565EA3 /* ScopyApp.swift */; };
 		A53616CF46AE70CDE7D2B0F2 /* KaTeX_Size2-Regular.woff2 in Resources */ = {isa = PBXBuildFile; fileRef = C7E55F940607C8C9FC85A39D /* KaTeX_Size2-Regular.woff2 */; };
 		A62A0EB668775962020562C4 /* LinkEnrichmentTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 27833E5F87FE84BAF1B0E42D /* LinkEnrichmentTests.swift */; };
+		A63C313C8DAE1FA6BBDC9786 /* HistoryTableView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 77B948041847C405028654F3 /* HistoryTableView.swift */; };
 		A6F593655A42AB21104FC556 /* HeaderView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4059379693354F029F0086D1 /* HeaderView.swift */; };
 		A70C1D85CCEB51C4F1382DE5 /* KaTeX_Size2-Regular.ttf in Resources */ = {isa = PBXBuildFile; fileRef = 4A59DA66E57493CA04F53377 /* KaTeX_Size2-Regular.ttf */; };
 		A8E93DEC26BD25C4A598EFA2 /* HistoryContentRevisionReconciliationSnapshot.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3F163742F783947B43CC957A /* HistoryContentRevisionReconciliationSnapshot.swift */; };
@@ -614,6 +616,7 @@
 		F57DEF5DFEC07FE9586910EA /* AppStateTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = C8E1D7C3153B156AF59F4FBD /* AppStateTests.swift */; };
 		F6540D0D8E2DBCE2E58790B1 /* HistoryItemRowLabel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2DAC5E57A543769DA521D9FB /* HistoryItemRowLabel.swift */; };
 		F709D7207473885FDC5C18D7 /* SearchStateMachineTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2B74B9321A306FE81A60891D /* SearchStateMachineTests.swift */; };
+		F721BFFBCB2EEED3019DCF44 /* HistoryTableView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 77B948041847C405028654F3 /* HistoryTableView.swift */; };
 		F782F226273CDC46067A65B9 /* HistoryItemView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5901BA87F11FC6F4D1E7C673 /* HistoryItemView.swift */; };
 		F7EB584B89AE2D90AAD76F98 /* ClipboardItemContentRevision.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2BA9830C77C791D330AD2523 /* ClipboardItemContentRevision.swift */; };
 		F806D8F110DD4E13B251BD0F /* HotKeyRecorder.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3A1E175FDD120FFDD7F1D4E4 /* HotKeyRecorder.swift */; };
@@ -802,6 +805,7 @@
 		74C9D67BDF3FC3265BE88014 /* Scopy.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Scopy.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		74EE7FAABB8A5254A7DD0645 /* MarkdownPreviewLayoutScalePreference.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MarkdownPreviewLayoutScalePreference.swift; sourceTree = "<group>"; };
 		753E825FB74D799376C6A8B4 /* PinnedPreviewControllerTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PinnedPreviewControllerTests.swift; sourceTree = "<group>"; };
+		77B948041847C405028654F3 /* HistoryTableView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HistoryTableView.swift; sourceTree = "<group>"; };
 		7836A2D126F3A98770E8FE98 /* code-fence-paths.md */ = {isa = PBXFileReference; lastKnownFileType = net.daringfireball.markdown; path = "code-fence-paths.md"; sourceTree = "<group>"; };
 		7854D4BF872E9A35EDC0F3E2 /* HistoryItemPreviewCoordinator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HistoryItemPreviewCoordinator.swift; sourceTree = "<group>"; };
 		78B1C2A3C6505AD7597DFF7C /* PopoverWindowObserver.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PopoverWindowObserver.swift; sourceTree = "<group>"; };
@@ -1312,6 +1316,7 @@
 				110E1C880F438F88E561BCB0 /* HistoryRelativeTimeClock.swift */,
 				AAF9F2E88146BF920BE9F5C0 /* HistoryRowLiveStateFanout.swift */,
 				E5AC24893A200F18B7ADA495 /* HistoryRowThumbnailLifecycleScheduler.swift */,
+				77B948041847C405028654F3 /* HistoryTableView.swift */,
 				2FB682C6821A76CC0DEA73CA /* HoverPreviewImageCache.swift */,
 				9CFA9E9A2101790657BF92E8 /* HoverPreviewImageQualityPolicy.swift */,
 				2A1B869A2AD61B9EF2050898 /* HoverPreviewIntentController.swift */,
@@ -1963,6 +1968,7 @@
 				DAD775383AE3C0CD9CB3A37D /* HistoryRowLiveStateFanoutTests.swift in Sources */,
 				FB3E2869AFC1A526CCFB26EC /* HistoryRowThumbnailLifecycleScheduler.swift in Sources */,
 				F1736ED3E5D923DFA48453E0 /* HistoryRowThumbnailLifecycleSchedulerTests.swift in Sources */,
+				1DEACC5A393F71BF6B26FDBA /* HistoryTableView.swift in Sources */,
 				22CAC8D2216EF5F939B413B0 /* HistoryViewModel.swift in Sources */,
 				EB332D5EDFB4358652AFBBA7 /* HistoryViewModelRegressionTests.swift in Sources */,
 				8E09FFE67101D5769C94AB65 /* HotKeyRecorder.swift in Sources */,
@@ -2129,6 +2135,7 @@
 				DC7CCB8214221E6C84AF1EBB /* HistoryRowLiveStateFanoutTests.swift in Sources */,
 				8D97DFF3F3FF7D3AEEB5CF51 /* HistoryRowThumbnailLifecycleScheduler.swift in Sources */,
 				4D8AE220728D3AE17D6674EE /* HistoryRowThumbnailLifecycleSchedulerTests.swift in Sources */,
+				F721BFFBCB2EEED3019DCF44 /* HistoryTableView.swift in Sources */,
 				18A0B29008644A161F357EEA /* HistoryViewModel.swift in Sources */,
 				8490E8B273E3D76DA6B8BAEA /* HistoryViewModelRegressionTests.swift in Sources */,
 				0FD74D15059EA77E63270E96 /* HotKeyRecorder.swift in Sources */,
@@ -2278,6 +2285,7 @@
 				D018A4208933919584492F78 /* HistoryRequestLifecycle.swift in Sources */,
 				BEED1CDB41322BE3059E7A7B /* HistoryRowLiveStateFanout.swift in Sources */,
 				FE1B7934B9FC6C5F1123E8F4 /* HistoryRowThumbnailLifecycleScheduler.swift in Sources */,
+				A63C313C8DAE1FA6BBDC9786 /* HistoryTableView.swift in Sources */,
 				0E35E9B208BDFBB26FE28364 /* HistoryViewModel.swift in Sources */,
 				F806D8F110DD4E13B251BD0F /* HotKeyRecorder.swift in Sources */,
 				74216586C5DB28A55AC3D70B /* HotKeyRecorderView.swift in Sources */,

@@ -40,128 +40,54 @@ struct HistoryListView: View {
     @State private var presentation = HoverPreviewPresentation()
     @State private var programmaticScrollGate = ListProgrammaticScrollGate()
 
-    /// The section header rows, the list's top for `HistoryViewModel.scrollListToTop`.
-    private static let pinnedHeaderID = "History.PinnedHeader"
-    private static let recentHeaderID = "History.RecentHeader"
-
     private static let isUITesting: Bool = ProcessInfo.processInfo.arguments.contains("--uitesting")
     private static let isScrollProfile: Bool = ProcessInfo.processInfo.environment["SCOPY_SCROLL_PROFILE"] == "1"
     private static let profileAccessibility: Bool = ProcessInfo.processInfo.environment["SCOPY_PROFILE_ACCESSIBILITY"] == "1"
     private static let shouldExposeAccessibility: Bool = isScrollProfile ? profileAccessibility : isUITesting
 
     var body: some View {
-        // List (NSTableView underneath) recycles row views; a ScrollView + LazyVStack kept every
-        // row it had shown alive (~500 MB for 10k items against ~50 MB).
-        // The List stays mounted when a search has no rows; the empty and loading states are a
-        // leaf overlay, so this body never reads `isLoading` or the filter state.
-        ScrollViewReader { proxy in
-            let _ = ScrollPerformanceProfile.incrementCounter(name: "list.body")
-            List {
-                // Read each observed collection once so the body registers one dependency per property.
-                let pinned = historyViewModel.pinnedItems
-                let unpinned = historyViewModel.unpinnedItems
-                // Rows are built inside ForEach child closures, where every @Observable read installs its own
-                // observation and copies the access list; read the shared state once here and pass values down.
-                let rowContext = HistoryRowContext(
-                    settings: settingsViewModel.settings,
-                    markdownWebViewController: sharedMarkdownPreview.controller
-                )
-
-                // Section titles are ordinary rows: a List Section header draws an opaque background.
-                // Pinned Section Header
-                if !pinned.isEmpty {
-                    SectionHeader(
-                        title: String(localized: "Pinned"),
-                        count: pinned.count,
-                                        isCollapsible: true,
-                        isCollapsed: historyViewModel.isPinnedCollapsed,
-                        onToggle: { historyViewModel.isPinnedCollapsed.toggle() }
-                    )
-                    .id(Self.pinnedHeaderID)
-                    .listRowInsets(EdgeInsets())
-                    .listRowBackground(Color.clear)
-                    .listRowSeparator(.hidden)
-
-                    // Pinned Items
-                    if !historyViewModel.isPinnedCollapsed {
-                        ForEach(pinned) { item in
-                            historyRow(item: item, context: rowContext)
-                        }
-                    }
-                }
-
-                // Recent Section Header (hidden while the empty overlay stands in for the list)
-                if !pinned.isEmpty || !unpinned.isEmpty {
-                    RecentSectionHeader(count: unpinned.count)
-                    .id(Self.recentHeaderID)
-                    .listRowInsets(EdgeInsets())
-                    .listRowBackground(Color.clear)
-                    .listRowSeparator(.hidden)
-                }
-
-                // Recent Items
-                ForEach(unpinned) { item in
-                    historyRow(item: item, context: rowContext)
-                }
-
-                // Load More Trigger
-                if historyViewModel.canLoadMore {
-                    LoadMoreTriggerView()
-                        .listRowInsets(EdgeInsets())
-                        .listRowBackground(Color.clear)
-                        .listRowSeparator(.hidden)
-                        .onAppear {
-                            Task { await historyViewModel.loadMore() }
-                        }
-                }
-            }
-            .listStyle(.plain)
-            .scrollContentBackground(.hidden)
-            .scrollIndicators(.automatic)
-            .accessibilityIdentifier("History.List")
-            .background(
-                ListLiveScrollObserverView(
-                    interactionCoordinator: interactionCoordinator,
-                    onScrollStart: {
-                        interactionCoordinator.beginScrolling()
-                        relativeTimeClock.scrollDidStart()
-                        historyViewModel.scrollDidStart()
-                    },
-                    onScrollEnd: {
-                        interactionCoordinator.endScrolling()
-                        relativeTimeClock.scrollDidEnd()
-                        historyViewModel.scrollDidEnd()
-                    },
-                    onScrollViewAttach: scrollViewAttachHandler,
-                    programmaticScrollGate: programmaticScrollGate
-                )
+        let _ = ScrollPerformanceProfile.incrementCounter(name: "list.body")
+        let rowContext = HistoryRowContext(
+            settings: settingsViewModel.settings,
+            markdownWebViewController: sharedMarkdownPreview.controller
+        )
+        HistoryTableView(
+            history: historyViewModel,
+            structure: historyViewModel.listStructure,
+            collapsed: historyViewModel.isPinnedCollapsed,
+            hasMore: historyViewModel.canLoadMore,
+            rowContext: rowContext,
+            scrollGate: programmaticScrollGate
+        ) { row in
+            AnyView(
+                tableContent(row, context: rowContext)
+                    // Match the previous plain list's outer insets and trailing gutter.
+                    .padding(.horizontal, ScopySpacing.md)
+                    .padding(.trailing, ScopySize.Stroke.normal)
+                    .environment(historyViewModel)
+                    .environment(settingsViewModel)
+                    .environment(\.historyRelativeTimeClock, relativeTimeClock)
             )
-            .background(ScrollFrameSamplerView())
-            .onAppear {
-                // Selection reaches rows through the fan-out, never through this body; the
-                // List is diffed only when its items change. Keyboard navigation follows here.
-                historyViewModel.rowLiveState.onSelectionChanged = { id, follow in
-                    guard follow, let id else { return }
-                    programmaticScrollGate.beginProgrammaticScroll()
-                    withAnimation(.easeInOut(duration: 0.1)) {
-                        proxy.scrollTo(id, anchor: .center)
-                    }
-                }
-                historyViewModel.scrollListToTop = {
-                    programmaticScrollGate.beginProgrammaticScroll()
-                    proxy.scrollTo(
-                        historyViewModel.pinnedItems.isEmpty ? Self.recentHeaderID : Self.pinnedHeaderID,
-                        anchor: .top
-                    )
-                }
-            }
-            .onDisappear {
-                historyViewModel.rowLiveState.onSelectionChanged = nil
-                historyViewModel.scrollListToTop = nil
-            }
         }
+        .background(
+            ListLiveScrollObserverView(
+                interactionCoordinator: interactionCoordinator,
+                onScrollStart: {
+                    interactionCoordinator.beginScrolling()
+                    relativeTimeClock.scrollDidStart()
+                    historyViewModel.scrollDidStart()
+                },
+                onScrollEnd: {
+                    interactionCoordinator.endScrolling()
+                    relativeTimeClock.scrollDidEnd()
+                    historyViewModel.scrollDidEnd()
+                },
+                onScrollViewAttach: scrollViewAttachHandler,
+                programmaticScrollGate: programmaticScrollGate
+            )
+        )
+        .background(ScrollFrameSamplerView())
         .overlay { HistoryListEmptyOverlay(openSettings: openSettings) }
-        .environment(\.historyRelativeTimeClock, relativeTimeClock)
         .background(
             HistoryWindowVisibilityObserver(clock: relativeTimeClock)
                 .allowsHitTesting(false)
@@ -238,6 +164,7 @@ struct HistoryListView: View {
     /// the pinned window must not disagree about whether an item is still there.
     @MainActor
     private func reconcileRetainedPreviewState() {
+        guard !interactionSessionStore.retainedItemIDs.isEmpty || !pinnedPreviewController.retainedItemIDs.isEmpty else { return }
         let snapshot = historyViewModel.contentRevisionReconciliationSnapshot
         interactionSessionStore.reconcile(snapshot: snapshot)
         pinnedPreviewController.reconcile(snapshot: snapshot)
@@ -403,22 +330,26 @@ struct HistoryListView: View {
         }
     }
 
-    /// The List reads each row's identity and row modifiers from the ForEach child without building
-    /// the row, so they go outside `.equatable()`: inside it the List never sees them.
-    private func historyRow(item: ClipboardItemDTO, context: HistoryRowContext) -> some View {
-        HistoryLiveRow(item: item, context: context, fanout: historyViewModel.rowLiveState) { item, context, live in
-            historyRowContent(item: item, context: context, live: live)
+    @ViewBuilder
+    private func tableContent(_ row: HistoryTableView.Row, context: HistoryRowContext) -> some View {
+        switch row {
+        case .pinnedHeader:
+            PinnedSectionHeader()
+        case .recentHeader:
+            RecentSectionHeader()
+        case .more:
+            LoadMoreTriggerView()
+                .onAppear { Task { await historyViewModel.loadMore() } }
+        case .item(let id):
+            if let item = historyViewModel.itemForDisplay(id: id) {
+                HistoryLiveRow(item: item, context: context, fanout: historyViewModel.rowLiveState) { item, context, live in
+                    historyRowContent(item: item, context: context, live: live)
+                }
+                .equatable()
+                // A recycled host must never hand its task, selection or preview state to another ID.
+                .id(id)
+            }
         }
-        .equatable()
-        // Keep this explicit identity. ForEach already identifies the child by `item.id`, but
-        // without `.id` the List's NSTableView loses its measured row heights on every update
-        // and re-tiles from the estimate, which moves the content under the viewport when a page
-        // lands or a fast scroll ends. Removing it (456abdf) was bisected on device as the cause
-        // of the scroll-stop jump on 2026-09-25.
-        .id(item.id)
-        .listRowInsets(EdgeInsets())
-        .listRowBackground(Color.clear)
-        .listRowSeparator(.hidden)
     }
 
     @ViewBuilder
@@ -502,7 +433,7 @@ private struct HistoryListEmptyOverlay: View {
     let openSettings: (() -> Void)?
 
     var body: some View {
-        if historyViewModel.items.isEmpty {
+        if historyViewModel.loadedCount == 0 {
             if historyViewModel.isLoading {
                 ProgressView()
                     .controlSize(.small)
@@ -518,20 +449,28 @@ private struct HistoryListEmptyOverlay: View {
     }
 }
 
-/// Keeps the high-frequency scroll flag out of `HistoryListView.body`'s Observation dependency
-/// set. Only this small header redraws when scrolling starts or ends; row construction remains
-/// driven by item/selection/popover changes.
-/// Reads `isScrolling` here, not in the List body: it changes per scroll and would otherwise
-/// rebuild every row.
-private struct RecentSectionHeader: View {
+/// Header counts and the scroll flag update independently of the table's row hosts.
+private struct PinnedSectionHeader: View {
     @Environment(HistoryViewModel.self) private var historyViewModel
 
-    let count: Int
+    var body: some View {
+        SectionHeader(
+            title: String(localized: "Pinned"),
+            count: historyViewModel.listStructure.pinnedCount,
+            isCollapsible: true,
+            isCollapsed: historyViewModel.isPinnedCollapsed,
+            onToggle: { historyViewModel.isPinnedCollapsed.toggle() }
+        )
+    }
+}
+
+private struct RecentSectionHeader: View {
+    @Environment(HistoryViewModel.self) private var historyViewModel
 
     var body: some View {
         SectionHeader(
             title: String(localized: "Recent"),
-            count: count,
+            count: historyViewModel.listStructure.recentCount,
             isScrolling: historyViewModel.isScrolling
         )
     }
@@ -554,7 +493,7 @@ private struct ScrollFrameSamplerView: View {
 }
 
 /// Shared list state a row needs, captured once per list update instead of read per row.
-private struct HistoryRowContext: Equatable {
+struct HistoryRowContext: Equatable {
     let settings: SettingsDTO
     let markdownWebViewController: MarkdownPreviewWebViewController
 
@@ -563,12 +502,8 @@ private struct HistoryRowContext: Equatable {
     }
 }
 
-/// Holds one row's live state (selection, search evidence) as local state fed by
-/// `HistoryRowLiveStateFanout`, so a change re-evaluates the rows it concerns instead of the List
-/// body (which re-initializes every ForEach child and diffs every loaded id).
-///
-/// `Equatable` so a List update skips the body of every row whose item and context are unchanged;
-/// the content closure is not compared, so it builds the row only from the values it is passed.
+/// Selection, evidence and hover presentation remain local to this row. Compare the
+/// inputs to the content closure so a replacement need not rebuild unchanged hosts.
 private struct HistoryLiveRow<Content: View>: View, Equatable {
     @Environment(HistoryViewModel.self) private var historyViewModel
 
@@ -632,8 +567,6 @@ private struct HistoryListStateObservers: View {
             .onChange(of: historyViewModel.loadedCount) { _, _ in onWorkloadChange() }
             .onChange(of: historyViewModel.totalCount) { _, _ in onWorkloadChange() }
             .onChange(of: historyViewModel.canLoadMore) { _, _ in onWorkloadChange() }
-            .onChange(of: historyViewModel.projectionGeneration) { _, _ in onWorkloadChange() }
-            .onChange(of: historyViewModel.searchMatchContexts.count) { _, _ in onWorkloadChange() }
             .onChange(of: historyViewModel.isLoading) { _, _ in onWorkloadChange() }
             .onChange(of: historyViewModel.contentRevisionReconciliationToken) { _, _ in
                 onContentRevisionReconciliation()

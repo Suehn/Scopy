@@ -18,7 +18,7 @@ struct HistoryRowLiveState: Equatable {
 ///
 /// Rows keep their own copy of `HistoryRowLiveState` and subscribe here while visible, so a
 /// selection or evidence change re-renders only the affected rows instead of re-evaluating the
-/// whole `List` body and diffing every loaded item.
+/// table or its section identities.
 @MainActor
 final class HistoryRowLiveStateFanout {
     /// Identifies one mounted row, independently of the item's identity. Pinning or list
@@ -39,7 +39,7 @@ final class HistoryRowLiveStateFanout {
 
     private(set) var selectedID: UUID?
     private(set) var presentedPreview: HoverPreviewPopoverState?
-    private var evidence: [UUID: SearchMatchContext] = [:]
+    private(set) var evidence: [UUID: SearchMatchContext] = [:]
     private var quickSlots: [UUID: Int] = [:]
     private var registrations: [UUID: Registration] = [:]
 
@@ -111,6 +111,17 @@ final class HistoryRowLiveStateFanout {
         evidence = next
         for (itemID, registration) in registrations where previous[itemID] != next[itemID] {
             registration.sink(state(for: itemID))
+        }
+    }
+
+    /// The fan-out owns the only persistent evidence dictionary. Paging mutates just
+    /// the appended keys, without copying a shared dictionary of every previous match.
+    func appendEvidence(_ hits: [SearchResultHit]) {
+        for hit in hits {
+            let id = hit.item.id
+            guard let context = hit.matchContext, evidence[id] != context else { continue }
+            evidence[id] = context
+            registrations[id]?.sink(state(for: id))
         }
     }
 

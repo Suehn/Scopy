@@ -80,10 +80,7 @@ struct HistoryItemRowLabel: View {
         }
     }
 
-    /// Derived here rather than in `init`: SwiftUI re-initializes every `ForEach` child on every list
-    /// update, but a row's body only runs when the row actually changed. Building the evidence text in
-    /// `init` made each search keystroke pay one attributed string, one accessibility string and one
-    /// descriptor lookup for every loaded row.
+    /// Resolve evidence only for a mounted row whose presentation changed.
     private var searchEvidence: (text: AttributedString, accessibilityText: String)? {
         guard let searchMatchContext else { return nil }
         return (

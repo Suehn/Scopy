@@ -108,7 +108,7 @@ Scopy is a native macOS clipboard manager for users who need durable clipboard h
 | --- | --- |
 | Modes | Exact / Fuzzy / Fuzzy+ / Regex |
 | Filters | App filter, single-type filter, grouped multi-type filter |
-| Pagination | Pinned items are independent of recent pagination; the first recent unpinned page is 50 items and each automatic load-more page fetches 300 unpinned items, applied to the list in 50-row chunks |
+| Pagination | Pinned items are independent of recent pagination; the first recent unpinned page is 50 items and each automatic load-more page fetches up to 300 unpinned items and publishes them together. A new thumbnail appears as soon as it is ready, including during scrolling |
 | Responsiveness | Production search dispatch uses `0ms` debounce; queries of at most two characters use a minimum `16ms` coalescing delay |
 | Fuzzy / Fuzzy+ | May return a staged first page, but must converge to complete full-history results |
 | Exact | The trimmed query, inner whitespace and punctuation included, matches as one case-insensitive literal substring of the content or note (canonically equivalent text matches; diacritics and width are not folded), for ASCII and non-ASCII alike: `ello` finds `hello`, `数学公式` finds `学习数学公式推导`. `>= 3` characters search complete history; `<= 2` characters intentionally search only the most recent `2000` items and must say so in the UI |

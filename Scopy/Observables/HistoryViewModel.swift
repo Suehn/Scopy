@@ -73,11 +73,28 @@ final class HistoryViewModel {
     static let loadMorePageSize = 300
     static let knownContentRevisionCapacity = 4096
 
-    /// Not observed as a whole: an in-place change (pagination, total) would invalidate every
-    /// reader. Readers observe the three cells below, which `mutateProjection` writes only when
-    /// their value changes.
+    /// Keep the ordered buffers private. A view retaining an array across a page
+    /// append would force a copy of the entire prefix on the main thread.
     @ObservationIgnored private var listState = HistoryListState()
     private(set) var projectionGeneration: UInt64 = 0
+    private(set) var listStructure = ListStructure()
+    @ObservationIgnored var thumbnailDidChange: ((UUID) -> Void)?
+
+    struct ListStructure: Equatable {
+        var replacementGeneration: UInt64 = 0
+        var pinnedCount = 0
+        var recentCount = 0
+    }
+
+    func itemForDisplay(id: UUID) -> ClipboardItemDTO? { listState.item(withID: id) }
+
+    func sectionIDs(pinned: Bool, startingAt index: Int) -> [UUID] {
+        let items = pinned ? listState.pinnedItems : listState.unpinnedItems
+        return items[index...].map(\.id)
+    }
+
+    func sectionIndex(of id: UUID) -> Int? { listState.sectionIndex(of: id) }
+
     private(set) var totalCount = 0
     private(set) var canLoadMore = false
     @ObservationIgnored private var contentRevisionRegistry =
@@ -123,20 +140,17 @@ final class HistoryViewModel {
     #if DEBUG
     func replaceItemsForTesting(_ newItems: [ClipboardItemDTO]) {
         let currentItems = excludingKnownDeletedItems(newItems)
-        if isUnfilteredList { searchMatchContexts.removeAll(keepingCapacity: true) }
+        if isUnfilteredList { rowLiveState.replaceEvidence([:]) }
         mutateProjection { $0.replaceItemsForTesting(currentItems) }
     }
     #endif
 
     var loadedCount: Int {
-        _ = projectionGeneration
-        return listState.loadedCount
+        listStructure.pinnedCount + listStructure.recentCount
     }
 
     /// Evidence reaches rows through `rowLiveState`; the List body never reads this map.
-    private(set) var searchMatchContexts: [UUID: SearchMatchContext] = [:] {
-        didSet { rowLiveState.replaceEvidence(searchMatchContexts) }
-    }
+    var searchMatchContexts: [UUID: SearchMatchContext] { rowLiveState.evidence }
 
     func searchMatchContext(for itemID: UUID) -> SearchMatchContext? {
         searchMatchContexts[itemID]
@@ -362,8 +376,7 @@ final class HistoryViewModel {
             )
             for read in activeHistoryReads.values { read.recordThumbnail(thumbnail) }
             ThumbnailCache.shared.remove(path: thumbnailPath)
-            applyThumbnail(thumbnailPath, toItemID: itemID,
-                           expectedType: expectedType, expectedContentHash: expectedContentHash)
+            applyThumbnail(thumbnail)
         case .captureReadBlocked(let blocked):
             captureReadBlocked = blocked
         case .settingsChanged:
@@ -442,7 +455,7 @@ final class HistoryViewModel {
         }
         var contexts = searchMatchContexts
         for id in projected { contexts.removeValue(forKey: id) }
-        if contexts.count != searchMatchContexts.count { searchMatchContexts = contexts }
+        if contexts.count != searchMatchContexts.count { rowLiveState.replaceEvidence(contexts) }
         reconcileSelectionAfterProjectionReplacement()
         if hasActiveFilters { refreshSearchAfterHistoryChange() }
         return true
@@ -589,7 +602,7 @@ final class HistoryViewModel {
             let fetchedItems = acceptedSnapshotItems(snapshot.pinnedItems + snapshot.items, mutationSeq: snapshot.mutationSeq)
             mergeKnownContentRevisions(snapshot.pinnedItems + snapshot.items, mutationSeq: snapshot.mutationSeq)
             let acceptedIDs = Set(read.changedItemIDs.filter { contentRevisionRegistry.acceptsProjection(itemID: $0) })
-            searchMatchContexts.removeAll(keepingCapacity: true)
+            rowLiveState.replaceEvidence([:])
             mutateProjection {
                 $0.replaceRecentPage(items: fetchedItems, total: snapshot.total,
                                      continuingAfter: snapshot.nextCursor, mutationSeq: snapshot.mutationSeq)
@@ -623,41 +636,13 @@ final class HistoryViewModel {
     }
 
     private func applyThumbnails(from read: HistoryReadChanges) {
-        for thumbnail in read.thumbnails.values {
-            applyThumbnail(thumbnail.path, toItemID: thumbnail.itemID,
-                           expectedType: thumbnail.expectedType,
-                           expectedContentHash: thumbnail.expectedContentHash)
-        }
+        for thumbnail in read.thumbnails.values { applyThumbnail(thumbnail) }
     }
 
-    private func applyThumbnail(
-        _ thumbnailPath: String,
-        toItemID itemID: UUID,
-        expectedType: ClipboardItemType,
-        expectedContentHash: String
-    ) {
-        guard let index = indexOfItem(withID: itemID) else { return }
-        let existing = items[index]
-        guard existing.type == expectedType,
-              existing.contentHash == expectedContentHash,
-              existing.thumbnailPath != thumbnailPath else { return }
-        let updated = ClipboardItemDTO(
-            id: existing.id,
-            type: existing.type,
-            contentHash: existing.contentHash,
-            plainText: existing.plainText,
-            note: existing.note,
-            appBundleID: existing.appBundleID,
-            createdAt: existing.createdAt,
-            lastUsedAt: existing.lastUsedAt,
-            isPinned: existing.isPinned,
-            sizeBytes: existing.sizeBytes,
-            fileSizeBytes: existing.fileSizeBytes,
-            thumbnailPath: thumbnailPath,
-            storageRef: existing.storageRef,
-            useCount: existing.useCount
-        )
-        setItemIfChanged(at: index, to: updated)
+    private func applyThumbnail(_ thumbnail: HistoryReadChanges.Thumbnail) {
+        guard listState.updateThumbnail(thumbnail) else { return }
+        projectionGeneration = listState.projectionGeneration
+        thumbnailDidChange?(thumbnail.itemID)
     }
 
     private func scheduleStorageDetailsRefresh(version: HistoryRequestLifecycle.Version) {
@@ -706,10 +691,9 @@ final class HistoryViewModel {
         Task { await loadMore() }
     }
 
-    /// Rows applied per chunk; chunks are 20 ms apart so a page costs a few short List updates
-    /// instead of one long one while the user is still scrolling. Every update makes the table
-    /// re-query all row heights, so fewer, larger chunks cost less than many small ones.
-    static let loadMoreApplyChunkRows = 50
+    /// Search can replace a staged ranking. Keep intermediate results usable and
+    /// cancellation points between batches, with matching evidence in each one.
+    private static let searchPageChunkRows = 50
 
     func loadMore() async {
         ScrollPerformanceProfile.shared.incrementCounter(name: "list.load_more_attempt")
@@ -780,32 +764,30 @@ final class HistoryViewModel {
                     defer { activeHistoryReads.removeValue(forKey: readID) }
                     let page = try await service.fetchHistoryPage(limit: Self.loadMorePageSize, after: cursor)
                     guard requests.isCurrent(currentVersion) else { return }
+                    let started = ScrollPerformanceProfile.isEnabled ? CFAbsoluteTimeGetCurrent() : nil
+                    defer {
+                        if let started {
+                            ScrollPerformanceProfile.shared.recordTiming(
+                                name: "list.recent_page_apply_ms", elapsedMs: (CFAbsoluteTimeGetCurrent() - started) * 1_000
+                            )
+                        }
+                    }
                     prewarmDisplayText(for: excludingKnownDeletedItems(page.items))
-                    var start = 0
-                    repeat {
-                        if start > 0 {
-                            try? await Task.sleep(nanoseconds: 20_000_000)
-                            guard requests.isCurrent(currentVersion) else { return }
-                        }
-                        let end = min(page.items.count, start + Self.loadMoreApplyChunkRows)
-                        let chunk = page.items[start..<end]
-                        let continuation = end == page.items.count
-                            ? page.nextCursor : chunk.last.map(RecentHistoryCursor.init)
-                        let accepted = acceptedSnapshotItems(Array(chunk), mutationSeq: page.mutationSeq)
-                        mergeKnownContentRevisions(Array(chunk), mutationSeq: page.mutationSeq)
-                        let acceptedIDs = Set(read.changedItemIDs.filter {
-                            contentRevisionRegistry.acceptsProjection(itemID: $0)
-                        })
-                        mutateProjection {
-                            $0.appendRecentPage(items: accepted, continuingAfter: continuation,
-                                                mutationSeq: page.mutationSeq)
-                            read.merge(after: page.mutationSeq, into: &$0, accepting: acceptedIDs.contains)
-                            $0.updateTotalCount(page.total, mutationSeq: page.mutationSeq)
-                        }
-                        applyThumbnails(from: read)
-                        reconcileSelectionAfterProjectionReplacement()
-                        start = end
-                    } while start < page.items.count
+                    // One bounded tail transaction. Reconcile writes received during the
+                    // fetch once, then publish the new cursor and all rows together.
+                    let accepted = acceptedSnapshotItems(page.items, mutationSeq: page.mutationSeq)
+                    mergeKnownContentRevisions(page.items, mutationSeq: page.mutationSeq)
+                    let acceptedIDs = Set(read.changedItemIDs.filter {
+                        contentRevisionRegistry.acceptsProjection(itemID: $0)
+                    })
+                    mutateProjection {
+                        $0.appendRecentPage(items: accepted, continuingAfter: page.nextCursor,
+                                            mutationSeq: page.mutationSeq)
+                        read.merge(after: page.mutationSeq, into: &$0, accepting: acceptedIDs.contains)
+                        $0.updateTotalCount(page.total, mutationSeq: page.mutationSeq)
+                    }
+                    applyThumbnails(from: read)
+                    reconcileSelectionAfterProjectionReplacement()
                     searchCoverage = .complete
                 }
             } catch {
@@ -1318,8 +1300,7 @@ final class HistoryViewModel {
 
     // MARK: - Private
 
-    // Prewarm a fetched page once, before publishing its first chunk. These caches cancel
-    // superseded requests, so prewarming each chunk would discard unfinished work.
+    // Each cache cancels superseded work. Schedule once for the whole fetched page.
     private func prewarmDisplayText(for items: [ClipboardItemDTO]) {
         guard !items.isEmpty else { return }
         ClipboardItemDisplayText.shared.prewarm(items: items)
@@ -1430,6 +1411,13 @@ final class HistoryViewModel {
                 _ = state.setItemIfChanged(at: index, to: item, mutationSeq: known)
             }
         }
+        // A thumbnail may finish while the backend is assembling the result or
+        // while a later search batch is buffered. Replay only this batch's IDs.
+        for read in activeHistoryReads.values where !read.thumbnails.isEmpty {
+            for item in items {
+                if let thumbnail = read.thumbnails[item.id] { applyThumbnail(thumbnail) }
+            }
+        }
     }
 
     private func replaceSearchPage(with result: SearchResultPage, skippingIdenticalRefine: Bool = false) {
@@ -1452,7 +1440,7 @@ final class HistoryViewModel {
             return
         }
         // Evidence first: rows created for the new page read theirs when they are built.
-        searchMatchContexts = contexts
+        rowLiveState.replaceEvidence(contexts)
         mutateProjection {
             $0.replacePage(items: resultItems, total: result.total, hasMore: result.hasMore, mutationSeq: result.mutationSeq)
         }
@@ -1492,19 +1480,13 @@ final class HistoryViewModel {
         var start = 0
         while start < sourceHits.count {
             guard requests.isCurrent(version) else { return false }
-            let end = min(start + Self.loadMoreApplyChunkRows, sourceHits.count)
+            let end = min(start + Self.searchPageChunkRows, sourceHits.count)
             let hits = acceptedSearchHits(Array(sourceHits[start..<end]), mutationSeq: result.mutationSeq)
             let resultItems = hits.map(\.item)
 
             // Publish each chunk's evidence and rows in the same actor turn. Yield only after
             // both are ready, so a newly visible search result never loses its match evidence.
-            var mergedContexts = searchMatchContexts
-            for hit in hits {
-                if let matchContext = hit.matchContext {
-                    mergedContexts[hit.item.id] = matchContext
-                }
-            }
-            searchMatchContexts = mergedContexts
+            rowLiveState.appendEvidence(hits)
             ScrollPerformanceProfile.shared.incrementCounter(name: "list.pagination_search_chunk")
             mutateProjection {
                 $0.appendPage(
@@ -1517,7 +1499,7 @@ final class HistoryViewModel {
             recordSearchVersions(resultItems, snapshotVersion: result.mutationSeq)
             start = end
             if start < sourceHits.count {
-                // Match recent-history paging: allow layout to commit before the next chunk.
+                // A new query or deletion can supersede the buffered results here.
                 try? await Task.sleep(nanoseconds: 20_000_000)
             }
         }
@@ -1539,7 +1521,11 @@ final class HistoryViewModel {
 
     @discardableResult
     private func removeItem(withID id: UUID, mutationSeq: Int64? = nil) -> Bool {
-        searchMatchContexts.removeValue(forKey: id)
+        if searchMatchContexts[id] != nil {
+            var contexts = searchMatchContexts
+            contexts.removeValue(forKey: id)
+            rowLiveState.replaceEvidence(contexts)
+        }
         if selectedID == id {
             selectedID = nil
             lastSelectionSource = .programmatic
@@ -1567,11 +1553,17 @@ final class HistoryViewModel {
         return timing.searchDebounceNs
     }
 
-    /// The only way the projection changes: applies `change` and then writes each observed cell
-    /// only if its value moved, so a pagination-only or total-only update leaves the rows alone.
+    /// Structural mutations publish counts and a replacement generation. Thumbnails
+    /// use the separate per-ID path above and never change the table structure.
     private func mutateProjection(_ change: (inout HistoryListState) -> Void) {
         protectRetainedContent()
         change(&listState)
+        let structure = ListStructure(
+            replacementGeneration: listState.replacementGeneration,
+            pinnedCount: listState.pinnedItems.count,
+            recentCount: listState.unpinnedItems.count
+        )
+        if structure != listStructure { listStructure = structure }
         if projectionGeneration != listState.projectionGeneration {
             projectionGeneration = listState.projectionGeneration
             if quickSlotHintsVisible { fanOutQuickSlots() }

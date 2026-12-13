@@ -19,12 +19,8 @@ struct HistoryRowThumbnailLifecycleScheduler {
         /// Main-actor, like `ThumbnailCache`: the non-Sendable image never crosses an actor boundary.
         var loadImage: @MainActor (String, TaskPriority) async -> NSImage?
         var isScrolling: () -> Bool
-        var sleep: (UInt64) async -> Void
         var isCancelled: () -> Bool
     }
-
-    private static let scrollSettleSleepNanoseconds: UInt64 = 80_000_000
-    private static let maxScrollSettleAttempts = 20
 
     private let dependencies: Dependencies
 
@@ -36,7 +32,6 @@ struct HistoryRowThumbnailLifecycleScheduler {
                     await ThumbnailCache.shared.loadImage(path: path, priority: priority)
                 },
                 isScrolling: { interactionCoordinator.isScrolling },
-                sleep: { nanoseconds in try? await Task.sleep(nanoseconds: nanoseconds) },
                 isCancelled: { Task.isCancelled }
             )
         )
@@ -65,16 +60,8 @@ struct HistoryRowThumbnailLifecycleScheduler {
         guard let image = await dependencies.loadImage(path, priority) else { return nil }
         guard !dependencies.isCancelled() else { return nil }
 
-        await waitForScrollingToSettleIfNeeded()
-        guard !dependencies.isCancelled() else { return nil }
-
+        // The row checks both path and task identity before displaying this image. Waiting
+        // for scroll-end here would outlive a visible row during continuous scrolling.
         return CommitResult(path: path, image: image, source: .loaded)
-    }
-
-    private func waitForScrollingToSettleIfNeeded() async {
-        for _ in 0..<Self.maxScrollSettleAttempts where dependencies.isScrolling() {
-            await dependencies.sleep(Self.scrollSettleSleepNanoseconds)
-            if dependencies.isCancelled() { return }
-        }
     }
 }

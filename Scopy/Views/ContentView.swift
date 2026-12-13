@@ -25,7 +25,7 @@ struct ContentView: View {
                         Task { await appState.start() }
                     },
                     onCopyDiagnostics: {
-                        appState.copyStartupDiagnosticsToPasteboard()
+                        appState.copyStartupDiagnostics(to: .general)
                     },
                     openSettings: appState.openSettingsHandler
                 )

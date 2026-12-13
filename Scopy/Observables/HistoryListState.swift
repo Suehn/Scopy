@@ -19,8 +19,13 @@ struct HistoryListState {
     /// Bumped on every `items` mutation. Observing this instead of `items` avoids SwiftUI's
     /// element-wise array comparison (O(loaded plain-text bytes)) on the main thread.
     private(set) var projectionGeneration: UInt64 = 0
+    /// Appends preserve both section prefixes. A replacement, move or edit invalidates
+    /// that guarantee even when SwiftUI coalesces it with a subsequent page.
+    private(set) var replacementGeneration: UInt64 = 0
+
     private struct ItemPosition {
         let index: Int
+        let sectionIndex: Int
         var mutationSeq: Int64?
     }
     private var itemIndexByID: [UUID: ItemPosition] = [:]
@@ -128,7 +133,10 @@ struct HistoryListState {
         for item in newItems {
             guard itemIndexByID[item.id] == nil else { continue }
             accepted.append(item)
-            itemIndexByID[item.id] = ItemPosition(index: index, mutationSeq: mutationSeq)
+            itemIndexByID[item.id] = ItemPosition(
+                index: index, sectionIndex: item.isPinned ? pinnedItems.count : unpinnedItems.count,
+                mutationSeq: mutationSeq
+            )
             if item.isPinned {
                 pinnedItems.append(item)
             } else {
@@ -167,6 +175,8 @@ struct HistoryListState {
         itemIndexByID[id]?.index
     }
 
+    func sectionIndex(of id: UUID) -> Int? { itemIndexByID[id]?.sectionIndex }
+
     func item(at index: Int) -> ClipboardItemDTO? {
         guard items.indices.contains(index) else { return nil }
         return items[index]
@@ -184,18 +194,12 @@ struct HistoryListState {
               let current = self.item(withID: item.id),
               current.type == item.type, current.contentHash == item.contentHash,
               let thumbnailPath = current.thumbnailPath else { return item }
-        return ClipboardItemDTO(
-            id: item.id, type: item.type, contentHash: item.contentHash, plainText: item.plainText,
-            note: item.note, appBundleID: item.appBundleID, createdAt: item.createdAt,
-            lastUsedAt: item.lastUsedAt, isPinned: item.isPinned, sizeBytes: item.sizeBytes,
-            fileSizeBytes: item.fileSizeBytes, thumbnailPath: thumbnailPath, storageRef: item.storageRef,
-            useCount: item.useCount
-        )
+        return item.withThumbnailPath(thumbnailPath)
     }
 
     @discardableResult
     mutating func setItemIfChanged(at index: Int, to value: ClipboardItemDTO, mutationSeq: Int64? = nil) -> Bool {
-        guard items.indices.contains(index) else { return false }
+        guard let position = itemIndexByID[value.id], position.index == index else { return false }
         if let mutationSeq {
             guard acceptsHistoryChange(itemID: value.id, mutationSeq: mutationSeq) else { return false }
             itemIndexByID[value.id]?.mutationSeq = mutationSeq
@@ -203,21 +207,35 @@ struct HistoryListState {
         let value = preservingThumbnail(in: value)
         let previous = items[index]
         guard previous != value else { return false }
-        items[index] = value
         if previous.isPinned == value.isPinned {
-            // Same group, same position: replace in place instead of rebuilding every array.
-            projectionGeneration &+= 1
-            if value.isPinned {
-                if let groupIndex = pinnedItems.firstIndex(where: { $0.id == value.id }) {
-                    pinnedItems[groupIndex] = value
-                }
-            } else if let groupIndex = unpinnedItems.firstIndex(where: { $0.id == value.id }) {
-                unpinnedItems[groupIndex] = value
-            }
-            return true
+            replaceInSection(value, at: position)
+            replacementGeneration &+= 1
+        } else {
+            items[index] = value
+            rebuildDerivedState()
         }
-        rebuildDerivedState()
         return true
+    }
+
+    /// Updating a derivative does not change order, layout, content identity or the
+    /// history watermark. Only the mounted cell for this ID needs a new value.
+    mutating func updateThumbnail(_ thumbnail: HistoryReadChanges.Thumbnail) -> Bool {
+        guard let position = itemIndexByID[thumbnail.itemID] else { return false }
+        let item = items[position.index]
+        guard item.type == thumbnail.expectedType, item.contentHash == thumbnail.expectedContentHash,
+              item.thumbnailPath != thumbnail.path else { return false }
+        replaceInSection(item.withThumbnailPath(thumbnail.path), at: position)
+        return true
+    }
+
+    private mutating func replaceInSection(_ item: ClipboardItemDTO, at position: ItemPosition) {
+        items[position.index] = item
+        if item.isPinned {
+            pinnedItems[position.sectionIndex] = item
+        } else {
+            unpinnedItems[position.sectionIndex] = item
+        }
+        projectionGeneration &+= 1
     }
 
     @discardableResult
@@ -274,6 +292,7 @@ struct HistoryListState {
 
     private mutating func rebuildDerivedState(snapshotVersion: Int64? = nil) {
         projectionGeneration &+= 1
+        replacementGeneration &+= 1
         pinnedItems = []
         unpinnedItems = []
         pinnedItems.reserveCapacity(items.count)
@@ -285,7 +304,7 @@ struct HistoryListState {
 
         for (index, item) in items.enumerated() {
             itemIndexByID[item.id] = ItemPosition(
-                index: index,
+                index: index, sectionIndex: item.isPinned ? pinnedItems.count : unpinnedItems.count,
                 mutationSeq: [snapshotVersion, previousIndex[item.id]?.mutationSeq].compactMap { $0 }.max()
             )
             if item.isPinned {
@@ -294,5 +313,17 @@ struct HistoryListState {
                 unpinnedItems.append(item)
             }
         }
+    }
+}
+
+private extension ClipboardItemDTO {
+    func withThumbnailPath(_ path: String) -> ClipboardItemDTO {
+        ClipboardItemDTO(
+            id: id, type: type, contentHash: contentHash, plainText: plainText,
+            note: note, appBundleID: appBundleID, createdAt: createdAt,
+            lastUsedAt: lastUsedAt, isPinned: isPinned, sizeBytes: sizeBytes,
+            fileSizeBytes: fileSizeBytes, thumbnailPath: path, storageRef: storageRef,
+            useCount: useCount
+        )
     }
 }

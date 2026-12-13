@@ -175,9 +175,8 @@ final class AppState {
         startupPhase = .running
     }
 
-    func copyStartupDiagnosticsToPasteboard() {
+    func copyStartupDiagnostics(to pasteboard: NSPasteboard) {
         guard case .startupFailed(let failure) = startupPhase else { return }
-        let pasteboard = NSPasteboard.general
         pasteboard.clearContents()
         pasteboard.setString(failure.diagnostics, forType: .string)
     }

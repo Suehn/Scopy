@@ -239,9 +239,9 @@ final class AppStateTests: XCTestCase {
         let state = makeAppState(stack)
 
         await state.start()
-        state.copyStartupDiagnosticsToPasteboard()
+        state.copyStartupDiagnostics(to: stack.pasteboard)
 
-        let copied = NSPasteboard.general.string(forType: .string) ?? ""
+        let copied = stack.pasteboard.string(forType: .string) ?? ""
         XCTAssertTrue(copied.contains("Scopy startup failed"))
         XCTAssertTrue(copied.contains("InterceptingClipboardService"))
     }

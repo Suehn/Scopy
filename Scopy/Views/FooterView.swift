@@ -12,9 +12,9 @@ struct FooterView: View {
     private var summaryText: String {
         if historyViewModel.hasActiveFilters {
             if historyViewModel.totalCount < 0 {
-                return String(localized: "\(historyViewModel.items.count)+ results")
+                return String(localized: "\(historyViewModel.loadedCount)+ results")
             }
-            return String(localized: "\(historyViewModel.items.count) results")
+            return String(localized: "\(historyViewModel.loadedCount) results")
         } else if historyViewModel.totalCount < 0 {
             return String(localized: "\(historyViewModel.loadedCount)+ items")
         } else if historyViewModel.loadedCount < historyViewModel.totalCount {

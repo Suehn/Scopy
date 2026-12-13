@@ -925,7 +925,8 @@ final class HistoryViewModelRegressionTests: XCTestCase {
             }
         }
         defer { events.cancel() }
-        let viewModel = HistoryViewModel(service: service, settingsViewModel: SettingsViewModel(service: service))
+        let client = InterceptingClipboardService(base: service)
+        let viewModel = HistoryViewModel(service: client, settingsViewModel: SettingsViewModel(service: client))
         viewModel.configureTiming(.longUndoWindowRegressionTests)
         await viewModel.load()
         XCTAssertEqual(viewModel.items.map(\.id), original.prefix(50).map(\.id))
@@ -941,14 +942,24 @@ final class HistoryViewModelRegressionTests: XCTestCase {
         let firstPages = try await service.fetchRecent(limit: viewModel.items.count, offset: 0)
         XCTAssertEqual(viewModel.items.map(\.id), firstPages.map(\.id))
 
-        let loadedBeforePage = viewModel.items.count
+        // Pause a real, already-read page before its single UI commit. Newer events
+        // must win even when the returned cursor and rows predate both writes.
+        let gate = Gate()
+        client.onFetchHistoryPage = { _, proceed in
+            let page = try await proceed()
+            await gate.wait()
+            return page
+        }
         let pagination = Task { await viewModel.loadMore() }
-        await waitUntil(timeout: 2) { viewModel.items.count >= loadedBeforePage + HistoryViewModel.loadMoreApplyChunkRows }
+        await waitUntil(timeout: 2) { gate.entered == 1 }
+        XCTAssertEqual(gate.entered, 1)
         try await service.pin(itemID: original[690].id)
         _ = try await service.delete(itemID: original[600].id)
         await waitUntil(timeout: 2) { commits.count == 4 }
         for commit in commits.dropFirst(2) { await viewModel.handleEvent(.history(commit)) }
+        gate.open()
         await pagination.value
+        client.onFetchHistoryPage = nil
         for _ in 0..<3 where viewModel.canLoadMore { await viewModel.loadMore() }
 
         let authoritative = try await service.fetchRecent(limit: 1000, offset: 0)
@@ -1346,6 +1357,32 @@ final class HistoryViewModelRegressionTests: XCTestCase {
     }
 
     // MARK: - Search pagination
+
+    func testSearchKeepsThumbnailCompletedBeforeItsBufferedRowAppears() async throws {
+        let stack = try await makeStack { _ = try await $0.insertItems(125, prefix: "needle") }
+        let model = makeViewModel(stack, timing: .immediateRegressionTests)
+        try await search(model, stack, "needle", mode: .exact)
+        let path = "/tmp/ready-during-search.png"
+        var lastID: UUID?
+        stack.client.onSearch = { request, proceed in
+            let page = try await proceed()
+            let item = try XCTUnwrap(page.hits.last?.item)
+            lastID = item.id
+            XCTAssertNil(model.itemForDisplay(id: item.id))
+            await model.handleEvent(.thumbnailUpdated(
+                itemID: item.id, expectedType: item.type,
+                expectedContentHash: item.contentHash, thumbnailPath: path
+            ))
+            return page
+        }
+        defer { stack.client.onSearch = nil }
+
+        await model.loadMore()
+        let id = try XCTUnwrap(lastID)
+        XCTAssertEqual(model.itemForDisplay(id: id)?.thumbnailPath, path)
+        XCTAssertEqual(model.items.count, 125)
+        XCTAssertNotNil(model.searchMatchContext(for: id))
+    }
 
     func testSearchPaginationYieldsWithCompleteEvidenceAndPreservesOrderAndSelection() async throws {
         let stack = try await makeStack { _ = try await $0.insertItems(Self.firstTwoPages + 25, prefix: "needle") }
