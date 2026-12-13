@@ -90,20 +90,6 @@ final class ClipboardMonitorTests: XCTestCase {
 
     // MARK: - Clipboard Read Tests
 
-    func testCaptureClipboard() async {
-        monitor.setPollingInterval(5.0)
-        monitor.startMonitoring()
-
-        // Set something to clipboard
-        pasteboard.clearContents()
-        pasteboard.setString("Test clipboard content", forType: .string)
-
-        let content = await captureClipboard()
-        XCTAssertNotNil(content)
-        XCTAssertEqual(content?.type, .text)
-        XCTAssertEqual(content?.plainText, "Test clipboard content")
-    }
-
     func testReadEmptyClipboard() async {
         monitor.setPollingInterval(5.0)
         monitor.startMonitoring()
@@ -114,6 +100,41 @@ final class ClipboardMonitorTests: XCTestCase {
         let content = await captureClipboard(expectContent: false)
         // Empty clipboard returns nil
         XCTAssertNil(content)
+    }
+
+    func testPasteboardLeftWithoutTypesIsSettledOnTheSecondPoll() async {
+        monitor.setPollingInterval(5.0)
+        monitor.startMonitoring()
+        pasteboard.clearContents()
+        let cleared = pasteboard.changeCount
+        XCTAssertTrue((pasteboard.types ?? []).isEmpty)
+
+        await monitor.checkClipboard()
+        XCTAssertNotEqual(monitor.handledChangeCountForTesting, cleared,
+                          "The owner may still be filling a just-cleared pasteboard")
+        await monitor.checkClipboard()
+        XCTAssertEqual(monitor.handledChangeCountForTesting, cleared,
+                       "A pasteboard still empty at the same count must not be reread forever")
+    }
+
+    func testStopDropsAFailedDurableCaptureRetryFromThePreviousSession() async throws {
+        monitor.setPollingInterval(5.0)
+        monitor.startMonitoring()
+        // A regular file where the spool directory belongs makes the durable write fail.
+        try FileManager.default.removeItem(at: ingestSpoolDirectory)
+        try Data().write(to: ingestSpoolDirectory)
+        pasteboard.clearContents()
+        XCTAssertTrue(pasteboard.setString(String(repeating: "durable retry ", count: 5_000), forType: .string))
+        await monitor.checkClipboard()
+
+        monitor.stopMonitoring()
+        try FileManager.default.removeItem(at: ingestSpoolDirectory)
+        try FileManager.default.createDirectory(at: ingestSpoolDirectory, withIntermediateDirectories: true)
+        monitor.startMonitoring()
+        let content = await captureClipboard(expectContent: false)
+
+        XCTAssertNil(content, "A new session starts from the current changeCount")
+        XCTAssertTrue(IngestSpool.discoverPendingEnvelopeURLs(in: ingestSpoolDirectory).isEmpty)
     }
 
     func testCaptureDiscardsRepresentationsChangedByLazyProvider() async {
@@ -631,17 +652,6 @@ final class ClipboardMonitorTests: XCTestCase {
 
     // MARK: - Content Type Detection Tests
 
-    func testTextContentDetection() async {
-        monitor.setPollingInterval(5.0)
-        monitor.startMonitoring()
-
-        pasteboard.clearContents()
-        pasteboard.setString("Plain text content", forType: .string)
-
-        let content = await captureClipboard()
-        XCTAssertEqual(content?.type, .text)
-    }
-
     func testImageContentDetection() async {
         monitor.setPollingInterval(5.0)
         monitor.startMonitoring()
@@ -921,106 +931,32 @@ final class ClipboardMonitorTests: XCTestCase {
         XCTAssertNotNil(content?.rawData)
     }
 
-    // MARK: - Hash Tests (v0.md 3.2)
+    // MARK: - Hash and Size Tests
 
-    func testContentHashConsistency() async {
+    /// Text hashes ignore surrounding whitespace, NBSP/BOM padding and the line-ending spelling,
+    /// and nothing else.
+    func testTextContentHashNormalizesPaddingAndLineEndingsOnly() async {
         monitor.setPollingInterval(5.0)
         monitor.startMonitoring()
 
-        pasteboard.clearContents()
-        pasteboard.setString("Hash test content", forType: .string)
-
-        let content1 = await captureClipboard()
-        pasteboard.clearContents()
-        pasteboard.setString("Hash test content", forType: .string)
-        let content2 = await captureClipboard()
-
-        // Same content should produce same hash
-        XCTAssertEqual(content1?.contentHash, content2?.contentHash)
-    }
-
-    func testContentHashDifferent() async {
-        monitor.setPollingInterval(5.0)
-        monitor.startMonitoring()
-
-        pasteboard.clearContents()
-        pasteboard.setString("Content A", forType: .string)
-        let content1 = await captureClipboard()
-
-        pasteboard.clearContents()
-        pasteboard.setString("Content B", forType: .string)
-        let content2 = await captureClipboard()
-
-        // Different content should produce different hash
-        XCTAssertNotEqual(content1?.contentHash, content2?.contentHash)
-    }
-
-    func testTextNormalization() async {
-        monitor.setPollingInterval(5.0)
-        monitor.startMonitoring()
-
-        // Test with leading/trailing whitespace
-        pasteboard.clearContents()
-        pasteboard.setString("   normalized   ", forType: .string)
-        let content1 = await captureClipboard()
-
-        // Same text without whitespace
-        pasteboard.clearContents()
-        pasteboard.setString("normalized", forType: .string)
-        let content2 = await captureClipboard()
-
-        // Hashes should be equal after normalization
-        XCTAssertEqual(content1?.contentHash, content2?.contentHash)
-    }
-
-    func testLineEndingNormalization() async {
-        monitor.setPollingInterval(5.0)
-        monitor.startMonitoring()
-
-        // Windows line endings
-        pasteboard.clearContents()
-        pasteboard.setString("line1\r\nline2", forType: .string)
-        let content1 = await captureClipboard()
-
-        // Unix line endings
-        pasteboard.clearContents()
-        pasteboard.setString("line1\nline2", forType: .string)
-        let content2 = await captureClipboard()
-
-        // Should have same hash after normalization
-        XCTAssertEqual(content1?.contentHash, content2?.contentHash)
-    }
-
-    func testUnicodeLineSeparatorNormalization() async {
-        monitor.setPollingInterval(5.0)
-        monitor.startMonitoring()
-
-        // Unicode line separator
-        pasteboard.clearContents()
-        pasteboard.setString("line1\u{2028}line2", forType: .string)
-        let content1 = await captureClipboard()
-
-        // Unix line endings
-        pasteboard.clearContents()
-        pasteboard.setString("line1\nline2", forType: .string)
-        let content2 = await captureClipboard()
-
-        XCTAssertEqual(content1?.contentHash, content2?.contentHash)
-    }
-
-    func testNBSPAndBOMNormalization() async {
-        monitor.setPollingInterval(5.0)
-        monitor.startMonitoring()
-
-        pasteboard.clearContents()
-        pasteboard.setString("\u{FEFF}\u{00A0}Normalized\u{00A0}\u{FEFF}", forType: .string)
-        let content1 = await captureClipboard()
-
-        pasteboard.clearContents()
-        pasteboard.setString("Normalized", forType: .string)
-        let content2 = await captureClipboard()
-
-        XCTAssertEqual(content1?.contentHash, content2?.contentHash)
+        let pairs: [(String, String, sameHash: Bool)] = [
+            ("Hash test content", "Hash test content", true),
+            ("Content A", "Content B", false),
+            ("   normalized   ", "normalized", true),
+            ("line1\r\nline2", "line1\nline2", true),
+            ("line1\u{2028}line2", "line1\nline2", true),
+            ("\u{FEFF}\u{00A0}Normalized\u{00A0}\u{FEFF}", "Normalized", true),
+        ]
+        for (first, second, sameHash) in pairs {
+            pasteboard.clearContents()
+            pasteboard.setString(first, forType: .string)
+            let firstHash = await captureClipboard()?.contentHash
+            pasteboard.clearContents()
+            pasteboard.setString(second, forType: .string)
+            let secondHash = await captureClipboard()?.contentHash
+            XCTAssertNotNil(firstHash, first)
+            XCTAssertEqual(firstHash == secondHash, sameHash, "\(first.debugDescription) vs \(second.debugDescription)")
+        }
     }
 
     func testRTFContentHashUsesNormalizedPlainTextNotRawPayload() async throws {
@@ -1086,28 +1022,25 @@ final class ClipboardMonitorTests: XCTestCase {
         XCTAssertEqual(content1?.contentHash, content2?.contentHash)
     }
 
-    // MARK: - Size Calculation Tests
-
-    func testSizeCalculation() async {
+    /// Plain strings are captured as text, unchanged, with their UTF-8 size.
+    func testTextCaptureKeepsTheStringAndCountsUTF8Bytes() async {
         monitor.setPollingInterval(5.0)
         monitor.startMonitoring()
 
-        pasteboard.clearContents()
-        pasteboard.setString("12345", forType: .string) // 5 bytes
-
-        let content = await captureClipboard()
-        XCTAssertEqual(content?.sizeBytes, 5)
-    }
-
-    func testUTF8SizeCalculation() async {
-        monitor.setPollingInterval(5.0)
-        monitor.startMonitoring()
-
-        pasteboard.clearContents()
-        pasteboard.setString("你好", forType: .string) // 6 bytes in UTF-8
-
-        let content = await captureClipboard()
-        XCTAssertEqual(content?.sizeBytes, 6)
+        let texts = [
+            "Test clipboard content", "12345", "你好",
+            "Hello 👋 World 🌍 \n\t Special \"quotes\" 'and' <html>",
+            String(repeating: "a", count: 100_000),
+        ]
+        for text in texts {
+            pasteboard.clearContents()
+            pasteboard.setString(text, forType: .string)
+            let content = await captureClipboard()
+            let label = String(text.prefix(40))
+            XCTAssertEqual(content?.type, .text, label)
+            XCTAssertEqual(content?.plainText, text, label)
+            XCTAssertEqual(content?.sizeBytes, text.utf8.count, label)
+        }
     }
 
     // MARK: - Monitoring Tests
@@ -1546,34 +1479,6 @@ final class ClipboardMonitorTests: XCTestCase {
         return (envelopeURL, ingestSpoolDirectory.appendingPathComponent(try XCTUnwrap(envelope.payloadFileName)))
     }
 
-
-    func testVeryLongText() async {
-        monitor.setPollingInterval(5.0)
-        monitor.startMonitoring()
-
-        let longText = String(repeating: "a", count: 100_000) // 100KB
-
-        pasteboard.clearContents()
-        pasteboard.setString(longText, forType: .string)
-
-        let content = await captureClipboard()
-        XCTAssertEqual(content?.sizeBytes, 100_000)
-        XCTAssertNotNil(content?.contentHash)
-    }
-
-    func testSpecialCharacters() async {
-        monitor.setPollingInterval(5.0)
-        monitor.startMonitoring()
-
-        let specialText = "Hello 👋 World 🌍 \n\t\r Special \"quotes\" 'and' <html>"
-
-        pasteboard.clearContents()
-        pasteboard.setString(specialText, forType: .string)
-
-        let content = await captureClipboard()
-        XCTAssertNotNil(content)
-        XCTAssertTrue(content?.plainText.contains("👋") ?? false)
-    }
 
     func testOwnWriteDuringSuspendedCaptureIsNotRecaptured() async throws {
         monitor.setPollingInterval(5.0)

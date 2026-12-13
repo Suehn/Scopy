@@ -3,12 +3,47 @@
 import argparse
 import json
 from pathlib import Path
+import re
+import subprocess
 import uuid
 
 from run import ROOT, Session, bridge, digest, run, save, wait_for
 
 
-def export_side(app, output, domain, fixtures, resolutions):
+class ExportLog:
+    """Own one read-only unified-log stream for the app process this session launched."""
+    def __init__(self, path):
+        self.path = path
+        self.handle = path.open("w")
+        self.process = None
+
+    def start(self, app_process):
+        self.process = subprocess.Popen(["/usr/bin/log", "stream", "--style", "compact", "--level", "info",
+            "--process", str(app_process.pid), "--predicate", 'category == "export"'],
+            stdout=self.handle, stderr=subprocess.STDOUT)
+
+    def close(self):
+        if self.process is not None:
+            self.process.terminate()
+            try:
+                self.process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                self.process.kill()
+                self.process.wait()
+        self.handle.close()
+
+
+def export_observations(log_path, png):
+    logged = log_path.read_text()
+    stages = re.findall(r"Export stage \w+ -> (\w+)", logged)
+    routes = {"rasterizePDF": "pdf", "snapshotTiles": "tiled", "imageConversion": "snapshot"}
+    observed = [routes[stage] for stage in stages if stage in routes]
+    route = observed[-1] if observed else "unobserved"
+    return {"png_color_type": png.read_bytes()[25], "render_route": route, "export_stages": stages,
+            "pngquant_applied_log": "Exported PNG with pngquant:" in logged, "export_log": str(log_path)}
+
+
+def export_side(app, output, domain, fixtures, resolutions, pngquant=False, expected_route=None, expected_color=None):
     session = Session(app, output, domain, None)
     results = []
     try:
@@ -21,28 +56,41 @@ def export_side(app, output, domain, fixtures, resolutions):
                 session.env.update(SCOPY_UITEST_AUTO_EXPORT_MARKDOWN="1",
                     SCOPY_UITEST_AUTO_EXPORT_MARKDOWN_PATH=str(fixture),
                     SCOPY_UITEST_MARKDOWN_EXPORT_RESOLUTION=str(resolution),
-                    SCOPY_UITEST_FORCE_PNGQUANT_MARKDOWN_EXPORT="0",
+                    SCOPY_UITEST_FORCE_PNGQUANT_MARKDOWN_EXPORT="1" if pngquant else "0",
                     SCOPY_EXPORT_DUMP_PATH=str(png), SCOPY_EXPORT_ERROR_DUMP_PATH=str(error),
                     SCOPY_EXPORT_PASTEBOARD_NAME=pasteboard)
-                session.start(arguments=("--uitesting",), focus_window=False)
+                log_path = output / f"{name}.export.log"
+                log = ExportLog(log_path)
                 def finished():
                     assert session.process.poll() is None, "Export app exited before producing PNG"
                     assert not error.exists(), error.read_text() if error.exists() else ""
                     return png.is_file() and png.stat().st_size > 0
-                wait_for(finished, f"PNG export {name}", timeout=150)
+                try:
+                    session.start(arguments=("--uitesting",), on_launch=log.start, focus_window=False)
+                    wait_for(finished, f"PNG export {name}", timeout=150)
+                    session.observe("export-" + name)
+                    session.quit()
+                finally:
+                    log.close()
                 summary = bridge("pasteboard", pasteboard, "summary")
                 assert summary["representations"]["public.png"]["sha256"] == digest(png), "Dump and pasteboard PNG differ"
                 size = run("/usr/bin/sips", "-g", "pixelWidth", "-g", "pixelHeight", png)
                 dimensions = {line.strip().split(": ")[0]: int(line.strip().split(": ")[1])
                     for line in size.splitlines() if "pixelWidth:" in line or "pixelHeight:" in line}
                 assert dimensions["pixelWidth"] > 0 and dimensions["pixelHeight"] > 0
+                evidence = export_observations(log_path, png)
+                route, color_type = evidence["render_route"], evidence["png_color_type"]
+                if expected_route:
+                    assert route == expected_route, f"Expected {expected_route}, observed {route}; inspect export log"
+                if expected_color == "true-color":
+                    assert color_type in (2, 6), f"Expected true-color PNG, got IHDR type {color_type}"
+                elif expected_color == "palette":
+                    assert color_type == 3 and evidence["pngquant_applied_log"], "PNG did not prove successful pngquant encoding"
                 results.append({"name": name, "fixture": str(fixture), "fixture_sha256": digest(fixture),
                     "png_sha256": digest(png), "png_bytes": png.stat().st_size,
                     "resolution_percent": resolution, "dimensions": dimensions,
-                    "pasteboard": summary})
+                    "pasteboard": summary, "pngquant_requested": pngquant, **evidence})
                 save(output / f"{name}.json", results[-1])
-                session.observe("export-" + name)
-                session.quit()
         return results
     finally:
         session.close()
@@ -55,9 +103,12 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--fixture", type=Path, action="append")
     parser.add_argument("--resolution", type=int, choices=[100, 150, 200], action="append")
+    parser.add_argument("--pngquant", action="store_true", help="Enable the app's real bundled pngquant path")
+    parser.add_argument("--expect-route", choices=["snapshot", "tiled", "pdf"])
+    parser.add_argument("--expect-color", choices=["true-color", "palette"])
     args = parser.parse_args()
-    fixtures = [p.resolve() for p in (args.fixture or [ROOT / "ScopyUITests/Fixtures/user_markdown_stress.md",
-                                                     ROOT / "ScopyUITests/Fixtures/chatgpt_rich_copy_sample.md"])]
+    fixtures = [p.resolve() for p in (args.fixture or [ROOT / "ScopyTests/Fixtures/Markdown/user_markdown_stress.md",
+                                                     ROOT / "ScopyTests/Fixtures/Markdown/chatgpt_rich_copy_sample.md"])]
     output = args.output.resolve()
     assert not output.exists(), "Use a fresh output directory"
     output.mkdir(parents=True)
@@ -67,7 +118,8 @@ def main():
     try:
         for name, app in [("baseline", args.baseline), ("candidate", args.candidate)]:
             if app is not None:
-                report["sides"][name] = export_side(app.resolve(), output / name, domain, fixtures, args.resolution or [100])
+                report["sides"][name] = export_side(app.resolve(), output / name, domain, fixtures, args.resolution or [100],
+                    args.pngquant, args.expect_route, args.expect_color)
         if args.candidate:
             compared = []
             for baseline, candidate in zip(report["sides"]["baseline"], report["sides"]["candidate"], strict=True):

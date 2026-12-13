@@ -57,7 +57,7 @@ Phosphor MIT license above.
 | `rich/favicon-elebank-150.png` | [EleBank help center](https://support.platform.elebank.com/personal/zh-hk), `rel="shortcut icon"` | [Original EleBank PNG](https://cdn.wm.elebank.com/user-consult-node/assets/ele-favico.png) | 150 × 150 | `da74bf5a184e841e81a90f4bd59928f0ce489fe63ea48b09d0a5f2238617c806` |
 | `rich/favicon-hsbc-hk-32.png` | [HSBC HK FPS FAQ](https://www.hsbc.com.hk/campaigns/fps/faq/), `rel="icon"`, `sizes="32x32"` | [Original HSBC HK PNG](https://www.hsbc.com.hk/etc.clientlibs/dpws/clientlibs-public/clientlib-site/resources/favicons/favicon-32x32.png) | 32 × 32 | `e3fbe878da9f2a357e7e3f556d0c3e32b6a7c82f5bb7507f5b0878bad2a4c395` |
 
-Matching fixture copies live in `ScopyUITests/Fixtures/Assets/chatgpt-rich/`.
+Matching fixture copies live in `ScopyTests/Fixtures/Markdown/Assets/chatgpt-rich/`.
 EleBank's official identity and help-center host are linked from
 [the bank's website](https://www.elebank.com/zh-hk/).
 Only the explicitly listed hosts in `scopyLocalImageAssets.js` select these

@@ -26,6 +26,8 @@ final class FullIndexStore {
     private static let tombstoneMinCountForStale = 16
 
     private let dbPath: String
+    /// Lets an older disk cache load and catch up instead of rebuilding.
+    private let commitJournal: StorageCommitJournal?
     /// Background warm-ups skip smaller corpora, which build quickly on demand.
     private let warmupMinimumItemCount: Int
 
@@ -42,14 +44,18 @@ final class FullIndexStore {
     private(set) var persistTask: Task<Void, Never>?
     /// `mutation_seq` stamped on the disk cache while it still matches memory.
     private var persistedMutationSeq: Int64?
+    /// The latest deletion whose text must not reach the disk cache: an index persists only once
+    /// it has applied every commit through it.
+    private var deletionBarrier: Int64 = 0
     private(set) var lastWarmLoadMetrics: SearchWarmLoadMetrics?
 #if DEBUG
     private(set) var lastSnapshotSource: FullIndexSnapshotSource?
     private(set) var lastDiskCacheLoadReason: FullIndexDiskCacheLoadReason?
 #endif
 
-    init(dbPath: String, warmupMinimumItemCount: Int) {
+    init(dbPath: String, commitJournal: StorageCommitJournal?, warmupMinimumItemCount: Int) {
         self.dbPath = dbPath
+        self.commitJournal = commitJournal
         self.warmupMinimumItemCount = warmupMinimumItemCount
     }
 
@@ -84,9 +90,14 @@ final class FullIndexStore {
 
         buildGeneration &+= 1
         let generation = buildGeneration
-        let task = Task.detached(priority: .utility) { [dbPath] in
+        let task = Task.detached(priority: .utility) { [dbPath, commitJournal] in
             var metrics = SearchWarmLoadMetrics()
-            let snapshot = FullIndexStore.loadSnapshot(dbPath: dbPath, reserveSlots: estimatedCount, metrics: &metrics)
+            let snapshot = FullIndexStore.loadSnapshot(
+                dbPath: dbPath,
+                journal: commitJournal,
+                reserveSlots: estimatedCount,
+                metrics: &metrics
+            )
             await finish(generation, snapshot, metrics)
         }
         build = Build(task: task, generation: generation, trigger: trigger)
@@ -94,11 +105,12 @@ final class FullIndexStore {
 
     private static func loadSnapshot(
         dbPath: String,
+        journal: StorageCommitJournal?,
         reserveSlots: Int,
         metrics: inout SearchWarmLoadMetrics
     ) -> FullIndexSnapshot? {
         let loadStart = ProcessInfo.processInfo.systemUptime
-        let cached = SearchIndexDiskCache.loadFullSnapshot(dbPath: dbPath, metrics: &metrics)
+        let cached = SearchIndexDiskCache.loadFullSnapshot(dbPath: dbPath, journal: journal, metrics: &metrics)
         let loadMs = (ProcessInfo.processInfo.systemUptime - loadStart) * 1000
         ScopyLog.search.info("Full index disk cache load \(cached == nil ? "miss" : "hit", privacy: .public) in \(loadMs, format: .fixed(precision: 0), privacy: .public) ms")
         if let cached { return cached }
@@ -285,7 +297,8 @@ final class FullIndexStore {
     /// or a write is running. `finish` runs on the engine actor with the stamp that
     /// landed, or nil when the write failed.
     func startPersistIfNeeded(finish: @escaping @Sendable (Int64?) async -> Void) {
-        guard persistTask == nil, let index = usableIndex, let mutationSeq, persistedMutationSeq != mutationSeq else { return }
+        guard persistTask == nil, let index = usableIndex, let mutationSeq, persistedMutationSeq != mutationSeq,
+              mutationSeq >= deletionBarrier else { return }
         guard let request = SearchIndexDiskCache.makeFullPersistRequest(
             index: index,
             dbPath: dbPath,
@@ -309,5 +322,12 @@ final class FullIndexStore {
         if let mutationSeq {
             persistedMutationSeq = mutationSeq
         }
+    }
+
+    /// The disk cache was deleted after the deletion committed at `mutationSeq`; a later persist
+    /// writes only an index that no longer holds the deleted text.
+    func diskCacheDiscarded(deletedThrough mutationSeq: Int64) {
+        deletionBarrier = max(deletionBarrier, mutationSeq)
+        persistedMutationSeq = nil
     }
 }

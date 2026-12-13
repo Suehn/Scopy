@@ -346,14 +346,15 @@ public enum MarkdownExportService {
 
     @MainActor
     private static func resolvedPasteboardForExport() -> NSPasteboard {
-        let processInfo = ProcessInfo.processInfo
-        let isUITesting = processInfo.arguments.contains("--uitesting")
-        if isUITesting,
-           let name = processInfo.environment["SCOPY_EXPORT_PASTEBOARD_NAME"],
-           !name.isEmpty {
-            return NSPasteboard(name: NSPasteboard.Name(name))
-        }
-        return .general
+        exportPasteboardName(environment: ProcessInfo.processInfo.environment).map { NSPasteboard(name: $0) } ?? .general
+    }
+
+    /// An explicitly launched process (UI tests, the E2E and export-comparison drivers) may redirect export output to
+    /// a private named pasteboard. It is independent of `--uitesting`, so automation also exercises the production
+    /// export path.
+    static func exportPasteboardName(environment: [String: String]) -> NSPasteboard.Name? {
+        guard let name = environment["SCOPY_EXPORT_PASTEBOARD_NAME"], !name.isEmpty else { return nil }
+        return NSPasteboard.Name(name)
     }
 }
 

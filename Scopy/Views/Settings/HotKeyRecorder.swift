@@ -65,7 +65,7 @@ final class HotKeyRecorder: ObservableObject {
             let keyCode = UInt32(event.keyCode)
             let modifiers = carbonModifiers(from: event.modifierFlags)
 
-            if modifiers == 0 {
+            guard Self.isAcceptableShortcut(keyCode: keyCode, modifiers: modifiers) else {
                 return
             }
 
@@ -78,6 +78,19 @@ final class HotKeyRecorder: ObservableObject {
                 isApplying = false
             }
         }
+    }
+
+    nonisolated private static let functionKeyCodes: Set<Int> = [
+        kVK_F1, kVK_F2, kVK_F3, kVK_F4, kVK_F5, kVK_F6, kVK_F7, kVK_F8, kVK_F9, kVK_F10,
+        kVK_F11, kVK_F12, kVK_F13, kVK_F14, kVK_F15, kVK_F16, kVK_F17, kVK_F18, kVK_F19, kVK_F20
+    ]
+
+    /// A global shortcut needs a modifier. Shift alone would capture ordinary typing (⇧A is just "A"), so it must
+    /// be combined with ⌘, ⌃ or ⌥, except on function keys, which produce no text.
+    nonisolated static func isAcceptableShortcut(keyCode: UInt32, modifiers: UInt32) -> Bool {
+        guard modifiers != 0 else { return false }
+        let commandControlOption = UInt32(cmdKey) | UInt32(controlKey) | UInt32(optionKey)
+        return modifiers & commandControlOption != 0 || functionKeyCodes.contains(Int(keyCode))
     }
 
     private func carbonModifiers(from flags: NSEvent.ModifierFlags) -> UInt32 {

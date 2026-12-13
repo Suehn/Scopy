@@ -25,14 +25,16 @@ final class PasteboardReadSession {
         case nothing
         /// The pasteboard changed while its representations were read; reread on the next poll.
         case changedDuringRead
+        /// No types yet: the owner may still be filling the cleared pasteboard.
+        case noTypes
     }
 
     /// Detection order matters: a copied file carries both a file URL and its path as plain
     /// text, so file URLs are checked first.
     func read() async -> Outcome {
-        // Clearing and filling a pasteboard can share one change count. An empty type
-        // snapshot cannot settle that count before its representations arrive.
-        guard !types.isEmpty else { return .changedDuringRead }
+        // Clearing and filling a pasteboard can share one change count, so an empty type
+        // snapshot alone cannot settle that count; the monitor decides when it is final.
+        guard !types.isEmpty else { return .noTypes }
         let appBundleID = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
         func verified(_ rawData: ClipboardMonitor.RawClipboardData) -> Outcome {
             pasteboard.changeCount == changeCount ? .content(rawData) : .changedDuringRead

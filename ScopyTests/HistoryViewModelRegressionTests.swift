@@ -1,15 +1,28 @@
 import AppKit
 import Observation
+import SQLite3
 @testable import ScopyKit
 import XCTest
 
+/// The history view model over the real service: committed deletes and Undo, selection, quick
+/// slots, paging, search refreshes, staged refine, read/commit races and gap recovery. Every row,
+/// page, search result and commit comes from SQLite and the search engine. Interception only holds
+/// or fails a call, and a few events the backend cannot produce on demand (a gap, a thumbnail for
+/// text, a bulk commit) are synthesized over rows that really changed.
 @MainActor
 final class HistoryViewModelRegressionTests: XCTestCase {
-    func testDeleteRemovesRowImmediatelyAndCommitsAfterWindow() async {
-        let service = HistoryViewModelRegressionService(items: makeItems(count: 3))
-        let viewModel = HistoryViewModel(service: service, settingsViewModel: SettingsViewModel(service: service))
-        viewModel.configureTiming(.immediateRegressionTests)
-        defer { viewModel.stop() }
+    typealias Gate = InterceptingClipboardService.Gate
+
+    // MARK: - Undo and deletion
+
+    func testDeleteCommitsAtOnceAndTheUndoOfferExpires() async throws {
+        let stack = try await makeStack { _ = try await $0.insertItems(3) }
+        let viewModel = makeViewModel(stack, timing: .immediateRegressionTests)
+        var undoCalls = 0
+        stack.client.onUndoDelete = { _, proceed in
+            undoCalls += 1
+            return try await proceed()
+        }
         await viewModel.load()
         let target = viewModel.items[1]
 
@@ -17,23 +30,23 @@ final class HistoryViewModelRegressionTests: XCTestCase {
 
         XCTAssertFalse(viewModel.items.contains { $0.id == target.id }, "The row leaves the list at once")
         XCTAssertEqual(viewModel.loadedCount, 2)
-        XCTAssertEqual(viewModel.totalCount, 3, "The count still includes a backend row inside the undo window")
         XCTAssertEqual(viewModel.undoableDeletionID, target.id)
-        XCTAssertTrue(service.items.contains { $0.id == target.id }, "The backend delete waits for the undo window")
+        let liveAfterDelete = try await isLive(stack, target.id)
+        XCTAssertFalse(liveAfterDelete, "The backend delete is committed at once")
 
-        await waitUntil(timeout: 2.0) { !service.items.contains { $0.id == target.id } }
-        XCTAssertFalse(service.items.contains { $0.id == target.id })
-        XCTAssertNil(viewModel.undoableDeletionID)
-        await viewModel.handleEvent(service.historyEvent(.itemsRemoved([target.id])))
-        await waitUntil(timeout: 1) { viewModel.totalCount == 2 }
+        await waitUntil(timeout: 2.0) { viewModel.undoableDeletionID == nil }
+        XCTAssertNil(viewModel.undoableDeletionID, "The Undo offer ends with its window")
+        await viewModel.handleEvent(try await stack.nextHistoryEvent())
         XCTAssertEqual(viewModel.totalCount, 2)
+        await viewModel.undoPendingDeletion()
+        XCTAssertEqual(undoCalls, 0, "An expired offer restores nothing")
+        let liveAfterUndo = try await isLive(stack, target.id)
+        XCTAssertFalse(liveAfterUndo)
     }
 
-    func testUndoRestoresRowAndSelection() async {
-        let service = HistoryViewModelRegressionService(items: makeItems(count: 3))
-        let viewModel = HistoryViewModel(service: service, settingsViewModel: SettingsViewModel(service: service))
-        viewModel.configureTiming(.immediateRegressionTests)
-        defer { viewModel.stop() }
+    func testUndoRestoresRowAndSelection() async throws {
+        let stack = try await makeStack { _ = try await $0.insertItems(3) }
+        let viewModel = makeViewModel(stack)
         await viewModel.load()
         let order = viewModel.items.map(\.id)
         let target = viewModel.items[1]
@@ -41,321 +54,351 @@ final class HistoryViewModelRegressionTests: XCTestCase {
         await viewModel.delete(target)
         await viewModel.undoPendingDeletion()
 
-        XCTAssertEqual(viewModel.items.map(\.id), order, "Undo puts the row back where the reload places it")
+        XCTAssertEqual(viewModel.items.map(\.id), order, "Undo puts the row back where it sorts")
         XCTAssertEqual(viewModel.selectedID, target.id)
         XCTAssertNil(viewModel.undoableDeletionID)
-        try? await Task.sleep(nanoseconds: 150_000_000)
-        XCTAssertTrue(service.items.contains { $0.id == target.id }, "Undo cancels the deferred backend delete")
+        let page = try await stack.client.fetchHistoryPage(limit: 10, after: nil)
+        XCTAssertEqual(page.items.map(\.id), order, "Undo restores the backend row")
     }
 
-    func testRecaptureDuringUndoWindowCancelsDeletion() async {
-        let service = HistoryViewModelRegressionService(items: makeItems(count: 3))
-        let viewModel = HistoryViewModel(service: service, settingsViewModel: SettingsViewModel(service: service))
-        viewModel.configureTiming(.immediateRegressionTests)
-        defer { viewModel.stop() }
-        await viewModel.load()
-        let target = viewModel.items[1]
+    /// A recopy inside the window revives the soft-deleted row in SQLite; the published row ends
+    /// the Undo offer whether it arrives as a commit or through a gap snapshot.
+    func testRecopyDuringUndoWindowShowsTheRevivedRowAndEndsTheOffer() async throws {
+        for deliversGap in [false, true] {
+            let stack = try await makeStack { _ in }
+            let viewModel = makeViewModel(stack)
+            // A captured row has the production content hash that a recopy matches.
+            let target = try await stack.capture("recopied row")
+            try await stack.capture("newer row 1")
+            try await stack.capture("newer row 2")
+            for _ in 0..<3 { _ = try await stack.nextHistoryEvent() }
+            await viewModel.load()
+            XCTAssertEqual(viewModel.items.map(\.id).last, target.id)
 
-        await viewModel.delete(target)
-        let recaptured = recordingUse(of: target)
-        service.items[1] = recaptured
-        await viewModel.handleEvent(service.historyEvent(.itemsChanged([recaptured], kind: .usage)))
+            await viewModel.delete(target)
+            let deletion = try await stack.nextHistoryEvent()
+            let revived = try await stack.capture(target.plainText)
+            XCTAssertEqual(revived.id, target.id, "The recopy revived the soft-deleted row")
+            let revival = try await stack.nextHistoryEvent()
+            if deliversGap {
+                await viewModel.handleEvent(try await gapEvent(stack))
+            } else {
+                await viewModel.handleEvent(deletion)
+                await viewModel.handleEvent(revival)
+            }
 
-        XCTAssertTrue(viewModel.items.contains { $0.id == target.id }, "The republished row is back")
-        XCTAssertNil(viewModel.undoableDeletionID)
-        try? await Task.sleep(nanoseconds: 150_000_000)
-        XCTAssertTrue(service.items.contains { $0.id == target.id }, "Committing would delete what was just copied")
-    }
-
-    func testQuitDrainsPanelCloseAndPendingDeletion() async {
-        let service = HistoryViewModelRegressionService(items: makeItems(count: 3))
-        let viewModel = HistoryViewModel(service: service, settingsViewModel: SettingsViewModel(service: service))
-        viewModel.configureTiming(.longUndoWindowRegressionTests)
-        defer { viewModel.stop() }
-        await viewModel.load()
-        let target = viewModel.items[1]
-
-        await viewModel.delete(target)
-        let started = expectation(description: "Panel close sent the delete")
-        service.suspendNextDelete = true
-        service.onDeleteStarted = { started.fulfill() }
-        let close = Task { await viewModel.commitPendingDeletionNow() }
-        await fulfillment(of: [started], timeout: 1)
-        let second = viewModel.items[0]
-        await viewModel.delete(second)
-        var finished = false
-        let quit = Task {
-            let success = await viewModel.prepareForTermination()
-            finished = true
-            return success
+            XCTAssertEqual(viewModel.items.first?.id, target.id, "The recopied row is back at the top")
+            XCTAssertEqual(viewModel.items.first?.useCount, target.useCount + 1)
+            if !deliversGap { XCTAssertNil(viewModel.undoableDeletionID) }
+            await viewModel.undoPendingDeletion()
+            XCTAssertNil(viewModel.undoableDeletionID)
+            XCTAssertEqual(viewModel.items.filter { $0.id == target.id }.count, 1, "Undo cannot duplicate the revived row")
+            XCTAssertNil(viewModel.actionErrorMessage)
         }
-        await waitUntil(timeout: 1) { !service.items.contains { $0.id == second.id } }
-        XCTAssertFalse(finished, "Quit still waits for the delete already sent by panel close")
-        service.resumeDelete()
-        await close.value
-        let success = await quit.value
-        XCTAssertTrue(success)
-
-        XCTAssertFalse(service.items.contains { $0.id == target.id })
-        XCTAssertNil(viewModel.undoableDeletionID)
     }
 
-    func testCommitFailureRevivesRowAndReportsError() async {
-        let service = HistoryViewModelRegressionService(items: makeItems(count: 3))
-        let viewModel = HistoryViewModel(service: service, settingsViewModel: SettingsViewModel(service: service))
-        viewModel.configureTiming(.longUndoWindowRegressionTests)
-        defer { viewModel.stop() }
+    func testPanelCloseEndsTheUndoOfferButKeepsTheDeletion() async throws {
+        let stack = try await makeStack { _ = try await $0.insertItems(3) }
+        let viewModel = makeViewModel(stack)
+        var undoCalls = 0
+        stack.client.onUndoDelete = { _, proceed in
+            undoCalls += 1
+            return try await proceed()
+        }
+        await viewModel.load()
+        let target = viewModel.items[1]
+
+        await viewModel.delete(target)
+        viewModel.dismissUndoDeletion()
+        await viewModel.undoPendingDeletion()
+
+        XCTAssertNil(viewModel.undoableDeletionID)
+        let live = try await isLive(stack, target.id)
+        XCTAssertFalse(live)
+        XCTAssertFalse(viewModel.items.contains { $0.id == target.id })
+        XCTAssertEqual(undoCalls, 0)
+    }
+
+    func testFailedDeleteRestoresTheRowAndReportsError() async throws {
+        let stack = try await makeStack { _ = try await $0.insertItems(3) }
+        let viewModel = makeViewModel(stack)
+        stack.client.onDelete = { _, _ in throw InterceptingClipboardService.InjectedFailure() }
         await viewModel.load()
         let target = viewModel.items[1]
         viewModel.selectedID = target.id
-        service.deleteShouldFail = true
 
         await viewModel.deleteSelectedItem()
-        XCTAssertFalse(viewModel.items.contains { $0.id == target.id })
 
-        let canQuit = await viewModel.prepareForTermination()
-        XCTAssertFalse(canQuit, "An uncommitted deletion cancels normal Quit")
         XCTAssertNotNil(viewModel.actionErrorMessage)
-        XCTAssertEqual(viewModel.items.map(\.id), service.items.map(\.id), "A failed commit revives the row")
-        XCTAssertEqual(viewModel.selectedID, target.id)
+        XCTAssertNil(viewModel.undoableDeletionID, "Nothing was deleted, so nothing is undoable")
+        let page = try await stack.client.fetchHistoryPage(limit: 10, after: nil)
+        XCTAssertEqual(viewModel.items.map(\.id), page.items.map(\.id), "A failed delete puts the row back")
+        XCTAssertTrue(viewModel.items.contains { $0.id == target.id })
     }
 
-    func testDeletesStartedDuringACommitAreAllSentAndTheNewestStaysUndoable() async {
+    /// The newest delete owns the Undo slot even when an older delete resumes after it.
+    func testDeleteResumingAfterANewerOneLeavesTheNewestUndoable() async throws {
         for searches in [false, true] {
-            let service = HistoryViewModelRegressionService(items: makeItems(count: 4))
-            let viewModel = HistoryViewModel(service: service, settingsViewModel: SettingsViewModel(service: service))
-            viewModel.configureTiming(.longUndoWindowRegressionTests)
-            defer { viewModel.stop() }
+            let stack = try await makeStack { _ = try await $0.insertItems(4) }
+            let viewModel = makeViewModel(stack)
+            let firstDelete = Gate()
+            var deletes = 0
+            var restored: [UUID] = []
+            stack.client.onDelete = { _, proceed in
+                deletes += 1
+                if deletes == 1 { await firstDelete.wait() }
+                return try await proceed()
+            }
+            stack.client.onUndoDelete = { id, proceed in
+                restored.append(id)
+                return try await proceed()
+            }
             await viewModel.load()
             if searches {
                 viewModel.searchQuery = "item"
                 viewModel.searchMode = .exact
                 viewModel.search()
-                await waitUntil(timeout: 1.0) { !viewModel.isLoading }
+                await waitUntil(timeout: 2.0) { !viewModel.isLoading && !stack.client.searchRequests.isEmpty }
             }
             let (first, second, third, fourth) = (viewModel.items[0], viewModel.items[1], viewModel.items[2], viewModel.items[3])
 
-            await viewModel.delete(first)
-            // The second delete commits the first one; the backend suspends that commit, and the third
-            // delete starts while the second is still inside it.
-            let firstDeleteStarted = expectation(description: "Backend delete of the first row started")
-            service.suspendNextDelete = true
-            service.onDeleteStarted = { firstDeleteStarted.fulfill() }
-            let secondDelete = Task { await viewModel.delete(second) }
-            await fulfillment(of: [firstDeleteStarted], timeout: 1.0)
-            let thirdDelete = Task { await viewModel.delete(third) }
-            await waitUntil(timeout: 1.0) { viewModel.undoableDeletionID == third.id }
-            XCTAssertEqual(viewModel.undoableDeletionID, third.id, "The newest delete owns the undo slot")
-            service.resumeDelete()
-            await secondDelete.value
-            await thirdDelete.value
-
-            XCTAssertEqual(service.items.map(\.id), [third.id, fourth.id], "Both earlier deletes reached the backend")
-            XCTAssertEqual(viewModel.items.map(\.id), [fourth.id])
-
-            // The backend publishes the two deletions; the third row must still be undoable in place.
-            await viewModel.handleEvent(service.historyEvent(.itemsRemoved([first.id])))
-            await viewModel.handleEvent(service.historyEvent(.itemsRemoved([second.id])))
+            let firstTask = Task { await viewModel.delete(first) }
+            await waitUntil(timeout: 1.0) { firstDelete.entered == 1 }
+            await viewModel.delete(second)
+            XCTAssertEqual(viewModel.undoableDeletionID, second.id)
+            firstDelete.open()
+            await firstTask.value
+            XCTAssertEqual(viewModel.undoableDeletionID, second.id, "The resumed older delete keeps its hands off the slot")
             await waitUntil(timeout: 1.0) { !viewModel.isLoading }
+
             await viewModel.undoPendingDeletion()
-            XCTAssertEqual(viewModel.items.map(\.id), [third.id, fourth.id], "Undo after real deletion events puts the row back")
-            XCTAssertEqual(service.items.map(\.id), [third.id, fourth.id])
+            if searches { await waitForSearchToFinish(in: viewModel) }
+            XCTAssertEqual(restored, [second.id])
+            XCTAssertEqual(viewModel.items.map(\.id), [second.id, third.id, fourth.id])
+            XCTAssertFalse(viewModel.items.contains { $0.id == first.id })
         }
     }
 
-    func testPagingSkipsTheRowWhoseDeleteIsStillDeferred() async {
-        let all = makeItems(count: 60)
-        let service = HistoryViewModelRegressionService(items: all)
-        let viewModel = HistoryViewModel(service: service, settingsViewModel: SettingsViewModel(service: service))
-        defer { viewModel.stop() }
-        await viewModel.load()
-        XCTAssertEqual(viewModel.items.count, HistoryViewModel.initialPageSize)
-
-        await viewModel.delete(viewModel.items[0])
-        await viewModel.loadMore()
-
-        XCTAssertEqual(viewModel.items.map(\.id), all.dropFirst().map(\.id), "The next page starts after the row the backend still holds")
-    }
-
-    func testPagingAfterADeletionEventStillSkipsThePendingRow() async {
+    /// Committed deletes keep SQLite and the loaded rows aligned, so the next page neither
+    /// repeats nor skips a row.
+    func testPagingAfterDeletesNeitherRepeatsNorSkipsRows() async throws {
         for searches in [false, true] {
-            let all = makeItems(count: 120)
-            let service = HistoryViewModelRegressionService(items: all)
-            let viewModel = HistoryViewModel(service: service, settingsViewModel: SettingsViewModel(service: service))
-            viewModel.configureTiming(.longUndoWindowRegressionTests)
-            defer { viewModel.stop() }
+            let stack = try await unstartedStack()
+            let all = try await stack.insertItems(120).map(\.id)
+            try await stack.start()
+            let viewModel = makeViewModel(stack)
             await viewModel.load()
             if searches {
                 viewModel.searchQuery = "item"
                 viewModel.searchMode = .exact
                 viewModel.search()
-                await waitUntil(timeout: 1.0) { !viewModel.isLoading }
+                await waitUntil(timeout: 2.0) { !viewModel.isLoading && !stack.client.searchRequests.isEmpty }
             }
 
             await viewModel.delete(viewModel.items[0])
             await viewModel.delete(viewModel.items[0])
-            // The first delete was committed by the second; its backend event arrives before paging.
-            await viewModel.handleEvent(service.historyEvent(.itemsRemoved([all[0].id])))
-            await waitUntil(timeout: 1.0) { !viewModel.isLoading }
+            await viewModel.handleEvent(try await stack.nextHistoryEvent())
+            await waitUntil(timeout: 2.0) { !viewModel.isLoading }
             await viewModel.loadMore()
-            if searches {
-                XCTAssertEqual(service.searchRequests.last?.offset, HistoryViewModel.initialPageSize,
-                               "The refresh still counts the deferred backend row in the next offset")
-            }
 
-            XCTAssertEqual(viewModel.items.map(\.id), all.dropFirst(2).map(\.id), "No duplicate and no gap around the deferred row")
+            XCTAssertEqual(viewModel.items.map(\.id), Array(all.dropFirst(2)), "No duplicate and no gap")
         }
     }
 
-    func testUndoOfADeepRowKeepsTheLoadedPages() async {
-        let all = makeItems(count: 60)
-        let service = HistoryViewModelRegressionService(items: all)
-        let viewModel = HistoryViewModel(service: service, settingsViewModel: SettingsViewModel(service: service))
-        defer { viewModel.stop() }
+    func testUndoOfADeepRowKeepsTheLoadedPages() async throws {
+        let stack = try await unstartedStack()
+        let all = try await stack.insertItems(60).map(\.id)
+        try await stack.start()
+        let viewModel = makeViewModel(stack)
         await viewModel.load()
         await viewModel.loadMore()
         XCTAssertEqual(viewModel.items.count, 60)
         let target = viewModel.items[55]
 
         await viewModel.delete(target)
-        let newest = makeItem(text: "captured meanwhile", age: -1)
-        service.items.insert(newest, at: 0)
-        await viewModel.handleEvent(service.historyEvent(.itemsChanged([newest], kind: .inserted)))
+        let newest = try await stack.capture("captured meanwhile")
+        await viewModel.handleEvent(try await stack.nextHistoryEvent())
+        await viewModel.handleEvent(try await stack.nextHistoryEvent())
         await viewModel.undoPendingDeletion()
 
-        XCTAssertEqual(viewModel.items.map(\.id), [newest.id] + all.map(\.id), "Undo puts the row back between its neighbours without dropping the loaded pages")
+        XCTAssertEqual(viewModel.items.map(\.id), [newest.id] + all, "Undo puts the row back between its neighbours without dropping the loaded pages")
         XCTAssertEqual(viewModel.selectedID, target.id)
     }
 
-    func testQuickSlotHintsFollowTheDisplayedOrder() async {
-        var items = makeItems(count: 3)
-        items[0] = items[0].withPinned(true)
-        let service = HistoryViewModelRegressionService(items: items)
-        let viewModel = HistoryViewModel(service: service, settingsViewModel: SettingsViewModel(service: service))
-        defer { viewModel.stop() }
+    func testDeletingTheSelectedRowChoosesItsVisibleNeighbourOrClearsSelection() async throws {
+        let cases: [(count: Int, deletedIndex: Int, nextIndex: Int?)] = [
+            (3, 1, 2), (3, 2, 1), (1, 0, nil)
+        ]
+        for scenario in cases {
+            let stack = try await unstartedStack()
+            let items = try await stack.insertItems(scenario.count).map(\.id)
+            try await stack.start()
+            let viewModel = makeViewModel(stack)
+            await viewModel.load()
+            viewModel.selectedID = items[scenario.deletedIndex]
+
+            await viewModel.deleteSelectedItem()
+
+            let nextID = scenario.nextIndex.map { items[$0] }
+            XCTAssertEqual(viewModel.selectedID, nextID)
+            XCTAssertEqual(viewModel.items.map(\.id), items.enumerated().filter {
+                $0.offset != scenario.deletedIndex
+            }.map(\.element))
+            await viewModel.selectCurrent()
+            XCTAssertEqual(stack.client.copiedItemIDs, nextID.map { [$0] } ?? [])
+            await viewModel.undoPendingDeletion()
+        }
+    }
+
+    /// ⌥⌫ pressed again while the previous delete is still inside the backend acts on the row the
+    /// selection moved to, and the resumed delete does not take that selection back.
+    func testConsecutiveDeletesOfTheSelectionWalkDownTheList() async throws {
+        let stack = try await unstartedStack()
+        let items = try await stack.insertItems(4).map(\.id)
+        try await stack.start()
+        let viewModel = makeViewModel(stack)
+        let firstDelete = Gate()
+        var deletes = 0
+        stack.client.onDelete = { _, proceed in
+            deletes += 1
+            if deletes == 1 { await firstDelete.wait() }
+            return try await proceed()
+        }
+        await viewModel.load()
+        viewModel.selectedID = items[0]
+
+        let first = Task { await viewModel.deleteSelectedItem() }
+        await waitUntil(timeout: 1.0) { firstDelete.entered == 1 }
+        XCTAssertEqual(viewModel.selectedID, items[1], "The selection moves before the delete suspends")
+
+        await viewModel.deleteSelectedItem()
+        XCTAssertEqual(viewModel.selectedID, items[2])
+        firstDelete.open()
+        await first.value
+
+        XCTAssertEqual(viewModel.selectedID, items[2], "The resumed delete keeps the newer selection")
+        XCTAssertEqual(viewModel.items.map(\.id), [items[2], items[3]])
+        let snapshot = try await stack.client.fetchHistoryItems(itemIDs: Set(items))
+        XCTAssertEqual(snapshot.missingItemIDs, [items[0], items[1]])
+        XCTAssertEqual(viewModel.undoableDeletionID, items[1])
+    }
+
+    func testRemovingTheSelectedItemClearsSelection() async throws {
+        let stack = try await makeStack { _ = try await $0.insertItems(3) }
+        let viewModel = makeViewModel(stack)
+        await viewModel.load()
+
+        let selectedID = viewModel.items[1].id
+        viewModel.selectedID = selectedID
+        _ = try await stack.client.delete(itemID: selectedID)
+        await viewModel.handleEvent(try await stack.nextHistoryEvent())
+
+        XCTAssertNil(viewModel.selectedID)
+        XCTAssertFalse(viewModel.items.contains { $0.id == selectedID })
+    }
+
+    // MARK: - Quick slots and keyboard
+
+    func testQuickSlotHintsFollowTheDisplayedOrder() async throws {
+        let stack = try await unstartedStack()
+        let items = try await stack.insertItems(3, pinned: [0]).map(\.id)
+        try await stack.start()
+        let viewModel = makeViewModel(stack)
         await viewModel.load()
 
         viewModel.setQuickSlotHintsVisible(true)
-        XCTAssertEqual(viewModel.rowLiveState.state(for: items[1].id).quickSlot, 2)
+        XCTAssertEqual(viewModel.rowLiveState.state(for: items[1]).quickSlot, 2)
 
         viewModel.isPinnedCollapsed = true
-        XCTAssertEqual(viewModel.rowLiveState.state(for: items[1].id).quickSlot, 1, "Collapsing the pinned row renumbers the hints")
-        XCTAssertNil(viewModel.rowLiveState.state(for: items[0].id).quickSlot)
+        XCTAssertEqual(viewModel.rowLiveState.state(for: items[1]).quickSlot, 1, "Collapsing the pinned row renumbers the hints")
+        XCTAssertNil(viewModel.rowLiveState.state(for: items[0]).quickSlot)
 
-        let newest = makeItem(text: "newest", age: -1)
-        service.items.insert(newest, at: 0)
-        await viewModel.handleEvent(service.historyEvent(.itemsChanged([newest], kind: .inserted)))
+        let newest = try await stack.capture("newest")
+        await viewModel.handleEvent(try await stack.nextHistoryEvent())
         XCTAssertEqual(viewModel.rowLiveState.state(for: newest.id).quickSlot, 1, "A new front row takes slot 1")
-        XCTAssertEqual(viewModel.rowLiveState.state(for: items[1].id).quickSlot, 2)
+        XCTAssertEqual(viewModel.rowLiveState.state(for: items[1]).quickSlot, 2)
 
         viewModel.setQuickSlotHintsVisible(false)
         XCTAssertNil(viewModel.rowLiveState.state(for: newest.id).quickSlot)
     }
 
-    func testQuickSlotCopiesNthDisplayedRowAndSkipsCollapsedPinned() async {
-        var items = makeItems(count: 3)
-        items[0] = items[0].withPinned(true)
-        let service = HistoryViewModelRegressionService(items: items)
-        let viewModel = HistoryViewModel(service: service, settingsViewModel: SettingsViewModel(service: service))
-        defer { viewModel.stop() }
+    func testQuickSlotCopiesNthDisplayedRowAndSkipsCollapsedPinned() async throws {
+        let stack = try await unstartedStack()
+        let items = try await stack.insertItems(3, pinned: [0]).map(\.id)
+        try await stack.start()
+        let viewModel = makeViewModel(stack)
         var closeCount = 0
         viewModel.closePanelHandler = { closeCount += 1 }
         await viewModel.load()
 
         await viewModel.selectQuickSlot(1)
-        XCTAssertEqual(service.copiedItemIDs, [items[0].id], "Slot 1 is the first displayed row, the pinned one")
+        XCTAssertEqual(stack.client.copiedItemIDs, [items[0]], "Slot 1 is the first displayed row, the pinned one")
         XCTAssertEqual(closeCount, 1, "⌘n copies and closes like ⏎")
 
         viewModel.isPinnedCollapsed = true
         await viewModel.selectQuickSlot(1)
-        XCTAssertEqual(service.copiedItemIDs.last, items[1].id, "A collapsed pinned row takes no slot")
+        XCTAssertEqual(stack.client.copiedItemIDs.last, items[1], "A collapsed pinned row takes no slot")
 
         await viewModel.selectQuickSlot(3)
-        XCTAssertEqual(service.copiedItemIDs.count, 2, "A slot past the displayed rows does nothing")
+        XCTAssertEqual(stack.client.copiedItemIDs.count, 2, "A slot past the displayed rows does nothing")
     }
 
-    func testKeyboardNavigationSkipsCollapsedPinnedRows() async {
-        var items = makeItems(count: 3)
-        items[0] = items[0].withPinned(true)
-        let service = HistoryViewModelRegressionService(items: items)
-        let viewModel = HistoryViewModel(service: service, settingsViewModel: SettingsViewModel(service: service))
-        defer { viewModel.stop() }
+    func testKeyboardNavigationSkipsCollapsedPinnedRows() async throws {
+        let stack = try await unstartedStack()
+        let items = try await stack.insertItems(3, pinned: [0]).map(\.id)
+        try await stack.start()
+        let viewModel = makeViewModel(stack)
         await viewModel.load()
-        let pinnedID = items[0].id
+        let pinnedID = items[0]
 
         await viewModel.selectCurrent()
-        XCTAssertTrue(service.copiedItemIDs.isEmpty, "Enter without a selection must not copy")
+        XCTAssertTrue(stack.client.copiedItemIDs.isEmpty, "Enter without a selection must not copy")
         viewModel.highlightPrevious()
-        XCTAssertEqual(viewModel.selectedID, items[2].id)
+        XCTAssertEqual(viewModel.selectedID, items[2])
         viewModel.highlightNext()
         XCTAssertEqual(viewModel.selectedID, pinnedID, "Down wraps from the last row")
         viewModel.highlightNext()
-        XCTAssertEqual(viewModel.selectedID, items[1].id)
+        XCTAssertEqual(viewModel.selectedID, items[1])
         viewModel.highlightPrevious()
         XCTAssertEqual(viewModel.selectedID, pinnedID)
         viewModel.isPinnedCollapsed = true
         XCTAssertNil(viewModel.selectedID, "Collapsing hides the pinned row, so it cannot stay the ⏎/⌥⌫ target")
 
         viewModel.highlightNext()
-        XCTAssertEqual(viewModel.selectedID, items[1].id)
+        XCTAssertEqual(viewModel.selectedID, items[1])
         viewModel.highlightPrevious()
-        XCTAssertEqual(viewModel.selectedID, items[2].id, "Wrapping upward skips the hidden pinned row")
+        XCTAssertEqual(viewModel.selectedID, items[2], "Wrapping upward skips the hidden pinned row")
         var closeCount = 0
         viewModel.closePanelHandler = { closeCount += 1 }
         await viewModel.selectCurrent()
-        XCTAssertEqual(service.copiedItemIDs, [items[2].id])
+        XCTAssertEqual(stack.client.copiedItemIDs, [items[2]])
         XCTAssertEqual(closeCount, 1)
     }
 
-    func testDeletingTheSelectedRowChoosesItsVisibleNeighbourOrClearsSelection() async {
-        let cases: [(count: Int, deletedIndex: Int, nextIndex: Int?)] = [
-            (3, 1, 2), (3, 2, 1), (1, 0, nil)
-        ]
-        for scenario in cases {
-            let items = makeItems(count: scenario.count)
-            let service = HistoryViewModelRegressionService(items: items)
-            let viewModel = HistoryViewModel(service: service, settingsViewModel: SettingsViewModel(service: service))
-            viewModel.configureTiming(.longUndoWindowRegressionTests)
-            await viewModel.load()
-            viewModel.selectedID = items[scenario.deletedIndex].id
+    // MARK: - Recent list paging and commits
 
-            await viewModel.deleteSelectedItem()
-
-            let nextID = scenario.nextIndex.map { items[$0].id }
-            XCTAssertEqual(viewModel.selectedID, nextID)
-            XCTAssertEqual(viewModel.items.map(\.id), items.enumerated().filter {
-                $0.offset != scenario.deletedIndex
-            }.map { $0.element.id })
-            await viewModel.selectCurrent()
-            XCTAssertEqual(service.copiedItemIDs, nextID.map { [$0] } ?? [])
-            await viewModel.undoPendingDeletion()
-            viewModel.stop()
-        }
-    }
-
-    func testPinnedPageQuotaAndPinEventsPreserveTheObservedGroups() async {
-        let items = makeItems(count: 120).enumerated().map { index, item in
-            item.withPinned(index < 30)
-        }
-        let service = HistoryViewModelRegressionService(items: items)
-        let settings = SettingsViewModel(service: service)
-        let viewModel = HistoryViewModel(service: service, settingsViewModel: settings)
+    func testPinnedPageQuotaAndPinEventsPreserveTheObservedGroups() async throws {
+        let stack = try await unstartedStack()
+        let items = try await stack.insertItems(120, pinned: Set(0..<30)).map(\.id)
+        try await stack.start()
+        let settings = SettingsViewModel(service: stack.client)
+        let viewModel = HistoryViewModel(service: stack.client, settingsViewModel: settings)
         defer { viewModel.stop() }
         await viewModel.load()
 
-        XCTAssertEqual(viewModel.pinnedItems.map(\.id), items.prefix(30).map(\.id))
+        XCTAssertEqual(viewModel.pinnedItems.map(\.id), Array(items.prefix(30)))
         XCTAssertEqual(viewModel.unpinnedItems.count, HistoryViewModel.initialPageSize)
         XCTAssertEqual(viewModel.loadedCount, 80)
+        await waitUntil(timeout: 2.0) { settings.storageStats.itemCount == 120 }
         XCTAssertEqual(settings.storageStats.itemCount, 120)
         XCTAssertTrue(viewModel.canLoadMore)
         await viewModel.loadMore()
-        XCTAssertEqual(viewModel.items.map(\.id), items.map(\.id))
+        XCTAssertEqual(viewModel.items.map(\.id), items)
         XCTAssertFalse(viewModel.canLoadMore)
-        let fetchCount = service.historyPageFetchCallCount
+        let fetchCount = stack.client.historyPageCursors.count
         await viewModel.loadMore()
-        XCTAssertEqual(service.historyPageFetchCallCount, fetchCount)
+        XCTAssertEqual(stack.client.historyPageCursors.count, fetchCount)
 
-        let target = items[30]
         let invalidated = expectation(description: "Pin event updates the observed list groups")
         withObservationTracking {
             _ = viewModel.pinnedItems
@@ -363,388 +406,92 @@ final class HistoryViewModelRegressionTests: XCTestCase {
         } onChange: {
             invalidated.fulfill()
         }
-        await viewModel.handleEvent(service.historyEvent(.itemsChanged([target.withPinned(true)], kind: .pin)))
+        try await stack.client.pin(itemID: items[30])
+        await viewModel.handleEvent(try await stack.nextHistoryEvent())
         await fulfillment(of: [invalidated], timeout: 1)
-        XCTAssertEqual(viewModel.pinnedItems.map(\.id), items.prefix(31).map(\.id))
-        XCTAssertEqual(viewModel.unpinnedItems.map(\.id), items.dropFirst(31).map(\.id))
-        XCTAssertEqual(viewModel.items.map(\.id), items.map(\.id))
+        XCTAssertEqual(viewModel.pinnedItems.map(\.id), Array(items.prefix(31)))
+        XCTAssertEqual(viewModel.unpinnedItems.map(\.id), Array(items.dropFirst(31)))
+        XCTAssertEqual(viewModel.items.map(\.id), items)
     }
 
-    func testBulkCleanupKeepsLoadedDepthAndDoesNotCountTheSameCommitTwice() async {
-        let items = makeItems(count: 400)
-        let service = HistoryViewModelRegressionService(items: items)
-        let viewModel = HistoryViewModel(service: service, settingsViewModel: SettingsViewModel(service: service))
-        defer { viewModel.stop() }
+    /// One commit that removes rows inside and beyond the loaded pages, as a cleanup publishes it.
+    /// The rows are deleted for real; the single commit naming all three is synthetic.
+    func testBulkCleanupKeepsLoadedDepthAndDoesNotCountTheSameCommitTwice() async throws {
+        let stack = try await unstartedStack()
+        let items = try await stack.insertItems(400).map(\.id)
+        try await stack.start()
+        let viewModel = makeViewModel(stack)
         await viewModel.load()
         await viewModel.loadMore()
         let loadedIDs = viewModel.items.map(\.id)
-        let deletedIDs = [items[3].id, items[31].id, items[370].id]
-        service.items.removeAll { deletedIDs.contains($0.id) }
+        let deletedIDs = [items[3], items[31], items[370]]
+        for id in deletedIDs { _ = try await stack.client.delete(itemID: id) }
+        let cleanup = try await stack.syntheticCommit(.itemsRemoved(deletedIDs))
 
-        await viewModel.handleEvent(service.historyEvent(.itemsRemoved(deletedIDs)))
+        await viewModel.handleEvent(cleanup)
 
         XCTAssertEqual(viewModel.items.map(\.id), loadedIDs.filter { !deletedIDs.contains($0) })
         XCTAssertEqual(viewModel.loadedCount, 348)
         XCTAssertEqual(viewModel.totalCount, 397)
         XCTAssertTrue(viewModel.canLoadMore)
         await viewModel.load()
-        await viewModel.handleEvent(service.historyEvent(.itemsRemoved(deletedIDs)))
+        await viewModel.handleEvent(cleanup)
         XCTAssertEqual(viewModel.totalCount, 397)
-        XCTAssertEqual(viewModel.items.map(\.id), service.items.prefix(HistoryViewModel.initialPageSize).map(\.id))
+        let firstPage = try await stack.client.fetchHistoryPage(limit: HistoryViewModel.initialPageSize, after: nil)
+        XCTAssertEqual(viewModel.items.map(\.id), firstPage.items.map(\.id))
     }
 
-    func testClearUpdatesACompleteFilteredTotalWithoutUsingTheGlobalSurvivorCount() async {
-        let matchingPinned = makeItem(text: "needle pinned", age: 1).withPinned(true)
-        let unrelatedPinned = makeItem(text: "unrelated pinned", age: 2).withPinned(true)
-        let removed = makeItem(text: "needle removed", age: 0)
-        let service = HistoryViewModelRegressionService(items: [matchingPinned, unrelatedPinned, removed])
-        let viewModel = HistoryViewModel(service: service, settingsViewModel: SettingsViewModel(service: service))
-        viewModel.configureTiming(.immediateRegressionTests)
-        defer { viewModel.stop() }
-        viewModel.searchMode = .exact
-        viewModel.searchQuery = "needle"
-        viewModel.search()
-        await waitForSearchToFinish(in: viewModel)
-        XCTAssertEqual(viewModel.totalCount, 2)
-
-        service.items = [matchingPinned, unrelatedPinned]
-        await viewModel.handleEvent(service.historyEvent(.itemsCleared(deletedItemIDs: [removed.id])))
-
-        XCTAssertEqual(viewModel.items.map(\.id), [matchingPinned.id])
-        XCTAssertEqual(viewModel.totalCount, 1, "Only one of the two global survivors matches the query")
-        XCTAssertFalse(viewModel.canLoadMore)
-    }
-
-    func testEmptyStagedPrefilterIsNotPublishedWhileRefineIsPending() async {
-        let match = makeItem(text: "needle match", age: 1)
-        let other = makeItem(text: "other", age: 2)
-        let service = HistoryViewModelRegressionService(items: [match, other])
-        service.returnsStagedFirstPage = true
-        service.prefilterItems = []
-        service.suspendNextRefine = true
-        service.refineShouldFail = true
-        let refineStarted = expectation(description: "Refine started")
-        service.onRefineStarted = { refineStarted.fulfill() }
-        let viewModel = HistoryViewModel(service: service, settingsViewModel: SettingsViewModel(service: service))
-        viewModel.configureTiming(.immediateRegressionTests)
-        defer { viewModel.stop() }
-        await viewModel.load()
-        let revision = viewModel.projectionGeneration
-
-        viewModel.searchMode = .fuzzyPlus
-        viewModel.searchQuery = "needle"
-        viewModel.search()
-        await fulfillment(of: [refineStarted], timeout: 1.0)
-
-        XCTAssertEqual(viewModel.items.map(\.id), [match.id, other.id], "The empty prefilter page is not published")
-        XCTAssertEqual(viewModel.projectionGeneration, revision)
-        XCTAssertTrue(viewModel.isLoading, "Loading lasts until the refine lands")
-
-        let oldSelection = other.id
-        viewModel.selectedID = oldSelection
-        service.resumeRefine()
-        await waitForSearchToFinish(in: viewModel)
-        XCTAssertEqual(viewModel.items.map(\.id), [match.id, other.id])
-        XCTAssertEqual(viewModel.selectedID, oldSelection)
-        XCTAssertNotNil(viewModel.fetchFailureMessage)
-        XCTAssertEqual(viewModel.searchCoverage, .incomplete)
-        service.refineShouldFail = false
-        service.suspendNextRefine = false
-        service.onRefineStarted = nil
-        viewModel.search()
-        await waitForSearchToFinish(in: viewModel)
-        XCTAssertEqual(viewModel.items.map(\.id), [match.id])
-        XCTAssertEqual(viewModel.projectionGeneration, revision + 1, "The refine replaces the rows once")
-        XCTAssertEqual(viewModel.searchCoverage, .complete)
-    }
-
-    func testNewItemRefreshesActiveSemanticSearchWithoutDisturbingSelectionOrScroll() async {
-        let original = makeItem(text: "needle original", age: 1)
-        let service = HistoryViewModelRegressionService(items: [original])
-        let settings = SettingsViewModel(service: service)
-        let viewModel = HistoryViewModel(service: service, settingsViewModel: settings)
-        viewModel.configureTiming(.immediateRegressionTests)
-        defer { viewModel.stop() }
-
-        await viewModel.load()
-        viewModel.searchMode = .exact
-        viewModel.searchQuery = "needle"
-        viewModel.search()
-        await waitForNextItemsRevision(in: viewModel)
-
-        viewModel.selectedID = original.id
-        viewModel.scrollDidStart()
-        let newItem = makeItem(text: "new needle result", age: 0)
-        service.items.insert(newItem, at: 0)
-
-        let refreshed = expectation(description: "Active search projection refreshed")
-        withObservationTracking {
-            _ = viewModel.projectionGeneration
-        } onChange: {
-            refreshed.fulfill()
-        }
-
-        await viewModel.handleEvent(service.historyEvent(.itemsChanged([newItem], kind: .inserted)))
-        await fulfillment(of: [refreshed], timeout: 1.0)
-
-        XCTAssertEqual(Set(viewModel.items.map(\.id)), [original.id, newItem.id])
-        XCTAssertEqual(viewModel.selectedID, original.id)
-        XCTAssertTrue(viewModel.isScrolling)
-        XCTAssertEqual(service.searchRequests.count, 2)
-    }
-
-    func testNewItemJoiningAFilteredListCountsOnceAndKeepsTheOldestRowReachable() async {
-        let items = makeItems(count: HistoryViewModel.initialPageSize + 1)
-        let service = HistoryViewModelRegressionService(items: items)
-        let viewModel = HistoryViewModel(service: service, settingsViewModel: SettingsViewModel(service: service))
-        viewModel.configureTiming(.immediateRegressionTests)
-        defer { viewModel.stop() }
-        await viewModel.load()
-        viewModel.typeFilter = .text
-        viewModel.search()
-        await waitForSearchToFinish(in: viewModel)
-        XCTAssertEqual(viewModel.loadedCount, HistoryViewModel.initialPageSize)
-
-        let newItem = makeItem(text: "new", age: -1)
-        service.items.insert(newItem, at: 0)
-        await viewModel.handleEvent(service.historyEvent(.itemsChanged([newItem], kind: .inserted)))
-        await viewModel.handleEvent(service.historyEvent(.itemsChanged([newItem], kind: .inserted)))
-
-        XCTAssertEqual(viewModel.items.first?.id, newItem.id)
-        XCTAssertEqual(viewModel.totalCount, items.count + 1)
-        XCTAssertTrue(viewModel.canLoadMore)
-        await viewModel.loadMore()
-        XCTAssertEqual(viewModel.items.last?.id, items.last?.id)
-    }
-
-    func testHistoryChangesDuringADeepSearchKeepTheLoadedDepthAndPageInOrder() async {
-        let pageDepth = HistoryViewModel.initialPageSize + HistoryViewModel.loadMorePageSize
-        let results = (0..<(pageDepth + 20)).map { makeItem(text: "needle \($0)", age: $0) }
-        let service = HistoryViewModelRegressionService(items: results)
-        let viewModel = HistoryViewModel(service: service, settingsViewModel: SettingsViewModel(service: service))
-        viewModel.configureTiming(.immediateRegressionTests)
-        defer { viewModel.stop() }
-        viewModel.searchMode = .fuzzy
-        viewModel.searchQuery = "needle"
-        viewModel.search()
-        await waitForSearchToFinish(in: viewModel)
-        await viewModel.loadMore()
-        XCTAssertEqual(viewModel.loadedCount, pageDepth)
-
-        // The refresh for a capture is held in flight; a page requested meanwhile waits for it.
-        service.suspendNextRefine = true
-        let refreshStarted = expectation(description: "Refresh started")
-        service.onRefineStarted = { refreshStarted.fulfill() }
-        let captured = makeItem(text: "needle captured", age: -1)
-        service.items.insert(captured, at: 0)
-        await viewModel.handleEvent(service.historyEvent(.itemsChanged([captured], kind: .inserted)))
-        await fulfillment(of: [refreshStarted], timeout: 1.0)
-        service.onRefineStarted = nil
-        // Without a held refresh, the next forced page must not be held instead (and hang).
-        service.suspendNextRefine = false
-        let requestCount = service.searchRequests.count
-        let paging = Task { await viewModel.loadMore() }
-        await Task.yield() // the main-actor task runs up to its wait on the paging slot
-        service.resumeRefine()
-        await paging.value
-
-        XCTAssertEqual(service.searchRequests.count, requestCount, "Paging waited instead of reading an offset the capture moved")
-        XCTAssertEqual(service.searchRequests.last?.offset, 0)
-        XCTAssertEqual(service.searchRequests.last?.limit, pageDepth)
-        XCTAssertEqual(viewModel.loadedCount, pageDepth, "The capture joins without collapsing the paged rows")
-        XCTAssertEqual(viewModel.items.first?.id, captured.id)
-
-        let deleted = viewModel.items[pageDepth - 10]
-        service.items.removeAll { $0.id == deleted.id }
-        await viewModel.handleEvent(service.historyEvent(.itemsRemoved([deleted.id])))
-        await viewModel.loadMore()
-        await waitForSearchToFinish(in: viewModel)
-
-        XCTAssertEqual(viewModel.loadedCount, pageDepth - 1, "A deletion keeps the paged rows too")
-        XCTAssertFalse(viewModel.items.contains { $0.id == deleted.id })
-        await viewModel.loadMore()
-        XCTAssertEqual(viewModel.items.map(\.id), service.items.map(\.id), "The next page continues where the refresh ended")
-    }
-
-    func testFailedEventDrivenSearchKeepsRowsButMarksCoverageIncomplete() async {
-        let original = makeItem(text: "needle original", age: 1)
-        let service = HistoryViewModelRegressionService(items: [original])
-        let viewModel = HistoryViewModel(
-            service: service,
-            settingsViewModel: SettingsViewModel(service: service)
-        )
-        viewModel.configureTiming(.immediateRegressionTests)
-        defer { viewModel.stop() }
-
-        await viewModel.load()
-        viewModel.searchMode = .exact
-        viewModel.searchQuery = "needle"
-        viewModel.search()
-        await waitForNextItemsRevision(in: viewModel)
-
-        viewModel.selectedID = original.id
-        viewModel.scrollDidStart()
-        service.searchShouldFail = true
-        let newItem = makeItem(text: "new needle result", age: 0)
-        service.items.insert(newItem, at: 0)
-
-        let coverageChanged = expectation(description: "Failed refresh becomes incomplete")
-        withObservationTracking {
-            _ = viewModel.searchCoverage
-        } onChange: {
-            coverageChanged.fulfill()
-        }
-
-        await viewModel.handleEvent(service.historyEvent(.itemsChanged([newItem], kind: .inserted)))
-        await fulfillment(of: [coverageChanged], timeout: 1.0)
-
-        XCTAssertEqual(viewModel.items.map(\.id), [original.id])
-        XCTAssertEqual(viewModel.selectedID, original.id)
-        XCTAssertTrue(viewModel.isScrolling)
-        XCTAssertEqual(viewModel.searchCoverage, .incomplete)
-        XCTAssertEqual(viewModel.primarySearchStatusLabel, "Partial")
-    }
-
-    func testFailedEventDrivenRefreshCannotLeaveStagedCoverageTerminal() async {
-        let original = makeItem(text: "needle original", age: 1)
-        let service = HistoryViewModelRegressionService(items: [original])
-        service.returnsStagedFirstPage = true
-        service.refineShouldFail = true
-        let refineStarted = expectation(description: "Initial refine started")
-        service.onRefineStarted = { refineStarted.fulfill() }
-
-        let viewModel = HistoryViewModel(
-            service: service,
-            settingsViewModel: SettingsViewModel(service: service)
-        )
-        viewModel.configureTiming(.immediateRegressionTests)
-        defer {
-            service.resumeRefine()
-            viewModel.stop()
-        }
-
-        viewModel.searchMode = .fuzzy
-        viewModel.searchQuery = "needle"
-        viewModel.search()
-        await fulfillment(of: [refineStarted], timeout: 1.0)
-        XCTAssertEqual(viewModel.searchCoverage, .stagedRefine)
-
-        service.searchShouldFail = true
-        let newItem = makeItem(text: "another needle", age: 0)
-        service.items.insert(newItem, at: 0)
-        let coverageChanged = expectation(description: "Staged refresh failure becomes incomplete")
-        withObservationTracking {
-            _ = viewModel.searchCoverage
-        } onChange: {
-            coverageChanged.fulfill()
-        }
-
-        await viewModel.handleEvent(service.historyEvent(.itemsChanged([newItem], kind: .inserted)))
-        await fulfillment(of: [coverageChanged], timeout: 1.0)
-
-        XCTAssertEqual(viewModel.searchCoverage, .incomplete)
-        XCTAssertNotEqual(viewModel.primarySearchStatusLabel, "Calibrating")
-    }
-
-    func testFailedRefineBecomesIncompleteAndRetryRecovers() async {
-        let results = (0..<60).map { makeItem(text: "needle \($0)", age: $0) }
-        let service = HistoryViewModelRegressionService(items: results)
-        service.returnsStagedFirstPage = true
-        service.refineShouldFail = true
-        let refineStarted = expectation(description: "Refine search started")
-        service.onRefineStarted = { refineStarted.fulfill() }
-
-        let settings = SettingsViewModel(service: service)
-        let viewModel = HistoryViewModel(service: service, settingsViewModel: settings)
-        viewModel.configureTiming(.immediateRegressionTests)
-        defer {
-            service.resumeRefine()
-            viewModel.stop()
-        }
-
-        viewModel.searchMode = .fuzzy
-        viewModel.searchQuery = "needle"
-        viewModel.search()
-        await fulfillment(of: [refineStarted], timeout: 1.0)
-        XCTAssertTrue(viewModel.searchCoverage.isStagedRefine)
-        viewModel.selectedID = results[0].id
-        viewModel.scrollDidStart()
-
-        let coverageChanged = expectation(description: "Refine failure reached terminal coverage")
-        withObservationTracking {
-            _ = viewModel.searchCoverage
-        } onChange: {
-            coverageChanged.fulfill()
-        }
-
-        service.resumeRefine()
-        await fulfillment(of: [coverageChanged], timeout: 1.0)
-
-        XCTAssertEqual(viewModel.searchCoverage, .incomplete)
-        XCTAssertEqual(viewModel.primarySearchStatusLabel, "Partial")
-        XCTAssertEqual(
-            viewModel.searchCoverageHint,
-            "Results are incomplete; order and coverage may be partial."
-        )
-        XCTAssertTrue(viewModel.searchStatusSummary.contains("Coverage: Partial"))
-        XCTAssertEqual(viewModel.selectedID, results[0].id)
-        XCTAssertTrue(viewModel.isScrolling)
-
-        service.refineShouldFail = false
-        viewModel.search()
-        // Loading ends with the staged page; the refine lands after it.
-        await waitUntil(timeout: 5) { viewModel.searchCoverage == .complete }
-
-        XCTAssertEqual(viewModel.searchCoverage, .complete)
-        XCTAssertTrue(service.searchRequests.last?.forceFullFuzzy == true)
-        XCTAssertEqual(viewModel.selectedID, results[0].id)
-        XCTAssertTrue(viewModel.isScrolling)
-    }
-
-    func testLoadMergesCommittedChangesAndFinishesAfterOneRead() async {
-        let original = makeItem(text: "original", age: 100)
-        let service = HistoryViewModelRegressionService(items: [original])
-        let viewModel = HistoryViewModel(service: service, settingsViewModel: SettingsViewModel(service: service))
-        viewModel.configureTiming(.immediateRegressionTests)
-        defer { viewModel.stop() }
-        let edited = replacingText(of: original, with: "changed during the read")
-        let removed = makeItem(text: "insert then remove", age: 5)
-        let newest = makeItem(text: "newest", age: 0)
-        service.onHistoryPageRead = {
-            service.items.insert(removed, at: 0)
-            await viewModel.handleEvent(service.historyEvent(.itemsChanged([removed], kind: .inserted)))
-            service.items.removeAll { $0.id == removed.id }
-            await viewModel.handleEvent(service.historyEvent(.itemsRemoved([removed.id])))
-            service.items = [newest, edited]
-            await viewModel.handleEvent(service.historyEvent(.itemsChanged([newest], kind: .inserted)))
-            await viewModel.handleEvent(service.historyEvent(.itemsChanged([edited], kind: .content)))
+    func testLoadMergesCommittedChangesAndFinishesAfterOneRead() async throws {
+        let stack = try await unstartedStack()
+        let original = try await stack.insert("original", lastUsedAt: Date().addingTimeInterval(-100))
+        try await stack.start()
+        let viewModel = makeViewModel(stack, timing: .immediateRegressionTests)
+        var newestID: UUID?
+        stack.client.onFetchHistoryPage = { _, proceed in
+            let page = try await proceed()
+            stack.client.onFetchHistoryPage = nil
+            // Commits that land after the page's snapshot and before it reaches the view model.
+            let removed = try await stack.capture("insert then remove")
+            await viewModel.handleEvent(try await stack.nextHistoryEvent())
+            _ = try await stack.client.delete(itemID: removed.id)
+            await viewModel.handleEvent(try await stack.nextHistoryEvent())
+            newestID = try await stack.capture("newest").id
+            await viewModel.handleEvent(try await stack.nextHistoryEvent())
+            try await stack.client.updateNote(itemID: original.id, note: "changed during the read")
+            await viewModel.handleEvent(try await stack.nextHistoryEvent())
             await Task.yield()
+            return page
         }
 
         await viewModel.load()
 
-        XCTAssertEqual(service.historyPageFetchCallCount, 1)
-        XCTAssertEqual(viewModel.items.map(\.id), [newest.id, original.id])
-        XCTAssertEqual(viewModel.items.last?.plainText, edited.plainText)
+        XCTAssertEqual(stack.client.historyPageCursors.count, 1)
+        XCTAssertEqual(viewModel.items.map(\.id), [try XCTUnwrap(newestID), original.id])
+        XCTAssertEqual(viewModel.items.last?.note, "changed during the read")
         XCTAssertEqual(viewModel.totalCount, 2)
         XCTAssertFalse(viewModel.isLoading)
     }
 
-    func testRecentSnapshotKeepsThumbnailWhenANewerPinIsMerged() async {
-        let item = makeItem(text: "thumbnail identity", age: 0)
-        let service = HistoryViewModelRegressionService(items: [item])
-        let viewModel = HistoryViewModel(service: service, settingsViewModel: SettingsViewModel(service: service))
-        defer { viewModel.stop() }
+    /// The backend generates thumbnails only for images, so the thumbnail event is synthetic.
+    func testRecentSnapshotKeepsThumbnailWhenANewerPinIsMerged() async throws {
+        let stack = try await unstartedStack()
+        let stored = try await stack.insert("thumbnail identity")
+        try await stack.start()
+        let viewModel = makeViewModel(stack)
         await viewModel.load()
+        let item = try XCTUnwrap(viewModel.items.first)
+        XCTAssertEqual(item.id, stored.id)
         let path = "/tmp/scopy-preserved-thumbnail.png"
         await viewModel.handleEvent(.thumbnailUpdated(
             itemID: item.id, expectedType: item.type,
             expectedContentHash: item.contentHash, thumbnailPath: path
         ))
-        service.onHistoryPageRead = {
-            let pinned = item.withPinned(true)
-            service.items = [pinned]
-            await viewModel.handleEvent(service.historyEvent(.itemsChanged([pinned], kind: .pin)))
+        stack.client.onFetchHistoryPage = { _, proceed in
+            let page = try await proceed()
+            stack.client.onFetchHistoryPage = nil
+            try await stack.client.pin(itemID: item.id)
+            await viewModel.handleEvent(try await stack.nextHistoryEvent())
+            return page
         }
 
         await viewModel.load()
@@ -754,74 +501,188 @@ final class HistoryViewModelRegressionTests: XCTestCase {
         XCTAssertEqual(viewModel.items.first?.useCount, item.useCount)
     }
 
-    func testTailSnapshotDoesNotAdvanceLoadedPrefixOrHideDelayedDeletion() async {
-        let original = makeItems(count: 400)
-        let service = HistoryViewModelRegressionService(items: original)
-        let viewModel = HistoryViewModel(service: service, settingsViewModel: SettingsViewModel(service: service))
-        viewModel.configureTiming(.longUndoWindowRegressionTests)
-        defer { viewModel.stop() }
+    func testTailSnapshotDoesNotAdvanceLoadedPrefixOrHideDelayedDeletion() async throws {
+        let stack = try await unstartedStack()
+        let original = try await stack.insertItems(400).map(\.id)
+        try await stack.start()
+        let viewModel = makeViewModel(stack)
         await viewModel.load()
-        let changed = replacingText(of: original[3], with: "prefix changed before tail read")
-        service.items[3] = changed
-        let prefixChange = service.historyEvent(.itemsChanged([changed], kind: .content))
-        service.items.removeAll { $0.id == original[4].id }
-        let prefixDeletion = service.historyEvent(.itemsRemoved([original[4].id]))
+        try await stack.client.updateNote(itemID: original[3], note: "prefix changed before tail read")
+        let prefixChange = try await stack.nextHistoryEvent()
+        _ = try await stack.client.delete(itemID: original[4])
+        let prefixDeletion = try await stack.nextHistoryEvent()
         await viewModel.loadMore()
 
         await viewModel.handleEvent(prefixChange)
         await viewModel.handleEvent(prefixDeletion)
 
-        XCTAssertEqual(viewModel.items.first { $0.id == changed.id }?.plainText, changed.plainText)
-        XCTAssertFalse(viewModel.items.contains { $0.id == original[4].id })
+        XCTAssertEqual(viewModel.items.first { $0.id == original[3] }?.note, "prefix changed before tail read")
+        XCTAssertFalse(viewModel.items.contains { $0.id == original[4] })
         XCTAssertEqual(viewModel.totalCount, 399)
     }
 
-    func testGapResnapshotsRetainedIdentitiesAndPreservesUnknownOnFailedRead() async {
-        let original = makeItems(count: 80)
-        let service = HistoryViewModelRegressionService(items: original)
-        let viewModel = HistoryViewModel(service: service, settingsViewModel: SettingsViewModel(service: service))
-        viewModel.configureTiming(.longUndoWindowRegressionTests)
-        defer { viewModel.stop() }
+    func testConcurrentLoadMoreCallsShareTheInFlightRequest() async throws {
+        let stack = try await makeStack { _ = try await $0.insertItems(700) }
+        let viewModel = makeViewModel(stack)
+        let paging = Gate()
+        stack.client.onFetchHistoryPage = { cursor, proceed in
+            if cursor != nil { await paging.wait() }
+            return try await proceed()
+        }
+        defer { paging.open() }
+        await viewModel.load()
+
+        let first = Task { await viewModel.loadMore() }
+        await waitUntil(timeout: 1.0) { paging.entered == 1 }
+
+        let secondStarted = expectation(description: "Second load-more call started")
+        let second = Task {
+            secondStarted.fulfill()
+            await viewModel.loadMore()
+        }
+        await fulfillment(of: [secondStarted], timeout: 1.0)
+        await Task.yield()
+        XCTAssertEqual(stack.client.historyPageCursors.count, 2)
+
+        paging.open()
+        await first.value
+        await second.value
+
+        XCTAssertEqual(stack.client.historyPageCursors.count, 2)
+        XCTAssertEqual(viewModel.items.count, HistoryViewModel.initialPageSize + HistoryViewModel.loadMorePageSize)
+    }
+
+    /// A hotkey reopen after the panel was closed past the stale interval starts over, with or
+    /// without a query: the list is its first page again (every pinned row and the first unpinned
+    /// page, continuing after that page's last row), the list is asked to scroll to its top, and
+    /// paging down still reaches the oldest row in order.
+    func testStaleReopenStartsOverAtTheFirstPageAndPagingStillReachesTheOldestRow() async throws {
+        let stack = try await unstartedStack()
+        let items = try await stack.insertItems(Self.firstTwoPages + HistoryViewModel.loadMorePageSize + 20, pinned: [5]).map(\.id)
+        try await stack.start()
+        let viewModel = makeViewModel(stack, timing: .immediateRegressionTests)
+        await viewModel.load()
+        await viewModel.loadMore()
+        await viewModel.loadMore()
+        XCTAssertEqual(viewModel.loadedCount, 1 + Self.firstTwoPages + HistoryViewModel.loadMorePageSize)
+
+        let firstPage = try await stack.client.base.fetchHistoryPage(limit: HistoryViewModel.initialPageSize, after: nil)
+        let firstPageIDs = (firstPage.pinnedItems + firstPage.items).map(\.id)
+        await reopenAfterTheStaleInterval(viewModel)
+        XCTAssertEqual(viewModel.loadedCount, firstPageIDs.count)
+        XCTAssertTrue(viewModel.items.map(\.id) == firstPageIDs, "Every pinned row and the first unpinned page")
+        XCTAssertTrue(viewModel.canLoadMore)
+
+        for _ in 0..<5 where viewModel.canLoadMore { await viewModel.loadMore() }
+        XCTAssertFalse(viewModel.canLoadMore, "loaded \(viewModel.loadedCount)")
+        let allIDs = [items[5]] + items.enumerated().filter { $0.offset != 5 }.map(\.element)
+        XCTAssertTrue(viewModel.items.map(\.id) == allIDs, "Paging continues after the first page to the oldest row")
+
+        viewModel.searchQuery = "item 1"
+        viewModel.search()
+        await waitForSearchToFinish(in: viewModel)
+        await reopenAfterTheStaleInterval(viewModel)
+        XCTAssertEqual(viewModel.searchQuery, "")
+        XCTAssertTrue(viewModel.items.map(\.id) == firstPageIDs, "The cleared query shows the first page")
+    }
+
+    func testSlowDetailedStorageStatsDoesNotBlockFirstScreenLoad() async throws {
+        let stack = try await makeStack { _ = try await $0.insertItems(3) }
+        let detailedStats = Gate()
+        stack.client.onDetailedStorageStats = { _, proceed in
+            await detailedStats.wait()
+            return try await proceed()
+        }
+        let settings = SettingsViewModel(service: stack.client)
+        let viewModel = HistoryViewModel(service: stack.client, settingsViewModel: settings)
+        defer {
+            detailedStats.open()
+            viewModel.stop()
+        }
+
+        let loadReturned = expectation(description: "First screen load returned")
+        let loadTask = Task {
+            await viewModel.load()
+            loadReturned.fulfill()
+        }
+
+        await fulfillment(of: [loadReturned], timeout: 2.0)
+        await waitUntil(timeout: 2.0) { detailedStats.entered == 1 }
+        XCTAssertEqual(detailedStats.entered, 1, "Detailed storage stats started")
+        XCTAssertEqual(viewModel.items.count, 3)
+        XCTAssertFalse(viewModel.isLoading)
+
+        let expected = try await stack.client.base.getDetailedStorageStats()
+        let diskSizeUpdated = expectation(description: "Background disk stats applied")
+        withObservationTracking {
+            _ = settings.diskSizeBytes
+        } onChange: {
+            diskSizeUpdated.fulfill()
+        }
+        detailedStats.open()
+        await fulfillment(of: [diskSizeUpdated], timeout: 2.0)
+        await loadTask.value
+
+        XCTAssertEqual(settings.diskSizeBytes, expected.totalSizeBytes)
+    }
+
+    // MARK: - Gap recovery
+
+    /// A gap event stands for commits the bounded event queue dropped; the rows really changed.
+    func testGapResnapshotsRetainedIdentitiesAndPreservesUnknownOnFailedRead() async throws {
+        let stack = try await unstartedStack()
+        let original = try await stack.insertItems(80).map(\.id)
+        try await stack.start()
+        let viewModel = makeViewModel(stack)
+        var pointReads: [Set<UUID>] = []
+        stack.client.onFetchHistoryItems = { ids, _ in
+            pointReads.append(ids)
+            throw InterceptingClipboardService.InjectedFailure()
+        }
         await viewModel.load()
         let surviving = original[3], removed = original[4]
-        viewModel.retainedContentItemIDs = { [surviving.id, removed.id] }
-        viewModel.replaceItemsForTesting([original[0]])
-        let changed = replacingText(of: surviving, with: "changed while offscreen")
-        service.items[3] = changed
-        service.items.removeAll { $0.id == removed.id }
-        _ = service.historyEvent(.itemsChanged([changed], kind: .content))
-        _ = service.historyEvent(.itemsRemoved([removed.id]))
-        service.historyItemsShouldFail = true
+        viewModel.retainedContentItemIDs = { [surviving, removed] }
+        viewModel.replaceItemsForTesting([try XCTUnwrap(viewModel.items.first)])
+        try await stack.client.updateNote(itemID: surviving, note: "changed while offscreen")
+        _ = try await stack.client.delete(itemID: removed)
+        let gap = try await gapEvent(stack)
 
-        await viewModel.handleEvent(.historyResnapshotRequired(mutationSeq: 2))
+        await viewModel.handleEvent(gap)
 
-        XCTAssertFalse(viewModel.contentRevisionReconciliationSnapshot.wasDeleted(removed.id))
+        XCTAssertFalse(viewModel.contentRevisionReconciliationSnapshot.wasDeleted(removed))
         XCTAssertNotNil(viewModel.fetchFailureMessage)
-        service.historyItemsShouldFail = false
-        await viewModel.handleEvent(.historyResnapshotRequired(mutationSeq: 2))
+        stack.client.onFetchHistoryItems = { ids, proceed in
+            pointReads.append(ids)
+            return try await proceed()
+        }
+        await viewModel.handleEvent(gap)
         let snapshot = viewModel.contentRevisionReconciliationSnapshot
-        XCTAssertEqual(service.requestedHistoryItemIDs.last, [original[0].id, surviving.id, removed.id])
-        XCTAssertEqual(snapshot.revision(for: surviving.id), ClipboardItemContentRevision(item: changed))
-        XCTAssertTrue(snapshot.wasDeleted(removed.id))
-        XCTAssertFalse(snapshot.wasDeleted(original[79].id), "Outside the point-read scope is unknown")
+        XCTAssertEqual(pointReads.last, [original[0], surviving, removed])
+        let currentSnapshot = try await stack.client.base.fetchHistoryItems(itemIDs: [surviving])
+        let current = try XCTUnwrap(currentSnapshot.items.first)
+        XCTAssertEqual(current.note, "changed while offscreen")
+        XCTAssertEqual(snapshot.revision(for: surviving), ClipboardItemContentRevision(item: current))
+        XCTAssertTrue(snapshot.wasDeleted(removed))
+        XCTAssertFalse(snapshot.wasDeleted(original[79]), "Outside the point-read scope is unknown")
         XCTAssertEqual(viewModel.totalCount, 79)
     }
 
-    func testGapCoversAResourceOwnerAdmittedFromOldRowsAndDoesNotReplaceANewQuery() async {
-        let original = makeItems(count: 80)
-        let service = HistoryViewModelRegressionService(items: original)
-        let viewModel = HistoryViewModel(service: service, settingsViewModel: SettingsViewModel(service: service))
-        viewModel.configureTiming(.immediateRegressionTests)
-        defer { viewModel.stop() }
+    func testGapCoversAResourceOwnerAdmittedFromOldRowsAndDoesNotReplaceANewQuery() async throws {
+        let stack = try await unstartedStack()
+        let original = try await stack.insertItems(80).map(\.id)
+        try await stack.start()
+        let viewModel = makeViewModel(stack, timing: .immediateRegressionTests)
         await viewModel.load()
         let originalLoadedIDs = Set(viewModel.items.map(\.id))
-        let removed = original[4]
+        let removed = try XCTUnwrap(viewModel.items.first { $0.id == original[4] })
         let store = HistoryItemInteractionSessionStore()
         viewModel.retainedContentItemIDs = { store.retainedItemIDs }
         let state = HistoryItemInteractionState(revision: ClipboardItemContentRevision(item: removed))
-        service.items.removeAll { $0.id == removed.id }
-        _ = service.historyEvent(.itemsRemoved([removed.id]))
-        service.onHistoryItemsRead = {
+        _ = try await stack.client.delete(itemID: removed.id)
+        var pointReads: [Set<UUID>] = []
+        stack.client.onFetchHistoryItems = { ids, proceed in
+            pointReads.append(ids)
+            let snapshot = try await proceed()
             XCTAssertTrue(viewModel.items.contains { $0.id == removed.id }, "The old row is still actionable during the read")
             state.rowController.presentNoteEditor(note: "opened during the gap")
             let attachment = store.makeAttachmentToken()
@@ -831,85 +692,49 @@ final class HistoryViewModelRegressionTests: XCTestCase {
             viewModel.searchQuery = "item"
             viewModel.search()
             await self.waitForSearchToFinish(in: viewModel)
+            return snapshot
         }
 
-        await viewModel.handleEvent(.historyResnapshotRequired(mutationSeq: 1))
+        await viewModel.handleEvent(try await gapEvent(stack))
         store.reconcile(snapshot: viewModel.contentRevisionReconciliationSnapshot)
 
-        XCTAssertEqual(service.requestedHistoryItemIDs.last, originalLoadedIDs)
+        XCTAssertEqual(pointReads.last, originalLoadedIDs)
         XCTAssertTrue(state.isTornDown)
         XCTAssertFalse(store.contains(state))
-        XCTAssertEqual(service.historyPageFetchCallCount, 1, "The user's newer search owns the projection")
+        XCTAssertEqual(stack.client.historyPageCursors.count, 1, "The user's newer search owns the projection")
         XCTAssertEqual(viewModel.searchQuery, "item")
         XCTAssertFalse(viewModel.items.contains { $0.id == removed.id })
     }
 
-    func testGapUpdatesUndoItemAndNeverRevivesAnAuthoritativelyMissingItem() async {
-        let original = makeItems(count: 3)
-        let service = HistoryViewModelRegressionService(items: original)
-        let viewModel = HistoryViewModel(service: service, settingsViewModel: SettingsViewModel(service: service))
-        viewModel.configureTiming(.longUndoWindowRegressionTests)
-        defer { viewModel.stop() }
+    /// The purge that ends Undo runs at the next start (or ten seconds later), so the stack restarts.
+    func testUndoAfterAGapRestoresTheRowAndAPurgedRowStaysGone() async throws {
+        let stack = try await unstartedStack()
+        let original = try await stack.insertItems(3).map(\.id)
+        try await stack.start()
+        let viewModel = makeViewModel(stack)
         await viewModel.load()
-        await viewModel.delete(original[0])
-        let changed = replacingText(of: original[0], with: "new content retained by Undo")
-        service.items[0] = changed
-        _ = service.historyEvent(.itemsChanged([changed], kind: .content))
+        await viewModel.delete(try XCTUnwrap(viewModel.items.first))
 
-        await viewModel.handleEvent(.historyResnapshotRequired(mutationSeq: 1))
-        XCTAssertEqual(viewModel.undoableDeletionID, original[0].id)
-        XCTAssertFalse(viewModel.items.contains { $0.id == original[0].id })
+        await viewModel.handleEvent(try await gapEvent(stack))
+        XCTAssertEqual(viewModel.undoableDeletionID, original[0])
+        XCTAssertFalse(viewModel.items.contains { $0.id == original[0] })
         await viewModel.undoPendingDeletion()
-        XCTAssertEqual(viewModel.items.first?.plainText, changed.plainText)
+        XCTAssertEqual(viewModel.items.map(\.id), original)
 
-        await viewModel.delete(changed)
-        service.items.removeAll { $0.id == changed.id }
-        _ = service.historyEvent(.itemsRemoved([changed.id]))
-        await viewModel.handleEvent(.historyResnapshotRequired(mutationSeq: 2))
+        await viewModel.delete(try XCTUnwrap(viewModel.items.first))
+        let service = try XCTUnwrap(stack.service)
+        await service.stopAndWait()
+        try await service.start()
+        await viewModel.handleEvent(try await gapEvent(stack))
         await viewModel.undoPendingDeletion()
         XCTAssertNil(viewModel.undoableDeletionID)
-        XCTAssertFalse(viewModel.items.contains { $0.id == changed.id })
+        XCTAssertFalse(viewModel.items.contains { $0.id == original[0] })
+        XCTAssertNil(viewModel.actionErrorMessage, "A purged row is simply gone")
+        let live = try await isLive(stack, original[0])
+        XCTAssertFalse(live)
     }
 
-    func testUsageCounterRecoversRecaptureWithoutARecencyChangeThroughGapOrMetadata() async {
-        for deliversGap in [true, false] {
-            let original = makeItem(text: "repeated content", age: 1)
-            let service = HistoryViewModelRegressionService(items: [original])
-            let viewModel = HistoryViewModel(service: service, settingsViewModel: SettingsViewModel(service: service))
-            viewModel.configureTiming(.longUndoWindowRegressionTests)
-            defer { viewModel.stop() }
-            await viewModel.load()
-            await viewModel.delete(original)
-            let metadata = ClipboardItemDTO(
-                id: original.id, type: original.type, contentHash: original.contentHash,
-                plainText: original.plainText, note: original.note, appBundleID: original.appBundleID,
-                createdAt: original.createdAt, lastUsedAt: original.lastUsedAt, isPinned: original.isPinned,
-                sizeBytes: original.sizeBytes + 1, fileSizeBytes: original.fileSizeBytes,
-                thumbnailPath: original.thumbnailPath, storageRef: original.storageRef,
-                useCount: original.useCount
-            )
-            service.items = [metadata]
-            await viewModel.handleEvent(service.historyEvent(.itemsChanged([metadata], kind: .metadata)))
-            XCTAssertEqual(viewModel.undoableDeletionID, original.id, "Metadata alone does not undo the user's delete")
-
-            let recaptured = recordingUse(of: metadata)
-            service.items = [recaptured]
-            _ = service.historyEvent(.itemsChanged([recaptured], kind: .usage))
-            if deliversGap {
-                await viewModel.handleEvent(.historyResnapshotRequired(mutationSeq: 2))
-            } else {
-                await viewModel.handleEvent(service.historyEvent(.itemsChanged([recaptured], kind: .metadata)))
-            }
-
-            XCTAssertEqual(recaptured.lastUsedAt, original.lastUsedAt)
-            XCTAssertNil(viewModel.undoableDeletionID)
-            XCTAssertEqual(viewModel.items.first?.useCount, original.useCount + 1)
-            await viewModel.commitPendingDeletionNow()
-            XCTAssertEqual(service.items.map(\.id), [original.id])
-        }
-    }
-
-    func testOversizedRecaptureSurvivesConditionalDeleteBeforeItsGapIsConsumed() async throws {
+    func testOversizedRecopyRevivesTheSoftDeletedRowBeforeItsGapIsConsumed() async throws {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("scopy-history-oversized-undo-\(UUID())", isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -970,592 +795,109 @@ final class HistoryViewModelRegressionTests: XCTestCase {
 
         XCTAssertEqual(gapCount, 2)
         XCTAssertEqual(viewModel.undoableDeletionID, item.id, "The UI has not learned about the newer copy")
-        await viewModel.commitPendingDeletionNow()
+        let revived = try await service.fetchHistoryItems(itemIDs: [item.id])
+        XCTAssertTrue(revived.missingItemIDs.isEmpty, "The recopy revived the soft-deleted row in SQLite")
+        XCTAssertEqual(revived.items.first?.useCount, item.useCount + 1)
+        // Undo finds the row live again: nothing to restore, and no failure to report.
+        await viewModel.undoPendingDeletion()
         XCTAssertNil(viewModel.undoableDeletionID)
+        XCTAssertNil(viewModel.actionErrorMessage)
+        await viewModel.handleEvent(try XCTUnwrap(deferredGap))
         XCTAssertEqual(viewModel.items.map(\.id), [item.id])
         XCTAssertEqual(viewModel.items.first?.useCount, item.useCount + 1)
-        XCTAssertNil(viewModel.actionErrorMessage, "A newer copy winning the transaction is not a failed user action")
-        await viewModel.handleEvent(try XCTUnwrap(deferredGap))
-        let remaining = try await service.fetchHistoryItems(itemIDs: [item.id])
-        XCTAssertTrue(remaining.missingItemIDs.isEmpty)
-        XCTAssertEqual(remaining.items.first?.useCount, item.useCount + 1)
+        let stats = try await service.getStorageStats()
+        XCTAssertEqual(stats.itemCount, 1, "One row owns the content; the recopy inserted no second row")
     }
 
-    func testDeclinedDeletionRestoresLaterFactsAndRefreshesTheCurrentQuery() async {
-        for searching in [false, true] {
-            let original = makeItem(text: "needle original", age: 1)
-            let service = HistoryViewModelRegressionService(items: [original])
-            let viewModel = HistoryViewModel(service: service, settingsViewModel: SettingsViewModel(service: service))
-            viewModel.configureTiming(.longUndoWindowRegressionTests)
-            defer { viewModel.stop() }
-            await viewModel.load()
-            if searching {
-                viewModel.searchMode = .exact
-                viewModel.searchQuery = "needle"
-                viewModel.search()
-                await waitForSearchToFinish(in: viewModel)
-            }
-            await viewModel.delete(original)
-            let recaptured = recordingUse(of: original)
-            service.items = [recaptured]
-            _ = service.historyEvent(.itemsChanged([recaptured], kind: .usage))
-            let newer = replacingText(of: recaptured, with: "newer content")
-            if searching {
-                viewModel.searchQuery = "newer"
-                viewModel.search()
-                await waitForSearchToFinish(in: viewModel)
-            }
-            service.onDeleteDecision = { _ in
-                service.items = [newer]
-                await viewModel.handleEvent(service.historyEvent(.itemsChanged([newer], kind: .content)))
-                if searching {
-                    await self.waitForSearchToFinish(in: viewModel)
-                    XCTAssertTrue(viewModel.items.isEmpty, "The old deletion still suppresses this ID during the command")
-                }
-            }
-
-            await viewModel.commitPendingDeletionNow()
-            if searching { await waitForSearchToFinish(in: viewModel) }
-
-            XCTAssertNil(viewModel.undoableDeletionID)
-            XCTAssertNil(viewModel.actionErrorMessage)
-            XCTAssertEqual(viewModel.items.map(\.id), [original.id])
-            XCTAssertEqual(viewModel.items.first?.plainText, newer.plainText)
-            XCTAssertEqual(viewModel.items.first?.useCount, original.useCount + 1)
-            XCTAssertEqual(service.items.map(\.id), [original.id])
-            let canQuit = await viewModel.prepareForTermination()
-            XCTAssertTrue(canQuit, "A declined stale deletion does not veto Quit")
+    /// Real SQLite, search engine, and event delivery: a soft-deleted row leaves every search
+    /// path at once, and Undo after a query change brings it back for the query on screen.
+    func testRealStackSoftDeleteLeavesEverySearchAndUndoFollowsTheCurrentQuery() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("scopy-history-soft-delete-\(UUID())", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let path = directory.appendingPathComponent("clipboard.db").path
+        let seed = StorageService(databasePath: path)
+        try await seed.open()
+        for text in ["needle alpha", "needle beta", "other gamma"] {
+            _ = try await seed.upsertItem(ClipboardMonitor.ClipboardContent(
+                type: .text, plainText: text, payload: .none,
+                appBundleID: nil, contentHash: "soft-delete-\(text)", sizeBytes: text.utf8.count
+            ))
         }
-    }
-
-    func testSearchSnapshotKeepsACommitReceivedDuringItsReadAtItsActualVersion() async {
-        let item = makeItem(text: "needle", age: 10)
-        let service = HistoryViewModelRegressionService(items: [item])
-        let viewModel = HistoryViewModel(service: service, settingsViewModel: SettingsViewModel(service: service))
-        viewModel.configureTiming(.immediateRegressionTests)
-        defer { viewModel.stop() }
-        service.includesMatchEvidence = true
-        let pinned = item.withPinned(true)
-        let resized = ClipboardItemDTO(
-            id: pinned.id, type: pinned.type, contentHash: pinned.contentHash,
-            plainText: pinned.plainText, note: pinned.note, appBundleID: pinned.appBundleID,
-            createdAt: pinned.createdAt, lastUsedAt: pinned.lastUsedAt, isPinned: true,
-            sizeBytes: pinned.sizeBytes + 1, fileSizeBytes: pinned.fileSizeBytes,
-            thumbnailPath: pinned.thumbnailPath, storageRef: pinned.storageRef,
-            useCount: pinned.useCount
+        await seed.close()
+        let pasteboard = NSPasteboard.withUniqueName()
+        let privatePasteboardName = pasteboard.name.rawValue
+        let service = RealClipboardService(
+            databasePath: path,
+            settingsStore: SettingsStore(suiteName: directory.appendingPathComponent("settings").path),
+            monitorPasteboardName: privatePasteboardName,
+            monitorPollingInterval: 60
         )
-        service.onSearchPageRead = {
-            service.onSearchPageRead = nil
-            service.items = [pinned]
-            await viewModel.handleEvent(service.historyEvent(.itemsChanged([pinned], kind: .pin)))
-            service.items = [resized]
-            await viewModel.handleEvent(service.historyEvent(.itemsChanged([resized], kind: .metadata)))
+        addTeardownBlock {
+            await service.stopAndWait()
+            await MainActor.run {
+                NSPasteboard(name: NSPasteboard.Name(privatePasteboardName)).releaseGlobally()
+            }
+            try? FileManager.default.removeItem(at: directory)
         }
-        viewModel.searchQuery = "needle"
-        viewModel.searchMode = .exact
-        viewModel.search()
-        await waitForSearchToFinish(in: viewModel)
-
-        XCTAssertEqual(viewModel.items.map(\.id), [item.id])
-        XCTAssertEqual(viewModel.items.first?.isPinned, true)
-        XCTAssertEqual(viewModel.items.first?.sizeBytes, resized.sizeBytes)
-        XCTAssertEqual(service.searchRequests.count, 1, "Storage metadata does not change search membership")
-        XCTAssertNotNil(viewModel.searchMatchContext(for: item.id), "Size changes leave searchable content and evidence intact")
-        await viewModel.handleEvent(.history(CommittedHistoryChange(
-            mutationSeq: 0, totalCount: 1, change: .itemsChanged([item], kind: .pin)
-        )))
-        XCTAssertEqual(viewModel.items.first?.isPinned, true)
-    }
-
-    func testSearchPageWithARepeatedHitShowsTheRowOnce() async {
-        let repeated = makeItem(text: "needle repeated", age: 1)
-        let other = makeItem(text: "needle other", age: 2)
-        let service = HistoryViewModelRegressionService(items: [repeated, repeated, other])
-        service.includesMatchEvidence = true
+        try await service.start()
         let viewModel = HistoryViewModel(service: service, settingsViewModel: SettingsViewModel(service: service))
-        viewModel.configureTiming(.immediateRegressionTests)
-        defer { viewModel.stop() }
-        viewModel.searchMode = .exact
-        viewModel.searchQuery = "needle"
-        viewModel.search()
-        await waitForNextItemsRevision(in: viewModel)
-        await waitForSearchToFinish(in: viewModel)
-
-        XCTAssertEqual(viewModel.items.map(\.id), [repeated.id, other.id])
-        XCTAssertNotNil(viewModel.searchMatchContext(for: repeated.id))
-    }
-
-    func testBulkRemovalDuringSearchAppliesTheEvidenceMapOnce() async {
-        let results = (0..<40).map { makeItem(text: "needle \($0)", age: $0) }
-        let service = HistoryViewModelRegressionService(items: results)
-        service.includesMatchEvidence = true
-        let viewModel = HistoryViewModel(service: service, settingsViewModel: SettingsViewModel(service: service))
-        viewModel.configureTiming(.immediateRegressionTests)
-        defer { viewModel.stop() }
-        viewModel.searchMode = .exact
-        viewModel.searchQuery = "needle"
-        viewModel.search()
-        await waitForNextItemsRevision(in: viewModel)
-        await waitForSearchToFinish(in: viewModel)
-        let removed = results.prefix(10).map(\.id)
-        let applied = viewModel.rowLiveState.evidenceReplacementCountForTesting
-
-        service.items.removeAll { removed.contains($0.id) }
-        await viewModel.handleEvent(service.historyEvent(.itemsRemoved(removed)))
-
-        XCTAssertEqual(viewModel.rowLiveState.evidenceReplacementCountForTesting, applied + 1)
-        XCTAssertEqual(viewModel.searchMatchContexts.count, results.count - removed.count)
-        XCTAssertTrue(removed.allSatisfy { viewModel.searchMatchContext(for: $0) == nil })
-    }
-
-    func testConcurrentLoadMoreCallsShareTheInFlightRequest() async {
-        let service = HistoryViewModelRegressionService(items: makeItems(count: 700))
-        let viewModel = HistoryViewModel(
-            service: service,
-            settingsViewModel: SettingsViewModel(service: service)
-        )
+        viewModel.configureTiming(.longUndoWindowRegressionTests)
+        let events = Task { @MainActor in
+            for await event in service.eventStream { await viewModel.handleEvent(event) }
+        }
         defer {
-            service.resumePaginationFetch()
+            events.cancel()
             viewModel.stop()
         }
         await viewModel.load()
-
-        service.suspendNextPaginationFetch = true
-        let fetchStarted = expectation(description: "Pagination fetch started")
-        service.onPaginationFetchStarted = { fetchStarted.fulfill() }
-        let first = Task { await viewModel.loadMore() }
-        await fulfillment(of: [fetchStarted], timeout: 1.0)
-
-        let secondStarted = expectation(description: "Second load-more call started")
-        let second = Task {
-            secondStarted.fulfill()
-            await viewModel.loadMore()
-        }
-        await fulfillment(of: [secondStarted], timeout: 1.0)
-        await Task.yield()
-        XCTAssertEqual(service.historyPageFetchCallCount, 2)
-
-        service.resumePaginationFetch()
-        await first.value
-        await second.value
-
-        XCTAssertEqual(service.historyPageFetchCallCount, 2)
-        XCTAssertEqual(
-            viewModel.items.count,
-            HistoryViewModel.initialPageSize + HistoryViewModel.loadMorePageSize
-        )
-    }
-
-    func testRemovingTheSelectedItemClearsSelection() async {
-        let service = HistoryViewModelRegressionService(items: makeItems(count: 3))
-        let viewModel = HistoryViewModel(
-            service: service,
-            settingsViewModel: SettingsViewModel(service: service)
-        )
-        defer { viewModel.stop() }
-        await viewModel.load()
-
-        let selectedID = viewModel.items[1].id
-        viewModel.selectedID = selectedID
-        await viewModel.handleEvent(service.historyEvent(.itemsRemoved([selectedID])))
-
-        XCTAssertNil(viewModel.selectedID)
-        XCTAssertFalse(viewModel.items.contains { $0.id == selectedID })
-    }
-
-    func testSearchPaginationYieldsWithCompleteEvidenceAndPreservesOrderAndSelection() async {
-        let results = (0..<(Self.firstTwoPages + 25)).map { makeItem(text: "needle \($0)", age: $0) }
-        let service = HistoryViewModelRegressionService(items: results)
-        service.includesMatchEvidence = true
-        let viewModel = HistoryViewModel(service: service, settingsViewModel: SettingsViewModel(service: service))
-        viewModel.configureTiming(.immediateRegressionTests)
-        defer { viewModel.stop() }
         viewModel.searchMode = .exact
         viewModel.searchQuery = "needle"
         viewModel.search()
-        await waitForNextItemsRevision(in: viewModel)
-        await waitForSearchToFinish(in: viewModel)
-        viewModel.selectedID = results[12].id
-        viewModel.scrollDidStart()
-
-        let pagination = Task { await viewModel.loadMore() }
-        await waitForNextItemsRevision(in: viewModel)
-        XCTAssertGreaterThan(viewModel.loadedCount, 50)
-        XCTAssertLessThan(viewModel.loadedCount, Self.firstTwoPages)
-        XCTAssertTrue(viewModel.isLoading)
-        XCTAssertTrue(viewModel.canLoadMore)
-        XCTAssertTrue(viewModel.items.allSatisfy { viewModel.searchMatchContext(for: $0.id) != nil })
-
-        // Another caller must await the buffered page rather than fetch overlapping rows.
-        await viewModel.loadMore()
-        await pagination.value
-        XCTAssertEqual(service.searchRequests.map(\.offset), [0, 50])
-        XCTAssertEqual(viewModel.items.map(\.id), Array(results.prefix(Self.firstTwoPages)).map(\.id))
-        XCTAssertEqual(viewModel.searchMatchContexts.count, Self.firstTwoPages)
-        XCTAssertEqual(viewModel.selectedID, results[12].id)
-        XCTAssertTrue(viewModel.isScrolling)
-
-        await viewModel.loadMore()
-        XCTAssertEqual(viewModel.items.map(\.id), results.map(\.id))
-        XCTAssertEqual(viewModel.searchMatchContexts.count, results.count)
-        XCTAssertEqual(viewModel.totalCount, results.count)
-        XCTAssertFalse(viewModel.canLoadMore)
-        XCTAssertFalse(viewModel.isLoading)
-    }
-
-    func testCalibratedFuzzyPaginationNeverReturnsToPrefilterOrdering() async {
-        for mode in [SearchMode.fuzzy, .fuzzyPlus] {
-            let results = (0..<(Self.firstTwoPages + 25)).map { makeItem(text: "needle \($0)", age: $0) }
-            let service = HistoryViewModelRegressionService(items: results)
-            service.includesMatchEvidence = true
-            service.returnsStagedFirstPage = true
-            service.prefilterItems = Array(results.reversed())
-            service.suspendNextRefine = true
-            let refineStarted = expectation(description: "Full refine started for \(mode)")
-            service.onRefineStarted = { refineStarted.fulfill() }
-            let viewModel = HistoryViewModel(service: service, settingsViewModel: SettingsViewModel(service: service))
-            viewModel.configureTiming(.immediateRegressionTests)
-            defer { viewModel.stop() }
-            viewModel.searchMode = mode
-            viewModel.searchQuery = "needle"
-            viewModel.search()
-            await fulfillment(of: [refineStarted], timeout: 1.0)
-            let refined = expectation(description: "Full ranking published for \(mode)")
-            withObservationTracking {
-                _ = viewModel.searchCoverage
-            } onChange: {
-                refined.fulfill()
-            }
-            service.resumeRefine()
-            await fulfillment(of: [refined], timeout: 1.0)
-            await waitForSearchToFinish(in: viewModel)
-            XCTAssertEqual(viewModel.items.map(\.id), Array(results.prefix(50)).map(\.id))
-
-            await viewModel.loadMore()
-            XCTAssertEqual(viewModel.searchCoverage, .complete)
-            XCTAssertEqual(viewModel.items.map(\.id), Array(results.prefix(Self.firstTwoPages)).map(\.id))
-            XCTAssertEqual(Set(viewModel.items.map(\.id)).count, Self.firstTwoPages)
-            XCTAssertEqual(viewModel.searchMatchContexts.count, Self.firstTwoPages)
-            await viewModel.loadMore()
-            XCTAssertEqual(viewModel.items.map(\.id), results.map(\.id))
-            XCTAssertEqual(service.searchRequests.map(\.offset), [0, 0, HistoryViewModel.initialPageSize, Self.firstTwoPages])
-            XCTAssertTrue(service.searchRequests.dropFirst().allSatisfy(\.forceFullFuzzy))
-            XCTAssertFalse(viewModel.canLoadMore)
+        await waitUntil(timeout: 5) { viewModel.items.count == 2 && !viewModel.isLoading }
+        let target = try XCTUnwrap(viewModel.items.first { $0.plainText == "needle alpha" })
+        let kept = try XCTUnwrap(viewModel.items.first { $0.plainText == "needle beta" })
+        // Warm the in-memory indexes so the deletion must reach them through the commit journal.
+        for request in Self.searchesForAlpha {
+            let page = try await service.search(query: request)
+            XCTAssertTrue(page.hits.contains { $0.item.id == target.id }, "\(request.mode) \(request.query)")
         }
-    }
 
-    func testRefinedPaginationYieldsAndPreservesSelectionMovedIntoTail() async {
-        let results = (0..<Self.firstTwoPages).map { makeItem(text: "needle \($0)", age: $0) }
-        let service = HistoryViewModelRegressionService(items: results)
-        service.includesMatchEvidence = true
-        service.returnsStagedFirstPage = true
-        let viewModel = HistoryViewModel(service: service, settingsViewModel: SettingsViewModel(service: service))
-        var timing = HistoryViewModel.Timing.immediateRegressionTests
-        timing.refineLongQueryDelayNs = 60_000_000_000
-        viewModel.configureTiming(timing)
-        defer { viewModel.stop() }
-        viewModel.searchMode = .fuzzy
-        viewModel.searchQuery = "needle"
+        await viewModel.delete(target)
+        await waitUntil(timeout: 5) { viewModel.items.map(\.id) == [kept.id] && !viewModel.isLoading }
+        XCTAssertEqual(viewModel.items.map(\.id), [kept.id])
+        for request in Self.searchesForAlpha {
+            let page = try await service.search(query: request)
+            XCTAssertFalse(page.hits.contains { $0.item.id == target.id }, "\(request.mode) \(request.query) \(request.sortMode)")
+        }
+        let recent = try await service.fetchRecent(limit: 10, offset: 0)
+        XCTAssertFalse(recent.contains { $0.id == target.id })
+
+        viewModel.searchQuery = "gamma"
         viewModel.search()
-        await waitForNextItemsRevision(in: viewModel)
-        await waitForSearchToFinish(in: viewModel)
-        XCTAssertEqual(viewModel.searchCoverage, .stagedRefine)
-        viewModel.selectedID = results[12].id
-        viewModel.scrollDidStart()
-
-        // The full search moves the selected row out of the first visible prefix.
-        var reordered = results
-        let selected = reordered.remove(at: 12)
-        reordered.insert(selected, at: 110)
-        service.items = reordered
-        let pagination = Task { await viewModel.loadMore() }
-        await waitForNextItemsRevision(in: viewModel)
-        XCTAssertGreaterThan(viewModel.loadedCount, 50)
-        XCTAssertLessThan(viewModel.loadedCount, Self.firstTwoPages)
-        XCTAssertEqual(viewModel.items.map(\.id), Array(results.prefix(viewModel.loadedCount)).map(\.id))
-        XCTAssertEqual(viewModel.searchMatchContexts.count, viewModel.loadedCount)
-        XCTAssertEqual(Array(viewModel.items.prefix(50)).map(\.id), Array(results.prefix(50)).map(\.id),
-                       "Keep every staged row present so AppKit can preserve the visible scroll anchor")
-        await viewModel.selectCurrent()
-        XCTAssertEqual(service.copiedItemIDs, [selected.id])
-        XCTAssertEqual(viewModel.selectedID, selected.id)
-        XCTAssertTrue(viewModel.isLoading)
-        XCTAssertTrue(viewModel.canLoadMore, "Buffered rows must remain reachable even on the final page")
-
-        await pagination.value
-        XCTAssertEqual(service.searchRequests.count, 2)
-        XCTAssertEqual(service.searchRequests.last?.offset, 0)
-        XCTAssertEqual(service.searchRequests.last?.limit, Self.firstTwoPages)
-        XCTAssertTrue(service.searchRequests.last?.forceFullFuzzy == true)
-        XCTAssertEqual(viewModel.items.map(\.id), reordered.map(\.id))
-        XCTAssertEqual(Set(viewModel.searchMatchContexts.keys), Set(reordered.map(\.id)))
-        XCTAssertEqual(viewModel.selectedID, selected.id)
-        XCTAssertEqual(viewModel.searchCoverage, .complete)
-        XCTAssertTrue(viewModel.isScrolling)
-        XCTAssertFalse(viewModel.canLoadMore)
-        XCTAssertFalse(viewModel.isLoading)
-    }
-
-    func testIdenticalRefinedPrefixUpdatesTotalsWithoutRebuildingRows() async {
-        let results = (0..<50).map { makeItem(text: "needle \($0)", age: $0) }
-        let service = HistoryViewModelRegressionService(items: results)
-        service.includesMatchEvidence = true
-        service.returnsStagedFirstPage = true
-        let viewModel = HistoryViewModel(service: service, settingsViewModel: SettingsViewModel(service: service))
-        var timing = HistoryViewModel.Timing.immediateRegressionTests
-        timing.refineLongQueryDelayNs = 0
-        service.suspendNextRefine = true
-        let refineStarted = expectation(description: "Refine started")
-        service.onRefineStarted = { refineStarted.fulfill() }
-        viewModel.configureTiming(timing)
-        defer { viewModel.stop() }
-        viewModel.searchMode = .fuzzy
-        viewModel.searchQuery = "needle"
+        await waitUntil(timeout: 5) { viewModel.items.count == 1 && !viewModel.isLoading }
+        await viewModel.undoPendingDeletion()
+        await waitUntil(timeout: 5) { !viewModel.isLoading }
+        XCTAssertEqual(viewModel.items.map(\.plainText), ["other gamma"], "The restored row does not match the query on screen")
+        viewModel.searchQuery = "alpha"
         viewModel.search()
-        await waitForNextItemsRevision(in: viewModel)
-        await waitForSearchToFinish(in: viewModel)
-        await fulfillment(of: [refineStarted], timeout: 1.0)
-        let revision = viewModel.projectionGeneration
-        let refined = expectation(description: "Refine completes")
-        withObservationTracking {
-            _ = viewModel.searchCoverage
-        } onChange: {
-            refined.fulfill()
-        }
-        // What the List body reads: an identical refine that only settles the total must not
-        // invalidate it.
-        let listInputsInvalidated = expectation(description: "List inputs invalidated")
-        listInputsInvalidated.isInverted = true
-        withObservationTracking {
-            _ = viewModel.pinnedItems
-            _ = viewModel.unpinnedItems
-            _ = viewModel.canLoadMore
-        } onChange: {
-            listInputsInvalidated.fulfill()
-        }
-        service.resumeRefine()
-        await fulfillment(of: [refined], timeout: 1.0)
-        await fulfillment(of: [listInputsInvalidated], timeout: 0.05)
-        XCTAssertEqual(viewModel.projectionGeneration, revision)
-        XCTAssertEqual(viewModel.totalCount, 50)
-        XCTAssertEqual(viewModel.searchCoverage, .complete)
-        XCTAssertFalse(viewModel.canLoadMore)
-        XCTAssertEqual(viewModel.searchMatchContexts.count, 50)
-    }
-
-    func testChangingSearchDuringPageApplicationDiscardsRemainingRowsAndEvidence() async {
-        let oldResults = (0..<(Self.firstTwoPages + 25)).map { makeItem(text: "needle \($0)", age: $0) }
-        let newResults = (0..<3).map { makeItem(text: "replacement \($0)", age: $0) }
-        let service = HistoryViewModelRegressionService(items: oldResults + newResults)
-        service.includesMatchEvidence = true
-        let viewModel = HistoryViewModel(service: service, settingsViewModel: SettingsViewModel(service: service))
-        viewModel.configureTiming(.immediateRegressionTests)
-        defer { viewModel.stop() }
-        viewModel.searchMode = .exact
-        viewModel.searchQuery = "needle"
-        viewModel.search()
-        await waitForNextItemsRevision(in: viewModel)
-        await waitForSearchToFinish(in: viewModel)
-
-        let pagination = Task { await viewModel.loadMore() }
-        await waitForNextItemsRevision(in: viewModel)
-        XCTAssertGreaterThan(viewModel.loadedCount, 50)
-        XCTAssertLessThan(viewModel.loadedCount, Self.firstTwoPages)
-        viewModel.searchQuery = "replacement"
-        viewModel.search()
-        await waitForNextItemsRevision(in: viewModel)
-        await waitForSearchToFinish(in: viewModel)
-        await pagination.value
-
-        XCTAssertEqual(viewModel.items.map(\.id), newResults.map(\.id))
-        XCTAssertEqual(Set(viewModel.searchMatchContexts.keys), Set(newResults.map(\.id)))
-        XCTAssertEqual(viewModel.totalCount, 3)
-        XCTAssertEqual(viewModel.searchCoverage, .complete)
-        XCTAssertFalse(viewModel.canLoadMore)
-        XCTAssertFalse(viewModel.isLoading)
-    }
-
-    func testChangingSearchDuringRefinedPaginationDiscardsThePendingRanking() async {
-        let oldResults = (0..<(Self.firstTwoPages + 25)).map { makeItem(text: "needle \($0)", age: $0) }
-        let newResults = (0..<3).map { makeItem(text: "replacement \($0)", age: $0) }
-        let service = HistoryViewModelRegressionService(items: oldResults + newResults)
-        service.includesMatchEvidence = true
-        service.returnsStagedFirstPage = true
-        let viewModel = HistoryViewModel(service: service, settingsViewModel: SettingsViewModel(service: service))
-        var timing = HistoryViewModel.Timing.immediateRegressionTests
-        timing.refineLongQueryDelayNs = 60_000_000_000
-        viewModel.configureTiming(timing)
-        defer { viewModel.stop() }
-        viewModel.searchMode = .fuzzy
-        viewModel.searchQuery = "needle"
-        viewModel.search()
-        await waitForNextItemsRevision(in: viewModel)
-        await waitForSearchToFinish(in: viewModel)
-
-        let pagination = Task { await viewModel.loadMore() }
-        await waitForNextItemsRevision(in: viewModel)
-        XCTAssertGreaterThan(viewModel.loadedCount, 50)
-        XCTAssertLessThan(viewModel.loadedCount, Self.firstTwoPages)
-        service.returnsStagedFirstPage = false
-        viewModel.searchQuery = "replacement"
-        viewModel.search()
-        await waitForNextItemsRevision(in: viewModel)
-        await waitForSearchToFinish(in: viewModel)
-        await pagination.value
-
-        XCTAssertEqual(viewModel.items.map(\.id), newResults.map(\.id))
-        XCTAssertEqual(Set(viewModel.searchMatchContexts.keys), Set(newResults.map(\.id)))
-        XCTAssertEqual(viewModel.searchCoverage, .complete)
-        XCTAssertFalse(viewModel.canLoadMore)
-        XCTAssertFalse(viewModel.isLoading)
-    }
-
-    func testDeletingBufferedSearchResultCancelsThePageAndCannotResurrectIt() async {
-        let results = (0..<(Self.firstTwoPages + 25)).map { makeItem(text: "needle \($0)", age: $0) }
-        let service = HistoryViewModelRegressionService(items: results)
-        service.includesMatchEvidence = true
-        let viewModel = HistoryViewModel(service: service, settingsViewModel: SettingsViewModel(service: service))
-        viewModel.configureTiming(.immediateRegressionTests)
-        defer { viewModel.stop() }
-        viewModel.searchMode = .exact
-        viewModel.searchQuery = "needle"
-        viewModel.search()
-        await waitForNextItemsRevision(in: viewModel)
-        await waitForSearchToFinish(in: viewModel)
-
-        let pagination = Task { await viewModel.loadMore() }
-        await waitForNextItemsRevision(in: viewModel)
-        let deletedID = results[90].id
-        service.items.removeAll { $0.id == deletedID }
-        await viewModel.handleEvent(service.historyEvent(.itemsRemoved([deletedID])))
-        await pagination.value
-        await viewModel.loadMore() // waits for the refresh that holds the paging slot
-        await viewModel.loadMore()
-
-        XCTAssertGreaterThan(viewModel.loadedCount, Self.firstTwoPages - 1, "The deletion kept the paged rows")
-        XCTAssertEqual(viewModel.items.map(\.id), Array(service.items.prefix(viewModel.loadedCount)).map(\.id))
-        XCTAssertFalse(viewModel.items.contains { $0.id == deletedID })
-        XCTAssertNil(viewModel.searchMatchContext(for: deletedID))
-        XCTAssertEqual(viewModel.totalCount, results.count - 1)
-    }
-
-    func testSlowDetailedStorageStatsDoesNotBlockFirstScreenLoad() async {
-        let service = HistoryViewModelRegressionService(items: makeItems(count: 3))
-        service.suspendDetailedStorageStats = true
-        let detailedStatsStarted = expectation(description: "Detailed storage stats started")
-        service.onDetailedStorageStatsStarted = { detailedStatsStarted.fulfill() }
-
-        let settings = SettingsViewModel(service: service)
-        let viewModel = HistoryViewModel(service: service, settingsViewModel: settings)
-        defer {
-            service.resumeDetailedStorageStats()
-            viewModel.stop()
-        }
-
-        let loadReturned = expectation(description: "First screen load returned")
-        let loadTask = Task {
-            await viewModel.load()
-            loadReturned.fulfill()
-        }
-
-        await fulfillment(of: [detailedStatsStarted, loadReturned], timeout: 1.0)
-        XCTAssertEqual(viewModel.items.count, 3)
-        XCTAssertFalse(viewModel.isLoading)
-
-        let diskSizeUpdated = expectation(description: "Background disk stats applied")
-        withObservationTracking {
-            _ = settings.diskSizeBytes
-        } onChange: {
-            diskSizeUpdated.fulfill()
-        }
-        service.resumeDetailedStorageStats(totalSizeBytes: 4_096)
-        await fulfillment(of: [diskSizeUpdated], timeout: 1.0)
-        await loadTask.value
-
-        XCTAssertEqual(settings.diskSizeBytes, 4_096)
-    }
-
-    /// A hotkey reopen after the panel was closed past the stale interval starts over, with or
-    /// without a query: the list is its first page again (every pinned row and the first unpinned
-    /// page, continuing after that page's last row), the list is asked to scroll to its top, and
-    /// paging down still reaches the oldest row in order.
-    func testStaleReopenStartsOverAtTheFirstPageAndPagingStillReachesTheOldestRow() async {
-        var items = makeItems(count: Self.firstTwoPages + HistoryViewModel.loadMorePageSize + 20)
-        items[5] = items[5].withPinned(true)
-        let service = HistoryViewModelRegressionService(items: items)
-        let viewModel = HistoryViewModel(service: service, settingsViewModel: SettingsViewModel(service: service))
-        viewModel.configureTiming(.immediateRegressionTests)
-        defer { viewModel.stop() }
-        await viewModel.load()
-        await viewModel.loadMore()
-        await viewModel.loadMore()
-        XCTAssertEqual(viewModel.loadedCount, 1 + Self.firstTwoPages + HistoryViewModel.loadMorePageSize)
-
-        let firstPage = RecentHistoryPage(slicing: items, limit: HistoryViewModel.initialPageSize, after: nil, mutationSeq: 0)
-        let firstPageIDs = (firstPage.pinnedItems + firstPage.items).map(\.id)
-        await reopenAfterTheStaleInterval(viewModel)
-        XCTAssertEqual(viewModel.loadedCount, firstPageIDs.count)
-        XCTAssertTrue(viewModel.items.map(\.id) == firstPageIDs, "Every pinned row and the first unpinned page")
-        XCTAssertTrue(viewModel.canLoadMore)
-
-        while viewModel.canLoadMore { await viewModel.loadMore() }
-        let allIDs = (items.filter(\.isPinned) + items.filter { !$0.isPinned }).map(\.id)
-        XCTAssertTrue(viewModel.items.map(\.id) == allIDs, "Paging continues after the first page to the oldest row")
-
-        viewModel.searchQuery = "item 1"
-        viewModel.search()
-        await waitForSearchToFinish(in: viewModel)
-        await reopenAfterTheStaleInterval(viewModel)
-        XCTAssertEqual(viewModel.searchQuery, "")
-        XCTAssertTrue(viewModel.items.map(\.id) == firstPageIDs, "The cleared query shows the first page")
-    }
-
-    /// Runs the stale-reopen reset and waits for its first page and its scroll-to-top request.
-    private func reopenAfterTheStaleInterval(_ viewModel: HistoryViewModel) async {
-        let reloaded = expectation(description: "The first page replaced the list")
-        withObservationTracking {
-            _ = viewModel.projectionGeneration
-        } onChange: {
-            reloaded.fulfill()
-        }
-        let scrolled = expectation(description: "The list was asked to scroll to its top")
-        viewModel.scrollListToTop = { scrolled.fulfill() }
-        viewModel.resetForStalePanelReopen()
-        await fulfillment(of: [reloaded, scrolled], timeout: 1.0)
-        viewModel.scrollListToTop = nil
-    }
-
-    private func waitForSearchToFinish(in viewModel: HistoryViewModel) async {
-        guard viewModel.isLoading else { return }
-        let finished = expectation(description: "Search finished publishing and recording metrics")
-        withObservationTracking {
-            _ = viewModel.isLoading
-        } onChange: {
-            finished.fulfill()
-        }
-        await fulfillment(of: [finished], timeout: 1.0)
-        XCTAssertFalse(viewModel.isLoading)
-    }
-
-    /// The rows loaded after the first page and one load-more page.
-    private static let firstTwoPages = HistoryViewModel.initialPageSize + HistoryViewModel.loadMorePageSize
-
-    private func waitUntil(timeout: TimeInterval, _ condition: () -> Bool) async {
-        let deadline = Date().addingTimeInterval(timeout)
-        while !condition(), Date() < deadline {
-            try? await Task.sleep(nanoseconds: 10_000_000)
+        await waitUntil(timeout: 5) { viewModel.items.map(\.id) == [target.id] && !viewModel.isLoading }
+        XCTAssertEqual(viewModel.items.map(\.id), [target.id], "The restored row is searchable again")
+        for request in Self.searchesForAlpha {
+            let page = try await service.search(query: request)
+            XCTAssertTrue(page.hits.contains { $0.item.id == target.id }, "restored: \(request.mode) \(request.query)")
         }
     }
 
-    private func waitForNextItemsRevision(in viewModel: HistoryViewModel) async {
-        let changed = expectation(description: "History projection changed")
-        withObservationTracking {
-            _ = viewModel.projectionGeneration
-        } onChange: {
-            changed.fulfill()
-        }
-        await fulfillment(of: [changed], timeout: 1.0)
-    }
+    private static let searchesForAlpha: [SearchRequest] = [
+        SearchRequest(query: "alpha", mode: .exact),
+        SearchRequest(query: "al", mode: .exact, sortMode: .recent),
+        SearchRequest(query: "al", mode: .exact, sortMode: .relevance),
+        SearchRequest(query: "alpha", mode: .fuzzy),
+        SearchRequest(query: "alpha", mode: .fuzzy, forceFullFuzzy: true),
+        SearchRequest(query: "alpha", mode: .fuzzyPlus, forceFullFuzzy: true),
+        SearchRequest(query: "alp.a", mode: .regex),
+    ]
 
     func testRealHistoryPagesMergeDelayedCommitsAndQuitPersistsDeletion() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("scopy-history-contract-\(UUID())")
@@ -1591,7 +933,7 @@ final class HistoryViewModelRegressionTests: XCTestCase {
         viewModel.selectedID = selected
 
         try await service.pin(itemID: original[200].id)
-        _ = try await service.delete(itemID: original[3].id, expectedUseCount: original[3].useCount)
+        _ = try await service.delete(itemID: original[3].id)
         await waitUntil(timeout: 2) { commits.count == 2 }
         await viewModel.loadMore()
         for commit in commits { await viewModel.handleEvent(.history(commit)) }
@@ -1603,7 +945,7 @@ final class HistoryViewModelRegressionTests: XCTestCase {
         let pagination = Task { await viewModel.loadMore() }
         await waitUntil(timeout: 2) { viewModel.items.count >= loadedBeforePage + HistoryViewModel.loadMoreApplyChunkRows }
         try await service.pin(itemID: original[690].id)
-        _ = try await service.delete(itemID: original[600].id, expectedUseCount: original[600].useCount)
+        _ = try await service.delete(itemID: original[600].id)
         await waitUntil(timeout: 2) { commits.count == 4 }
         for commit in commits.dropFirst(2) { await viewModel.handleEvent(.history(commit)) }
         await pagination.value
@@ -1617,8 +959,8 @@ final class HistoryViewModelRegressionTests: XCTestCase {
         XCTAssertEqual(viewModel.selectedID, selected)
         let deleted = try XCTUnwrap(viewModel.items.first { $0.id == selected })
         await viewModel.delete(deleted)
-        let canQuit = await viewModel.prepareForTermination()
-        XCTAssertTrue(canQuit)
+        XCTAssertEqual(viewModel.undoableDeletionID, selected)
+        // Quit inside the Undo window: the committed soft delete persists without any flush.
         viewModel.stop()
         await service.stopAndWait()
         let reopened = StorageService(databasePath: path)
@@ -1627,54 +969,749 @@ final class HistoryViewModelRegressionTests: XCTestCase {
         XCTAssertFalse(persisted.contains { $0.id == selected })
         XCTAssertEqual(persisted.count, 697)
         await reopened.close()
+        XCTAssertEqual(try Self.physicalRowCount(path), 700, "Soft-deleted rows wait for the next start")
+
+        // The next start purges every row whose Undo ended with the previous session.
+        let restarted = ClipboardServiceFactory.create(databasePath: path,
+            settingsStore: SettingsStore(suiteName: root.appendingPathComponent("settings").path),
+            monitorPasteboardName: "scopy-history-contract-\(UUID())", monitorPollingInterval: 60)
+        try await restarted.start()
+        let undo = try await restarted.undoDelete(itemID: selected)
+        XCTAssertEqual(undo.missingItemIDs, [selected], "A purged row cannot be restored")
+        await restarted.stopAndWait()
+        XCTAssertEqual(try Self.physicalRowCount(path), 697)
     }
 
-    private func makeItems(count: Int) -> [ClipboardItemDTO] {
-        (0..<count).map { makeItem(text: "item \($0)", age: $0) }
+    private static func physicalRowCount(_ path: String) throws -> Int {
+        let connection = try SQLiteConnection(path: path, flags: SQLITE_OPEN_READONLY)
+        defer { connection.close() }
+        let statement = try connection.prepare("SELECT COUNT(*) FROM clipboard_items")
+        XCTAssertTrue(try statement.step())
+        return statement.columnInt(0)
     }
 
-    private func recordingUse(of item: ClipboardItemDTO) -> ClipboardItemDTO {
-        ClipboardItemDTO(
-            id: item.id, type: item.type, contentHash: item.contentHash, plainText: item.plainText,
-            note: item.note, appBundleID: item.appBundleID, createdAt: item.createdAt,
-            lastUsedAt: item.lastUsedAt, isPinned: item.isPinned, sizeBytes: item.sizeBytes,
-            fileSizeBytes: item.fileSizeBytes, thumbnailPath: item.thumbnailPath,
-            storageRef: item.storageRef, useCount: item.useCount + 1
+    // MARK: - Search refreshes
+
+    func testClearUpdatesACompleteFilteredTotalWithoutUsingTheGlobalSurvivorCount() async throws {
+        let stack = try await unstartedStack()
+        let matchingPinned = try await stack.insert("needle pinned", pinned: true, lastUsedAt: Date().addingTimeInterval(-1))
+        _ = try await stack.insert("unrelated pinned", pinned: true, lastUsedAt: Date().addingTimeInterval(-2))
+        _ = try await stack.insert("needle removed")
+        try await stack.start()
+        let viewModel = makeViewModel(stack, timing: .immediateRegressionTests)
+        try await search(viewModel, stack, "needle", mode: .exact)
+        XCTAssertEqual(viewModel.totalCount, 2)
+
+        try await stack.client.clearAll()
+        await viewModel.handleEvent(try await stack.nextHistoryEvent())
+
+        XCTAssertEqual(viewModel.items.map(\.id), [matchingPinned.id])
+        XCTAssertEqual(viewModel.totalCount, 1, "Only one of the two global survivors matches the query")
+        XCTAssertFalse(viewModel.canLoadMore)
+    }
+
+    /// "ndlmtch" is a fuzzy subsequence of "needle match" that no FTS token, substring or recent
+    /// cache scan finds, so the engine's staged first page is empty and only the refine finds it.
+    func testEmptyStagedPrefilterIsNotPublishedWhileRefineIsPending() async throws {
+        let stack = try await unstartedStack()
+        let filler = try await insertHeavyFiller(stack)
+        let other = try await stack.insert("other", lastUsedAt: Date().addingTimeInterval(-2))
+        let match = try await stack.insert("needle match", lastUsedAt: Date().addingTimeInterval(-1))
+        try await stack.start()
+        let refine = Gate()
+        stack.client.onSearch = { request, proceed in
+            guard request.forceFullFuzzy else { return try await proceed() }
+            await refine.wait()
+            throw InterceptingClipboardService.InjectedFailure()
+        }
+        let viewModel = makeViewModel(stack, timing: .immediateRegressionTests)
+        await viewModel.load()
+        let recent = [match.id, other.id, filler.id]
+        let revision = viewModel.projectionGeneration
+
+        viewModel.searchMode = .fuzzy
+        viewModel.searchQuery = "ndlmtch"
+        viewModel.search()
+        await waitUntil(timeout: 5) { refine.entered == 1 }
+        let staged = try await stack.client.base.search(query: SearchRequest(query: "ndlmtch", mode: .fuzzy))
+        XCTAssertEqual(staged.coverage, .stagedRefine)
+        XCTAssertTrue(staged.hits.isEmpty, "The real prefilter found nothing")
+
+        XCTAssertEqual(viewModel.items.map(\.id), recent, "The empty prefilter page is not published")
+        XCTAssertEqual(viewModel.projectionGeneration, revision)
+        XCTAssertTrue(viewModel.isLoading, "Loading lasts until the refine lands")
+
+        viewModel.selectedID = other.id
+        refine.open()
+        await waitForSearchToFinish(in: viewModel)
+        XCTAssertEqual(viewModel.items.map(\.id), recent)
+        XCTAssertEqual(viewModel.selectedID, other.id)
+        XCTAssertNotNil(viewModel.fetchFailureMessage)
+        XCTAssertEqual(viewModel.searchCoverage, .incomplete)
+        stack.client.onSearch = nil
+        viewModel.search()
+        await waitUntil(timeout: 5) { viewModel.searchCoverage == .complete && !viewModel.isLoading }
+        XCTAssertEqual(viewModel.items.map(\.id), [match.id])
+        XCTAssertEqual(viewModel.projectionGeneration, revision + 1, "The refine replaces the rows once")
+        XCTAssertEqual(viewModel.searchCoverage, .complete)
+    }
+
+    func testNewItemRefreshesActiveSemanticSearchWithoutDisturbingSelectionOrScroll() async throws {
+        let stack = try await makeStack { _ = try await $0.insert("needle original") }
+        let viewModel = makeViewModel(stack, timing: .immediateRegressionTests)
+        await viewModel.load()
+        try await search(viewModel, stack, "needle", mode: .exact)
+        let original = try XCTUnwrap(viewModel.items.first)
+
+        viewModel.selectedID = original.id
+        viewModel.scrollDidStart()
+        let newItem = try await stack.capture("new needle result")
+        let refreshed = expectation(description: "Active search projection refreshed")
+        withObservationTracking {
+            _ = viewModel.projectionGeneration
+        } onChange: {
+            refreshed.fulfill()
+        }
+
+        await viewModel.handleEvent(try await stack.nextHistoryEvent())
+        await fulfillment(of: [refreshed], timeout: 2.0)
+
+        XCTAssertEqual(Set(viewModel.items.map(\.id)), [original.id, newItem.id])
+        XCTAssertEqual(viewModel.selectedID, original.id)
+        XCTAssertTrue(viewModel.isScrolling)
+        XCTAssertEqual(stack.client.searchRequests.count, 2)
+    }
+
+    func testNewItemJoiningAFilteredListCountsOnceAndKeepsTheOldestRowReachable() async throws {
+        let stack = try await unstartedStack()
+        let items = try await stack.insertItems(HistoryViewModel.initialPageSize + 1).map(\.id)
+        try await stack.start()
+        let viewModel = makeViewModel(stack, timing: .immediateRegressionTests)
+        await viewModel.load()
+        viewModel.typeFilter = .text
+        try await search(viewModel, stack)
+        XCTAssertEqual(viewModel.loadedCount, HistoryViewModel.initialPageSize)
+
+        let newItem = try await stack.capture("new")
+        let insertion = try await stack.nextHistoryEvent()
+        await viewModel.handleEvent(insertion)
+        await viewModel.handleEvent(insertion)
+
+        XCTAssertEqual(viewModel.items.first?.id, newItem.id)
+        XCTAssertEqual(viewModel.loadedCount, HistoryViewModel.initialPageSize + 1)
+        XCTAssertEqual(viewModel.totalCount, -1, "The engine leaves the total unknown while more rows exist")
+        XCTAssertTrue(viewModel.canLoadMore)
+        await viewModel.loadMore()
+        XCTAssertEqual(viewModel.items.last?.id, items.last)
+        XCTAssertEqual(viewModel.loadedCount, items.count + 1, "The new row is listed once")
+        XCTAssertEqual(viewModel.totalCount, items.count + 1)
+        XCTAssertFalse(viewModel.canLoadMore)
+    }
+
+    func testHistoryChangesDuringADeepSearchKeepTheLoadedDepthAndPageInOrder() async throws {
+        let pageDepth = Self.firstTwoPages
+        let stack = try await makeStack { _ = try await $0.insertItems(pageDepth + 20, prefix: "needle") }
+        let viewModel = makeViewModel(stack, timing: .immediateRegressionTests)
+        try await search(viewModel, stack, "needle", mode: .fuzzy)
+        await viewModel.loadMore()
+        XCTAssertEqual(viewModel.loadedCount, pageDepth)
+
+        // The refresh for a capture is held in flight; a page requested meanwhile waits for it.
+        let refresh = Gate()
+        var holdsNextSearch = true
+        stack.client.onSearch = { _, proceed in
+            if holdsNextSearch {
+                holdsNextSearch = false
+                await refresh.wait()
+            }
+            return try await proceed()
+        }
+        let captured = try await stack.capture("needle")
+        let refreshing = Task { await viewModel.handleEvent(try await stack.nextHistoryEvent()) }
+        await waitUntil(timeout: 5) { refresh.entered == 1 }
+        let requestCount = stack.client.searchRequests.count
+        let paging = Task { await viewModel.loadMore() }
+        await Task.yield() // the main-actor task runs up to its wait on the paging slot
+        refresh.open()
+        _ = await refreshing.result
+        await paging.value
+
+        XCTAssertEqual(stack.client.searchRequests.count, requestCount, "Paging waited instead of reading an offset the capture moved")
+        XCTAssertEqual(stack.client.searchRequests.last?.offset, 0)
+        XCTAssertEqual(stack.client.searchRequests.last?.limit, pageDepth)
+        XCTAssertEqual(viewModel.loadedCount, pageDepth, "The capture joins without collapsing the paged rows")
+        XCTAssertEqual(viewModel.items.first?.id, captured.id)
+
+        let deleted = viewModel.items[pageDepth - 10]
+        _ = try await stack.client.delete(itemID: deleted.id)
+        await viewModel.handleEvent(try await stack.nextHistoryEvent())
+        await viewModel.loadMore()
+        await waitForSearchToFinish(in: viewModel)
+
+        XCTAssertEqual(viewModel.loadedCount, pageDepth - 1, "A deletion keeps the paged rows too")
+        XCTAssertFalse(viewModel.items.contains { $0.id == deleted.id })
+        await viewModel.loadMore()
+        let ranking = try await fullRanking(stack)
+        XCTAssertEqual(ranking.count, pageDepth + 20)
+        XCTAssertTrue(viewModel.items.map(\.id) == ranking, "The next page continues where the refresh ended")
+    }
+
+    func testFailedEventDrivenSearchKeepsRowsButMarksCoverageIncomplete() async throws {
+        let stack = try await makeStack { _ = try await $0.insert("needle original") }
+        let viewModel = makeViewModel(stack, timing: .immediateRegressionTests)
+        await viewModel.load()
+        try await search(viewModel, stack, "needle", mode: .exact)
+        let original = try XCTUnwrap(viewModel.items.first)
+
+        viewModel.selectedID = original.id
+        viewModel.scrollDidStart()
+        stack.client.onSearch = { _, _ in throw InterceptingClipboardService.InjectedFailure() }
+        _ = try await stack.capture("new needle result")
+        let coverageChanged = expectation(description: "Failed refresh becomes incomplete")
+        withObservationTracking {
+            _ = viewModel.searchCoverage
+        } onChange: {
+            coverageChanged.fulfill()
+        }
+
+        await viewModel.handleEvent(try await stack.nextHistoryEvent())
+        await fulfillment(of: [coverageChanged], timeout: 2.0)
+
+        XCTAssertEqual(viewModel.items.map(\.id), [original.id])
+        XCTAssertEqual(viewModel.selectedID, original.id)
+        XCTAssertTrue(viewModel.isScrolling)
+        XCTAssertEqual(viewModel.searchCoverage, .incomplete)
+        XCTAssertEqual(viewModel.primarySearchStatusLabel, "Partial")
+    }
+
+    func testFailedEventDrivenRefreshCannotLeaveStagedCoverageTerminal() async throws {
+        let stack = try await makeStack {
+            _ = try await self.insertHeavyFiller($0)
+            _ = try await $0.insert("needle original")
+        }
+        let refine = Gate()
+        stack.client.onSearch = { request, proceed in
+            guard request.forceFullFuzzy else { return try await proceed() }
+            await refine.wait()
+            throw InterceptingClipboardService.InjectedFailure()
+        }
+        let viewModel = makeViewModel(stack, timing: .immediateRegressionTests)
+        defer { refine.open() }
+
+        viewModel.searchMode = .fuzzy
+        viewModel.searchQuery = "needle"
+        viewModel.search()
+        await waitUntil(timeout: 5) { refine.entered == 1 }
+        XCTAssertEqual(viewModel.searchCoverage, .stagedRefine)
+
+        stack.client.onSearch = { _, _ in throw InterceptingClipboardService.InjectedFailure() }
+        _ = try await stack.capture("another needle")
+        let coverageChanged = expectation(description: "Staged refresh failure becomes incomplete")
+        withObservationTracking {
+            _ = viewModel.searchCoverage
+        } onChange: {
+            coverageChanged.fulfill()
+        }
+
+        await viewModel.handleEvent(try await stack.nextHistoryEvent())
+        await fulfillment(of: [coverageChanged], timeout: 2.0)
+
+        XCTAssertEqual(viewModel.searchCoverage, .incomplete)
+        XCTAssertNotEqual(viewModel.primarySearchStatusLabel, "Calibrating")
+    }
+
+    func testFailedRefineBecomesIncompleteAndRetryRecovers() async throws {
+        let stack = try await makeStack {
+            _ = try await self.insertHeavyFiller($0)
+            _ = try await $0.insertItems(60, prefix: "needle")
+        }
+        let refine = Gate()
+        stack.client.onSearch = { request, proceed in
+            guard request.forceFullFuzzy else { return try await proceed() }
+            await refine.wait()
+            throw InterceptingClipboardService.InjectedFailure()
+        }
+        let viewModel = makeViewModel(stack, timing: .immediateRegressionTests)
+        defer { refine.open() }
+
+        viewModel.searchMode = .fuzzy
+        viewModel.searchQuery = "needle"
+        viewModel.search()
+        await waitUntil(timeout: 5) { refine.entered == 1 }
+        XCTAssertTrue(viewModel.searchCoverage.isStagedRefine)
+        let selected = try XCTUnwrap(viewModel.items.first).id
+        viewModel.selectedID = selected
+        viewModel.scrollDidStart()
+
+        let coverageChanged = expectation(description: "Refine failure reached terminal coverage")
+        withObservationTracking {
+            _ = viewModel.searchCoverage
+        } onChange: {
+            coverageChanged.fulfill()
+        }
+
+        refine.open()
+        await fulfillment(of: [coverageChanged], timeout: 2.0)
+
+        XCTAssertEqual(viewModel.searchCoverage, .incomplete)
+        XCTAssertEqual(viewModel.primarySearchStatusLabel, "Partial")
+        XCTAssertEqual(
+            viewModel.searchCoverageHint,
+            "Results are incomplete; order and coverage may be partial."
         )
+        XCTAssertTrue(viewModel.searchStatusSummary.contains("Coverage: Partial"))
+        XCTAssertEqual(viewModel.selectedID, selected)
+        XCTAssertTrue(viewModel.isScrolling)
+
+        stack.client.onSearch = nil
+        viewModel.search()
+        // Loading ends with the staged page; the refine lands after it.
+        await waitUntil(timeout: 5) { viewModel.searchCoverage == .complete }
+
+        XCTAssertEqual(viewModel.searchCoverage, .complete)
+        XCTAssertTrue(stack.client.searchRequests.last?.forceFullFuzzy == true)
+        XCTAssertEqual(viewModel.selectedID, selected)
+        XCTAssertTrue(viewModel.isScrolling)
     }
 
-    private func replacingText(of item: ClipboardItemDTO, with text: String) -> ClipboardItemDTO {
-        ClipboardItemDTO(
-            id: item.id,
-            type: item.type,
-            contentHash: UUID().uuidString,
-            plainText: text,
-            appBundleID: item.appBundleID,
-            createdAt: item.createdAt,
-            lastUsedAt: item.lastUsedAt,
-            isPinned: item.isPinned,
-            sizeBytes: text.utf8.count,
-            thumbnailPath: nil,
-            storageRef: nil,
-            useCount: item.useCount
-        )
+    // MARK: - Search snapshots and evidence
+
+    func testSearchSnapshotKeepsACommitReceivedDuringItsReadAtItsActualVersion() async throws {
+        let stack = try await makeStack { _ = try await $0.insert("needle") }
+        let viewModel = makeViewModel(stack, timing: .immediateRegressionTests)
+        let recent = try await stack.client.base.fetchRecent(limit: 1, offset: 0)
+        let unpinned = try XCTUnwrap(recent.first)
+        stack.client.onSearch = { _, proceed in
+            let page = try await proceed()
+            stack.client.onSearch = nil
+            // Commits that land after the search's snapshot and before it reaches the view model.
+            try await stack.client.pin(itemID: unpinned.id)
+            await viewModel.handleEvent(try await stack.nextHistoryEvent())
+            try await stack.client.copyToClipboard(itemID: unpinned.id)
+            await viewModel.handleEvent(try await stack.nextHistoryEvent())
+            return page
+        }
+        try await search(viewModel, stack, "needle", mode: .exact)
+
+        XCTAssertEqual(viewModel.items.map(\.id), [unpinned.id])
+        XCTAssertEqual(viewModel.items.first?.isPinned, true)
+        XCTAssertEqual(viewModel.items.first?.useCount, unpinned.useCount + 1)
+        XCTAssertEqual(stack.client.searchRequests.count, 1, "Pin and use metadata do not change search membership")
+        XCTAssertNotNil(viewModel.searchMatchContext(for: unpinned.id), "Metadata changes leave searchable content and evidence intact")
+        await viewModel.handleEvent(.history(CommittedHistoryChange(
+            mutationSeq: 0, totalCount: 1, change: .itemsChanged([unpinned], kind: .pin)
+        )))
+        XCTAssertEqual(viewModel.items.first?.isPinned, true, "A commit older than the snapshot changes nothing")
     }
 
-    private func makeItem(text: String, age: Int) -> ClipboardItemDTO {
-        ClipboardItemDTO(
-            id: UUID(),
-            type: .text,
-            contentHash: UUID().uuidString,
-            plainText: text,
-            appBundleID: "com.test.scopy",
-            createdAt: Date().addingTimeInterval(TimeInterval(-age)),
-            lastUsedAt: Date().addingTimeInterval(TimeInterval(-age)),
-            isPinned: false,
-            sizeBytes: text.utf8.count,
-            thumbnailPath: nil,
-            storageRef: nil,
-            useCount: 1
-        )
+    /// The engine returns each row once; the interception repeats a hit to keep the view model's
+    /// own de-duplication honest.
+    func testSearchPageWithARepeatedHitShowsTheRowOnce() async throws {
+        let stack = try await unstartedStack()
+        _ = try await stack.insert("needle other", lastUsedAt: Date().addingTimeInterval(-2))
+        let repeated = try await stack.insert("needle repeated", lastUsedAt: Date().addingTimeInterval(-1))
+        try await stack.start()
+        stack.client.onSearch = { _, proceed in
+            let page = try await proceed()
+            return SearchResultPage(
+                hits: [page.hits[0]] + page.hits, total: page.total, hasMore: page.hasMore,
+                coverage: page.coverage, mutationSeq: page.mutationSeq
+            )
+        }
+        let viewModel = makeViewModel(stack, timing: .immediateRegressionTests)
+        try await search(viewModel, stack, "needle", mode: .exact)
+
+        XCTAssertEqual(viewModel.items.count, 2)
+        XCTAssertEqual(Set(viewModel.items.map(\.id)).count, 2)
+        XCTAssertTrue(viewModel.items.contains { $0.id == repeated.id })
+        XCTAssertNotNil(viewModel.searchMatchContext(for: viewModel.items[0].id))
+    }
+
+    /// The rows are deleted for real; the single commit naming all ten is synthetic, as a cleanup
+    /// publishes it.
+    func testBulkRemovalDuringSearchAppliesTheEvidenceMapOnce() async throws {
+        let stack = try await makeStack { _ = try await $0.insertItems(40, prefix: "needle") }
+        let viewModel = makeViewModel(stack, timing: .immediateRegressionTests)
+        try await search(viewModel, stack, "needle", mode: .exact)
+        XCTAssertEqual(viewModel.searchMatchContexts.count, 40)
+        let removed = viewModel.items.prefix(10).map(\.id)
+        let applied = viewModel.rowLiveState.evidenceReplacementCountForTesting
+        for id in removed { _ = try await stack.client.base.delete(itemID: id) }
+
+        await viewModel.handleEvent(try await stack.syntheticCommit(.itemsRemoved(removed)))
+
+        XCTAssertEqual(viewModel.rowLiveState.evidenceReplacementCountForTesting, applied + 1)
+        XCTAssertEqual(viewModel.searchMatchContexts.count, 30)
+        XCTAssertTrue(removed.allSatisfy { viewModel.searchMatchContext(for: $0) == nil })
+    }
+
+    // MARK: - Search pagination
+
+    func testSearchPaginationYieldsWithCompleteEvidenceAndPreservesOrderAndSelection() async throws {
+        let stack = try await makeStack { _ = try await $0.insertItems(Self.firstTwoPages + 25, prefix: "needle") }
+        let viewModel = makeViewModel(stack, timing: .immediateRegressionTests)
+        try await search(viewModel, stack, "needle", mode: .exact)
+        let ranking = try await fullRanking(stack)
+        XCTAssertEqual(ranking.count, Self.firstTwoPages + 25)
+        viewModel.selectedID = ranking[12]
+        viewModel.scrollDidStart()
+
+        let pagination = Task { await viewModel.loadMore() }
+        await waitForNextItemsRevision(in: viewModel)
+        XCTAssertGreaterThan(viewModel.loadedCount, 50)
+        XCTAssertLessThan(viewModel.loadedCount, Self.firstTwoPages)
+        XCTAssertTrue(viewModel.isLoading)
+        XCTAssertTrue(viewModel.canLoadMore)
+        XCTAssertTrue(viewModel.items.allSatisfy { viewModel.searchMatchContext(for: $0.id) != nil })
+
+        // Another caller must await the buffered page rather than fetch overlapping rows.
+        await viewModel.loadMore()
+        await pagination.value
+        XCTAssertEqual(stack.client.searchRequests.map(\.offset), [0, 50])
+        XCTAssertTrue(viewModel.items.map(\.id) == Array(ranking.prefix(Self.firstTwoPages)))
+        XCTAssertEqual(viewModel.searchMatchContexts.count, Self.firstTwoPages)
+        XCTAssertEqual(viewModel.selectedID, ranking[12])
+        XCTAssertTrue(viewModel.isScrolling)
+
+        await viewModel.loadMore()
+        XCTAssertTrue(viewModel.items.map(\.id) == ranking)
+        XCTAssertEqual(viewModel.searchMatchContexts.count, ranking.count)
+        XCTAssertEqual(viewModel.totalCount, ranking.count)
+        XCTAssertFalse(viewModel.canLoadMore)
+        XCTAssertFalse(viewModel.isLoading)
+    }
+
+    func testCalibratedFuzzyPaginationNeverReturnsToPrefilterOrdering() async throws {
+        for mode in [SearchMode.fuzzy, .fuzzyPlus] {
+            let stack = try await makeStack {
+                _ = try await self.insertHeavyFiller($0)
+                _ = try await $0.insertItems(Self.firstTwoPages + 25, prefix: "needle")
+            }
+            let refine = Gate()
+            stack.client.onSearch = { request, proceed in
+                if request.forceFullFuzzy { await refine.wait() }
+                return try await proceed()
+            }
+            let viewModel = makeViewModel(stack, timing: .immediateRegressionTests)
+            viewModel.searchMode = mode
+            viewModel.searchQuery = "needle"
+            viewModel.search()
+            await waitUntil(timeout: 5) { refine.entered == 1 }
+            XCTAssertEqual(viewModel.searchCoverage, .stagedRefine, "\(mode)")
+            let refined = expectation(description: "Full ranking published for \(mode)")
+            withObservationTracking {
+                _ = viewModel.searchCoverage
+            } onChange: {
+                refined.fulfill()
+            }
+            refine.open()
+            await fulfillment(of: [refined], timeout: 5.0)
+            await waitForSearchToFinish(in: viewModel)
+            let ranking = try await fullRanking(stack)
+            XCTAssertEqual(ranking.count, Self.firstTwoPages + 25)
+            XCTAssertTrue(viewModel.items.map(\.id) == Array(ranking.prefix(50)), "\(mode)")
+
+            await viewModel.loadMore()
+            XCTAssertEqual(viewModel.searchCoverage, .complete)
+            XCTAssertTrue(viewModel.items.map(\.id) == Array(ranking.prefix(Self.firstTwoPages)), "\(mode)")
+            XCTAssertEqual(viewModel.searchMatchContexts.count, Self.firstTwoPages)
+            await viewModel.loadMore()
+            XCTAssertTrue(viewModel.items.map(\.id) == ranking, "\(mode)")
+            XCTAssertEqual(stack.client.searchRequests.map(\.offset), [0, 0, HistoryViewModel.initialPageSize, Self.firstTwoPages])
+            XCTAssertTrue(stack.client.searchRequests.dropFirst().allSatisfy(\.forceFullFuzzy))
+            XCTAssertFalse(viewModel.canLoadMore)
+        }
+    }
+
+    /// Recency sort gives the staged prefilter and the full ranking the same order; the
+    /// interception then moves the selected row into the tail, as a relevance refine can.
+    func testRefinedPaginationYieldsAndPreservesSelectionMovedIntoTail() async throws {
+        let stack = try await unstartedStack()
+        _ = try await insertHeavyFiller(stack)
+        let results = try await stack.insertItems(Self.firstTwoPages, prefix: "needle").map(\.id)
+        try await stack.start()
+        var timing = HistoryViewModel.Timing.immediateRegressionTests
+        timing.refineLongQueryDelayNs = 60_000_000_000
+        let viewModel = makeViewModel(stack, timing: timing)
+        viewModel.ftsSortMode = .recent
+        try await search(viewModel, stack, "needle", mode: .fuzzy)
+        XCTAssertEqual(viewModel.searchCoverage, .stagedRefine)
+        XCTAssertTrue(viewModel.items.map(\.id) == Array(results.prefix(50)))
+        let selected = results[12]
+        viewModel.selectedID = selected
+        viewModel.scrollDidStart()
+
+        // The full search moves the selected row out of the first visible prefix.
+        var reordered = results
+        reordered.insert(reordered.remove(at: 12), at: 110)
+        stack.client.onSearch = { request, proceed in
+            let page = try await proceed()
+            guard request.forceFullFuzzy else { return page }
+            XCTAssertTrue(page.hits.map(\.item.id) == results, "The real ranking matches the staged order")
+            var hits = page.hits
+            hits.insert(hits.remove(at: 12), at: 110)
+            return SearchResultPage(
+                hits: hits, total: page.total, hasMore: page.hasMore,
+                coverage: page.coverage, mutationSeq: page.mutationSeq
+            )
+        }
+        let pagination = Task { await viewModel.loadMore() }
+        await waitForNextItemsRevision(in: viewModel)
+        XCTAssertGreaterThan(viewModel.loadedCount, 50)
+        XCTAssertLessThan(viewModel.loadedCount, Self.firstTwoPages)
+        XCTAssertTrue(viewModel.items.map(\.id) == Array(results.prefix(viewModel.loadedCount)))
+        XCTAssertEqual(viewModel.searchMatchContexts.count, viewModel.loadedCount)
+        XCTAssertTrue(Array(viewModel.items.prefix(50)).map(\.id) == Array(results.prefix(50)),
+                      "Keep every staged row present so AppKit can preserve the visible scroll anchor")
+        await viewModel.selectCurrent()
+        XCTAssertEqual(stack.client.copiedItemIDs, [selected])
+        XCTAssertEqual(viewModel.selectedID, selected)
+        XCTAssertTrue(viewModel.isLoading)
+        XCTAssertTrue(viewModel.canLoadMore, "Buffered rows must remain reachable even on the final page")
+
+        await pagination.value
+        XCTAssertEqual(stack.client.searchRequests.count, 2)
+        XCTAssertEqual(stack.client.searchRequests.last?.offset, 0)
+        XCTAssertEqual(stack.client.searchRequests.last?.limit, Self.firstTwoPages)
+        XCTAssertTrue(stack.client.searchRequests.last?.forceFullFuzzy == true)
+        XCTAssertTrue(viewModel.items.map(\.id) == reordered)
+        XCTAssertEqual(Set(viewModel.searchMatchContexts.keys), Set(reordered))
+        XCTAssertEqual(viewModel.selectedID, selected)
+        XCTAssertEqual(viewModel.searchCoverage, .complete)
+        XCTAssertTrue(viewModel.isScrolling)
+        XCTAssertFalse(viewModel.canLoadMore)
+        XCTAssertFalse(viewModel.isLoading)
+    }
+
+    func testIdenticalRefinedPrefixUpdatesTotalsWithoutRebuildingRows() async throws {
+        let stack = try await makeStack {
+            _ = try await self.insertHeavyFiller($0)
+            _ = try await $0.insertItems(50, prefix: "needle")
+        }
+        let refine = Gate()
+        stack.client.onSearch = { request, proceed in
+            if request.forceFullFuzzy { await refine.wait() }
+            return try await proceed()
+        }
+        let viewModel = makeViewModel(stack, timing: .immediateRegressionTests)
+        viewModel.ftsSortMode = .recent
+        viewModel.searchMode = .fuzzy
+        viewModel.searchQuery = "needle"
+        viewModel.search()
+        await waitUntil(timeout: 5) { refine.entered == 1 && !viewModel.isLoading }
+        XCTAssertEqual(viewModel.searchCoverage, .stagedRefine)
+        XCTAssertEqual(viewModel.items.count, 50)
+        let revision = viewModel.projectionGeneration
+        let refined = expectation(description: "Refine completes")
+        withObservationTracking {
+            _ = viewModel.searchCoverage
+        } onChange: {
+            refined.fulfill()
+        }
+        // What the List body reads: an identical refine that only settles the total must not
+        // invalidate it.
+        let listInputsInvalidated = expectation(description: "List inputs invalidated")
+        listInputsInvalidated.isInverted = true
+        withObservationTracking {
+            _ = viewModel.pinnedItems
+            _ = viewModel.unpinnedItems
+            _ = viewModel.canLoadMore
+        } onChange: {
+            listInputsInvalidated.fulfill()
+        }
+        refine.open()
+        await fulfillment(of: [refined], timeout: 5.0)
+        await fulfillment(of: [listInputsInvalidated], timeout: 0.05)
+        XCTAssertEqual(viewModel.projectionGeneration, revision)
+        XCTAssertEqual(viewModel.totalCount, 50)
+        XCTAssertEqual(viewModel.searchCoverage, .complete)
+        XCTAssertFalse(viewModel.canLoadMore)
+        XCTAssertEqual(viewModel.searchMatchContexts.count, 50)
+    }
+
+    func testChangingSearchDuringPageApplicationDiscardsRemainingRowsAndEvidence() async throws {
+        let stack = try await makeStack {
+            _ = try await $0.insertItems(Self.firstTwoPages + 25, prefix: "needle")
+            _ = try await $0.insertItems(3, prefix: "replacement")
+        }
+        let viewModel = makeViewModel(stack, timing: .immediateRegressionTests)
+        try await search(viewModel, stack, "needle", mode: .exact)
+
+        let pagination = Task { await viewModel.loadMore() }
+        await waitForNextItemsRevision(in: viewModel)
+        XCTAssertGreaterThan(viewModel.loadedCount, 50)
+        XCTAssertLessThan(viewModel.loadedCount, Self.firstTwoPages)
+        try await search(viewModel, stack, "replacement", mode: .exact)
+        await pagination.value
+
+        let replacements = try await fullRanking(stack)
+        XCTAssertEqual(replacements.count, 3)
+        XCTAssertEqual(viewModel.items.map(\.id), replacements)
+        XCTAssertEqual(Set(viewModel.searchMatchContexts.keys), Set(replacements))
+        XCTAssertEqual(viewModel.totalCount, 3)
+        XCTAssertEqual(viewModel.searchCoverage, .complete)
+        XCTAssertFalse(viewModel.canLoadMore)
+        XCTAssertFalse(viewModel.isLoading)
+    }
+
+    func testChangingSearchDuringRefinedPaginationDiscardsThePendingRanking() async throws {
+        let stack = try await makeStack {
+            _ = try await self.insertHeavyFiller($0)
+            _ = try await $0.insertItems(Self.firstTwoPages + 25, prefix: "needle")
+            _ = try await $0.insertItems(3, prefix: "replacement")
+        }
+        var timing = HistoryViewModel.Timing.immediateRegressionTests
+        timing.refineLongQueryDelayNs = 60_000_000_000
+        let viewModel = makeViewModel(stack, timing: timing)
+        try await search(viewModel, stack, "needle", mode: .fuzzy)
+        XCTAssertEqual(viewModel.searchCoverage, .stagedRefine)
+
+        let pagination = Task { await viewModel.loadMore() }
+        await waitForNextItemsRevision(in: viewModel)
+        XCTAssertGreaterThan(viewModel.loadedCount, 50)
+        XCTAssertLessThan(viewModel.loadedCount, Self.firstTwoPages)
+        try await search(viewModel, stack, "replacement", mode: .exact)
+        await pagination.value
+
+        let replacements = try await fullRanking(stack)
+        XCTAssertEqual(replacements.count, 3)
+        XCTAssertEqual(viewModel.items.map(\.id), replacements)
+        XCTAssertEqual(Set(viewModel.searchMatchContexts.keys), Set(replacements))
+        XCTAssertEqual(viewModel.searchCoverage, .complete)
+        XCTAssertFalse(viewModel.canLoadMore)
+        XCTAssertFalse(viewModel.isLoading)
+    }
+
+    func testDeletingBufferedSearchResultCancelsThePageAndCannotResurrectIt() async throws {
+        let stack = try await makeStack { _ = try await $0.insertItems(Self.firstTwoPages + 25, prefix: "needle") }
+        let viewModel = makeViewModel(stack, timing: .immediateRegressionTests)
+        try await search(viewModel, stack, "needle", mode: .exact)
+        let deletedID = try await fullRanking(stack)[90]
+
+        let pagination = Task { await viewModel.loadMore() }
+        await waitForNextItemsRevision(in: viewModel)
+        _ = try await stack.client.delete(itemID: deletedID)
+        await viewModel.handleEvent(try await stack.nextHistoryEvent())
+        await pagination.value
+        await viewModel.loadMore() // waits for the refresh that holds the paging slot
+        await viewModel.loadMore()
+
+        let ranking = try await fullRanking(stack)
+        XCTAssertGreaterThan(viewModel.loadedCount, Self.firstTwoPages - 1, "The deletion kept the paged rows")
+        XCTAssertTrue(viewModel.items.map(\.id) == Array(ranking.prefix(viewModel.loadedCount)))
+        XCTAssertFalse(viewModel.items.contains { $0.id == deletedID })
+        XCTAssertNil(viewModel.searchMatchContext(for: deletedID))
+        XCTAssertEqual(viewModel.totalCount, Self.firstTwoPages + 24)
+    }
+
+    // MARK: - Helpers
+
+    private func unstartedStack() async throws -> RealStack {
+        let stack = try await RealStack.service(start: false)
+        addTeardownBlock { await stack.tearDown() }
+        return stack
+    }
+
+    private func makeStack(_ seed: (RealStack) async throws -> Void) async throws -> RealStack {
+        let stack = try await unstartedStack()
+        try await seed(stack)
+        try await stack.start()
+        return stack
+    }
+
+    private func makeViewModel(
+        _ stack: RealStack,
+        timing: HistoryViewModel.Timing = .longUndoWindowRegressionTests
+    ) -> HistoryViewModel {
+        let viewModel = stack.makeViewModel(timing: timing)
+        addTeardownBlock { @MainActor in viewModel.stop() }
+        return viewModel
+    }
+
+    /// One row of 100,000 characters, the oldest, makes the corpus heavy: the engine then answers
+    /// a fuzzy query of three or more characters with an FTS prefilter page (`stagedRefine`) and
+    /// the view model refines it with `forceFullFuzzy`.
+    @discardableResult
+    private func insertHeavyFiller(_ stack: RealStack) async throws -> ClipboardStoredItem {
+        try await stack.insert(String(repeating: "z", count: 100_000), lastUsedAt: Date().addingTimeInterval(-10_000))
+    }
+
+    /// Runs `query` and waits until its first page is published.
+    private func search(
+        _ viewModel: HistoryViewModel,
+        _ stack: RealStack,
+        _ query: String = "",
+        mode: SearchMode = .exact
+    ) async throws {
+        let requests = stack.client.searchRequests.count
+        viewModel.searchMode = mode
+        viewModel.searchQuery = query
+        viewModel.search()
+        await waitUntil(timeout: 5) { stack.client.searchRequests.count > requests && !viewModel.isLoading }
+        XCTAssertFalse(viewModel.isLoading, "Search for \(query) finished")
+    }
+
+    /// Every hit of the view model's last query, in the order the engine ranks it completely.
+    private func fullRanking(_ stack: RealStack) async throws -> [UUID] {
+        let last = try XCTUnwrap(stack.client.searchRequests.last)
+        let page = try await stack.client.base.search(query: SearchRequest(
+            query: last.query, mode: last.mode, sortMode: last.sortMode, appFilter: last.appFilter,
+            typeFilter: last.typeFilter, typeFilters: last.typeFilters, forceFullFuzzy: true,
+            limit: 10_000, offset: 0
+        ))
+        return page.hits.map(\.item.id)
+    }
+
+    private func isLive(_ stack: RealStack, _ id: UUID) async throws -> Bool {
+        try await stack.client.base.fetchHistoryItems(itemIDs: [id]).missingItemIDs.isEmpty
+    }
+
+    /// What the backend publishes when its bounded event queue dropped commits: resnapshot at the
+    /// current version.
+    private func gapEvent(_ stack: RealStack) async throws -> ClipboardEvent {
+        .historyResnapshotRequired(mutationSeq: try await stack.client.base.fetchHistoryItems(itemIDs: []).mutationSeq)
+    }
+
+    /// Runs the stale-reopen reset and waits for its first page, its scroll-to-top request, and the
+    /// end of its reload, which holds the paging slot until then.
+    private func reopenAfterTheStaleInterval(_ viewModel: HistoryViewModel) async {
+        let reloaded = expectation(description: "The first page replaced the list")
+        withObservationTracking {
+            _ = viewModel.projectionGeneration
+        } onChange: {
+            reloaded.fulfill()
+        }
+        let scrolled = expectation(description: "The list was asked to scroll to its top")
+        viewModel.scrollListToTop = { scrolled.fulfill() }
+        viewModel.resetForStalePanelReopen()
+        await fulfillment(of: [reloaded, scrolled], timeout: 2.0)
+        viewModel.scrollListToTop = nil
+        await waitForSearchToFinish(in: viewModel)
+    }
+
+    private func waitForSearchToFinish(in viewModel: HistoryViewModel) async {
+        await waitUntil(timeout: 5) { !viewModel.isLoading }
+        XCTAssertFalse(viewModel.isLoading)
+    }
+
+    /// The rows loaded after the first page and one load-more page.
+    private static let firstTwoPages = HistoryViewModel.initialPageSize + HistoryViewModel.loadMorePageSize
+
+    private func waitUntil(timeout: TimeInterval, _ condition: () -> Bool) async {
+        let deadline = Date().addingTimeInterval(timeout)
+        while !condition(), Date() < deadline {
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+    }
+
+    private func waitForNextItemsRevision(in viewModel: HistoryViewModel) async {
+        let changed = expectation(description: "History projection changed")
+        withObservationTracking {
+            _ = viewModel.projectionGeneration
+        } onChange: {
+            changed.fulfill()
+        }
+        await fulfillment(of: [changed], timeout: 2.0)
     }
 }
 
@@ -1697,249 +1734,4 @@ private extension HistoryViewModel.Timing {
 
         undoDeletionWindowNs: 60_000_000_000
     )
-}
-
-@MainActor
-private final class HistoryViewModelRegressionService: ClipboardServiceProtocol {
-    enum TestError: Error {
-        case expectedFailure
-    }
-
-    var items: [ClipboardItemDTO]
-    var deleteShouldFail = false
-    var suspendNextDelete = false
-    var onDeleteStarted: (() -> Void)?
-    var onDeleteDecision: ((HistoryItemsSnapshot) async -> Void)?
-    private var deleteContinuation: CheckedContinuation<Void, Never>?
-    var searchShouldFail = false
-    var returnsStagedFirstPage = false
-    var prefilterItems: [ClipboardItemDTO]?
-    var refineShouldFail = false
-    var suspendNextRefine = false
-    var suspendDetailedStorageStats = false
-    var suspendNextInitialFetch = false
-    var suspendNextPaginationFetch = false
-    var includesMatchEvidence = false
-    var historyItemsShouldFail = false
-    private(set) var requestedHistoryItemIDs: [Set<UUID>] = []
-    var onRefineStarted: (() -> Void)?
-    var onDetailedStorageStatsStarted: (() -> Void)?
-    var onInitialFetchStarted: (() -> Void)?
-    var onPaginationFetchStarted: (() -> Void)?
-    /// Runs during every history page read, after its snapshot was taken.
-    var onHistoryPageRead: (() async -> Void)?
-    var onSearchPageRead: (() async -> Void)?
-    var onHistoryItemsRead: (() async -> Void)?
-    private(set) var searchRequests: [SearchRequest] = []
-    private(set) var historyPageFetchCallCount = 0
-
-    private var refineContinuation: CheckedContinuation<Void, Never>?
-    private var detailedStorageStatsContinuation: CheckedContinuation<StorageStatsDTO, Never>?
-    private var initialFetchContinuation: CheckedContinuation<Void, Never>?
-    private var paginationFetchContinuation: CheckedContinuation<Void, Never>?
-
-    init(items: [ClipboardItemDTO]) {
-        self.items = items
-    }
-
-    var eventStream: AsyncStream<ClipboardEvent> {
-        AsyncStream { $0.finish() }
-    }
-
-    func start() async throws {}
-    func stop() {}
-    func stopAndWait() async {}
-
-    func fetchRecent(limit: Int, offset: Int) async throws -> [ClipboardItemDTO] {
-        Array(items.dropFirst(offset).prefix(limit))
-    }
-
-    func fetchPinned() async throws -> [ClipboardItemDTO] {
-        items.filter(\.isPinned)
-    }
-
-    private var mutationSeq: Int64 = 0
-
-    func historyEvent(_ change: HistoryChange) -> ClipboardEvent {
-        mutationSeq += 1
-        return .history(CommittedHistoryChange(mutationSeq: mutationSeq, totalCount: items.count, change: change))
-    }
-
-    func fetchHistoryPage(limit: Int, after cursor: RecentHistoryCursor?) async throws -> RecentHistoryPage {
-        historyPageFetchCallCount += 1
-        let snapshot = RecentHistoryPage(slicing: items, limit: limit, after: cursor, mutationSeq: mutationSeq)
-        if cursor == nil, suspendNextInitialFetch {
-            suspendNextInitialFetch = false
-            await withCheckedContinuation { continuation in
-                initialFetchContinuation = continuation
-                onInitialFetchStarted?()
-            }
-        } else if cursor != nil, suspendNextPaginationFetch {
-            suspendNextPaginationFetch = false
-            await withCheckedContinuation { continuation in
-                paginationFetchContinuation = continuation
-                onPaginationFetchStarted?()
-            }
-        }
-        await onHistoryPageRead?()
-        return snapshot
-    }
-
-    func fetchHistoryItems(itemIDs: Set<UUID>) async throws -> HistoryItemsSnapshot {
-        requestedHistoryItemIDs.append(itemIDs)
-        if historyItemsShouldFail { throw TestError.expectedFailure }
-        let snapshot = HistoryItemsSnapshot(requestedItemIDs: itemIDs, items: items.filter { itemIDs.contains($0.id) }, mutationSeq: mutationSeq)
-        await onHistoryItemsRead?()
-        return snapshot
-    }
-
-    func resumeInitialFetch() {
-        initialFetchContinuation?.resume()
-        initialFetchContinuation = nil
-    }
-
-    func resumePaginationFetch() {
-        paginationFetchContinuation?.resume()
-        paginationFetchContinuation = nil
-    }
-
-    func search(query: SearchRequest) async throws -> SearchResultPage {
-        searchRequests.append(query)
-        if searchShouldFail {
-            throw TestError.expectedFailure
-        }
-        if query.forceFullFuzzy, refineShouldFail {
-            await withCheckedContinuation { continuation in
-                refineContinuation = continuation
-                onRefineStarted?()
-            }
-            throw TestError.expectedFailure
-        }
-
-        if query.forceFullFuzzy, suspendNextRefine {
-            suspendNextRefine = false
-            await withCheckedContinuation { continuation in
-                refineContinuation = continuation
-                onRefineStarted?()
-            }
-        }
-        let isStaged = returnsStagedFirstPage && !query.forceFullFuzzy
-        let searchItems = isStaged ? (prefilterItems ?? items) : items
-        let matches = searchItems.filter {
-            query.query.isEmpty || $0.plainText.localizedCaseInsensitiveContains(query.query)
-        }
-        let start = min(query.offset, matches.count)
-        let end = min(start + query.limit, matches.count)
-        let page = SearchResultPage(
-            hits: matches[start..<end].map { item in
-                let context: SearchMatchContext? = includesMatchEvidence ? SearchMatchContext(
-                    mode: query.mode,
-                    fragments: [SearchMatchFragment(
-                        source: .content,
-                        text: item.plainText,
-                        highlightedRanges: [SearchMatchTextRange(offset: 0, length: query.query.count)]
-                    )],
-                    occurrenceCount: 1,
-                    occurrenceCountIsTruncated: false,
-                    isPositionOnly: false
-                ) : nil
-                return SearchResultHit(item: item, matchContext: context)
-            },
-            total: isStaged ? -1 : matches.count,
-            hasMore: end < matches.count,
-            coverage: isStaged ? .stagedRefine : .complete,
-            mutationSeq: mutationSeq
-        )
-        await onSearchPageRead?()
-        return page
-    }
-
-    func resumeRefine() {
-        refineContinuation?.resume()
-        refineContinuation = nil
-    }
-
-    func pin(itemID: UUID) async throws {}
-    func unpin(itemID: UUID) async throws {}
-    func updateNote(itemID: UUID, note: String?) async throws {}
-
-    func delete(itemID: UUID, expectedUseCount: Int) async throws -> HistoryItemsSnapshot {
-        if deleteShouldFail {
-            throw TestError.expectedFailure
-        }
-        if suspendNextDelete {
-            suspendNextDelete = false
-            await withCheckedContinuation { continuation in
-                deleteContinuation = continuation
-                onDeleteStarted?()
-            }
-        }
-        if let item = items.first(where: { $0.id == itemID }), item.useCount == expectedUseCount {
-            items.removeAll { $0.id == itemID }
-            mutationSeq += 1
-        }
-        let snapshot = HistoryItemsSnapshot(requestedItemIDs: [itemID], items: items.filter { $0.id == itemID }, mutationSeq: mutationSeq)
-        await onDeleteDecision?(snapshot)
-        return snapshot
-    }
-
-    func resumeDelete() {
-        deleteContinuation?.resume()
-        deleteContinuation = nil
-    }
-
-    func clearAll() async throws {
-        items.removeAll { !$0.isPinned }
-    }
-
-    var copiedItemIDs: [UUID] = []
-    func copyToClipboard(itemID: UUID) async throws { copiedItemIDs.append(itemID) }
-    func copyToClipboardOptimizedForCodex(itemID: UUID) async throws {}
-    func fileURLs(itemID: UUID) async throws -> [URL] { [] }
-    func updateSettings(_ patch: SettingsPatch) async throws -> SettingsDTO {
-        SettingsDTO.default.applying(patch)
-    }
-    func getSettings() async throws -> SettingsDTO { .default }
-
-    func getStorageStats() async throws -> (itemCount: Int, sizeBytes: Int) {
-        (items.count, items.reduce(0) { $0 + $1.sizeBytes })
-    }
-
-    func getDetailedStorageStats() async throws -> StorageStatsDTO {
-        guard suspendDetailedStorageStats else {
-            return makeStorageStats(totalSizeBytes: 0)
-        }
-        return await withCheckedContinuation { continuation in
-            detailedStorageStatsContinuation = continuation
-            onDetailedStorageStatsStarted?()
-        }
-    }
-
-    func resumeDetailedStorageStats(totalSizeBytes: Int = 0) {
-        detailedStorageStatsContinuation?.resume(
-            returning: makeStorageStats(totalSizeBytes: totalSizeBytes)
-        )
-        detailedStorageStatsContinuation = nil
-        suspendDetailedStorageStats = false
-    }
-
-    func getImageData(itemID: UUID) async throws -> Data? { nil }
-
-    func optimizeImage(itemID: UUID) async throws -> ImageOptimizationOutcomeDTO {
-        ImageOptimizationOutcomeDTO(result: .noChange, originalBytes: 0, optimizedBytes: 0)
-    }
-
-    func syncExternalImageSizeBytesFromDisk() async throws -> Int { 0 }
-    func getRecentApps(limit: Int) async throws -> [String] { [] }
-
-    private func makeStorageStats(totalSizeBytes: Int) -> StorageStatsDTO {
-        StorageStatsDTO(
-            itemCount: items.count,
-            databaseSizeBytes: totalSizeBytes,
-            externalStorageSizeBytes: 0,
-            thumbnailSizeBytes: 0,
-            totalSizeBytes: totalSizeBytes,
-            databasePath: "/tmp/scopy-regression.sqlite"
-        )
-    }
 }

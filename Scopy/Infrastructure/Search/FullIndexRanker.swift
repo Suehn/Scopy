@@ -94,17 +94,19 @@ enum FullIndexRanker {
     // MARK: - Candidates
 
     /// Slots whose text contains every distinct non-whitespace character of the query
-    /// (intersection of the per-character postings, smallest list first).
+    /// (intersection of the per-character postings, smallest list first). ";" and "`" narrow
+    /// nothing: their canonical singletons U+037E and U+1FEF match them but are posted apart.
     static func candidateSlots(index: FullFuzzyIndex, queryLower: String) -> [Int] {
         let queryChars = uniqueNonWhitespaceCharacters(queryLower)
-        if queryChars.asciiCodes.isEmpty, queryChars.nonASCIIChars.isEmpty {
+        let asciiCodes = queryChars.asciiCodes.filter { $0 != 0x3B && $0 != 0x60 }
+        if asciiCodes.isEmpty, queryChars.nonASCIIChars.isEmpty {
             return Array(index.items.indices)
         }
 
         var lists: [[UInt32]] = []
-        lists.reserveCapacity(queryChars.asciiCodes.count + queryChars.nonASCIIChars.count)
+        lists.reserveCapacity(asciiCodes.count + queryChars.nonASCIIChars.count)
 
-        for ascii in queryChars.asciiCodes {
+        for ascii in asciiCodes {
             let list = index.asciiCharPostings[Int(ascii)]
             if list.isEmpty {
                 return []

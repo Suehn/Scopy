@@ -165,7 +165,7 @@ HistoryItemView 不只是 row view，而是同时管理：
   [HistoryItemView.swift](../../Scopy/Views/History/HistoryItemView.swift#L601)
 
 当前直接覆盖已经包含 row controller 行为测试、list interaction coordinator 直接测试，以及 preview on scroll dismiss UI smoke：
-[HistoryItemRowControllerTests.swift](../../ScopyTests/HistoryItemRowControllerTests.swift#L6) [HistoryListInteractionCoordinatorTests.swift](../../ScopyTests/HistoryListInteractionCoordinatorTests.swift#L6) [HistoryListUITests.swift](../../ScopyUITests/HistoryListUITests.swift#L257)
+[HistoryItemRowControllerTests.swift](../../ScopyTests/HistoryItemRowControllerTests.swift#L6) [HistoryListInteractionCoordinatorTests.swift](../../ScopyTests/HistoryListInteractionCoordinatorTests.swift#L6) `ScopyUITests/HistoryListUITests.swift`（`ScopyUITests/` 已整体删除：本机 XCUITest 被系统认证挡住，UI 证据改走开发指南的本地 UI 路径）
 所以这块的主要风险不再是还没做 Equatable，而是 row-level state machine 仍然过重，view-layer snapshot / accessibility 回归也还不够直接。
 
 ### P1.7 已完成: 导出功能已经提升到一级动作，但反馈体系仍可继续统一
@@ -227,9 +227,8 @@ row controller 现在也直接管理导出中的状态和反馈：
 ### 6.1 已有覆盖比上一版报告写得更强的地方
 
 - Search hardening:
-  - [FullIndexDiskCacheHardeningTests.swift](../../ScopyTests/FullIndexDiskCacheHardeningTests.swift)
-  - [ShortQueryIndexDiskCacheHardeningTests.swift](../../ScopyTests/ShortQueryIndexDiskCacheHardeningTests.swift)
-  - [FullIndexTombstoneUpsertStaleTests.swift](../../ScopyTests/FullIndexTombstoneUpsertStaleTests.swift)
+  - [SearchIndexCacheTests.swift](../../ScopyTests/SearchIndexCacheTests.swift)（原 `FullIndexDiskCacheHardeningTests.swift` 与 `ShortQueryIndexDiskCacheHardeningTests.swift`）
+  - [SearchEngineTests.swift](../../ScopyTests/SearchEngineTests.swift)（原 `FullIndexTombstoneUpsertStaleTests.swift`）
 - Row / interaction coordination:
   - [HistoryItemRowControllerTests.swift](../../ScopyTests/HistoryItemRowControllerTests.swift)
   - [HistoryListInteractionCoordinatorTests.swift](../../ScopyTests/HistoryListInteractionCoordinatorTests.swift)
@@ -238,14 +237,9 @@ row controller 现在也直接管理导出中的状态和反馈：
   - [ClipboardMonitorTests.swift](../../ScopyTests/ClipboardMonitorTests.swift#L717)
   - [ClipboardMonitorTests.swift](../../ScopyTests/ClipboardMonitorTests.swift#L774)
 - Settings merge / hotkey protection:
-  - [SettingsConcurrencyMergeTests.swift](../../ScopyTests/SettingsConcurrencyMergeTests.swift#L9)
-  - [SettingsConcurrencyMergeTests.swift](../../ScopyTests/SettingsConcurrencyMergeTests.swift#L28)
+  - [SettingsTests.swift](../../ScopyTests/SettingsTests.swift)（原 `SettingsConcurrencyMergeTests.swift`）
 - UI tests 面比只有导出相关测试更广:
-  - [ScopyUITests/SettingsUITests.swift](../../ScopyUITests/SettingsUITests.swift)
-  - `ScopyUITests/ContextMenuUITests.swift`（测试精简时已删除：仅剩无行为断言的用例）
-  - [ScopyUITests/HistoryListUITests.swift](../../ScopyUITests/HistoryListUITests.swift)
-  - [ScopyUITests/KeyboardNavigationUITests.swift](../../ScopyUITests/KeyboardNavigationUITests.swift)
-  - [ScopyUITests/MainWindowUITests.swift](../../ScopyUITests/MainWindowUITests.swift)
+  - `ScopyUITests/SettingsUITests.swift`、`ContextMenuUITests.swift`、`HistoryListUITests.swift`、`KeyboardNavigationUITests.swift`、`MainWindowUITests.swift`：`ScopyUITests/` 后来整体删除（本机 XCUITest 被系统认证挡住且会弄挂 `testmanagerd`），UI 证据改走开发指南的本地 UI 路径
 
 ### 6.2 当前真正缺的测试
 

@@ -18,7 +18,7 @@ compute_signature() {
     # XcodeGen also discovers resources and asset catalogs. Their addition/removal
     # changes the project even when the set of Swift sources stays the same.
     source_paths_hash=$(
-        find Scopy ScopyTests ScopyUITests ScopyTestHost \
+        find Scopy ScopyTests ScopyTestHost \
             -name .DS_Store -prune -o \
             -print 2>/dev/null \
             | LC_ALL=C sort \
@@ -30,13 +30,26 @@ compute_signature() {
     echo "${project_hashes}|${source_paths_hash}|${generator_version}" | shasum | awk '{print $1}'
 }
 
+# XcodeGen names the local ScopyKit package reference (`path: .`) after the checkout directory;
+# pin it to the repository name so a worktree's directory name never reaches the project.
+generate() {
+    xcodegen generate
+    local checkout
+    checkout="$(basename "$PWD")"
+    if [[ "$checkout" != "Scopy" ]]; then
+        CHECKOUT="$checkout" perl -pi -e \
+            's{/\* \Q$ENV{CHECKOUT}\E \*/}{/* Scopy */}g; s{name = "?\Q$ENV{CHECKOUT}\E"?;}{name = Scopy;}g' \
+            "$PBXPROJ_FILE"
+    fi
+}
+
 main() {
     local sig
     sig="$(compute_signature)"
 
     if [[ "${FORCE_XCODEGEN:-}" == "1" ]]; then
         echo "FORCE_XCODEGEN=1 set; generating Xcode project..."
-        xcodegen generate
+        generate
         echo "$sig" > "$STAMP_FILE"
         return 0
     fi
@@ -47,7 +60,7 @@ main() {
     fi
 
     echo "Generating Xcode project..."
-    xcodegen generate
+    generate
     echo "$sig" > "$STAMP_FILE"
 }
 

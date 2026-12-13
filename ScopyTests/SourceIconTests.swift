@@ -5,7 +5,7 @@ import XCTest
 final class SourceIconTests: XCTestCase {
     private static let png = try! Data(contentsOf: URL(fileURLWithPath: #filePath)
         .deletingLastPathComponent().deletingLastPathComponent()
-        .appendingPathComponent("ScopyUITests/Fixtures/Assets/chatgpt-rich/favicon-hsbc-hk-32.png"))
+        .appendingPathComponent("ScopyTests/Fixtures/Markdown/Assets/chatgpt-rich/favicon-hsbc-hk-32.png"))
 
     func testDiscoveryHandlesAttributeOrderRelativeURLsAndRelTokens() {
         let html = """
@@ -36,6 +36,13 @@ final class SourceIconTests: XCTestCase {
         XCTAssertLessThan(png?.count ?? Int.max, 32768)
         XCTAssertTrue(IconURLProtocol.state.paths.contains("/brand.png"))
         XCTAssertFalse(IconURLProtocol.state.paths.contains(where: { $0.contains("private") }))
+    }
+
+    func testFaviconICOIsTriedBeforeTheHomepageIsFetched() async {
+        IconURLProtocol.state.reset(png: Self.png, faviconICO: Self.png)
+        let png = await fetcher().fetchFavicon(origin: URL(string: "https://site.example/")!)
+        XCTAssertNotNil(png)
+        XCTAssertEqual(IconURLProtocol.state.paths, ["/favicon.ico"], "a served /favicon.ico must not cost a homepage fetch")
     }
 
     func testOriginCacheCoalescesRequestsPersistsAndServesOffline() async throws {
@@ -129,8 +136,12 @@ private final class IconURLProtocol: URLProtocol, @unchecked Sendable {
         private let lock = NSLock()
         private var recorded: [String] = []
         private var image: Data?
+        private var faviconICO: Data?
         var paths: [String] { lock.lock(); defer { lock.unlock() }; return recorded }
-        func reset(png: Data?) { lock.lock(); defer { lock.unlock() }; recorded = []; image = png }
+        func reset(png: Data?, faviconICO: Data? = nil) {
+            lock.lock(); defer { lock.unlock() }
+            recorded = []; image = png; self.faviconICO = faviconICO
+        }
         func response(path: String) -> (Int, Data, String) {
             lock.lock(); defer { lock.unlock() }
             recorded.append(path)
@@ -138,6 +149,7 @@ private final class IconURLProtocol: URLProtocol, @unchecked Sendable {
                 return (200, Data("<link href='/brand.png' rel='shortcut icon'>".utf8), "text/html")
             }
             if path == "/brand.png", let image { return (200, image, "image/png") }
+            if path == "/favicon.ico", let faviconICO { return (200, faviconICO, "image/png") }
             return (404, Data(), "text/plain")
         }
     }

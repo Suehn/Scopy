@@ -52,6 +52,39 @@ class ComparisonEvidenceTests(unittest.TestCase):
         result = summarize(self.runs, self.plan, self.metrics)
         self.assertEqual(result["metrics"]["latency"]["outcome"], "within_noise")
 
+    def test_non_overlapping_ranges_inside_aa_noise_stay_within_noise(self):
+        # A/A noise floor is 10 ms, while A vs B differs by only 2 ms (non-overlapping).
+        aa_values = [100, 110, 100, 110, 100, 110]
+        aa_idx = 0
+        for run in self.runs:
+            if run["phase"] == "aa":
+                run["metrics"]["latency"] = aa_values[aa_idx]
+                aa_idx += 1
+            elif run["phase"] == "abba":
+                run["metrics"]["latency"] = 100 if run["variant"] == "A" else 98
+        result = summarize(self.runs, self.plan, self.metrics)
+        self.assertFalse(result["metrics"]["latency"]["ranges_overlap"])
+        self.assertEqual(result["metrics"]["latency"]["outcome"], "within_noise")
+
+    def test_maximum_metric_outcome_matches_median_headline(self):
+        # A has one huge outlier raising its mean above B, while B's median is worse than A's median.
+        aa_values = [100, 101, 100, 101, 100, 101]
+        a_values = [100, 100, 100, 100, 100, 500]
+        b_values = [120, 120, 120, 120, 120, 120]
+        aa_i = a_i = b_i = 0
+        for run in self.runs:
+            if run["phase"] == "aa":
+                run["metrics"]["latency"] = aa_values[aa_i]; aa_i += 1
+            elif run["phase"] == "abba":
+                if run["variant"] == "A":
+                    run["metrics"]["latency"] = a_values[a_i]; a_i += 1
+                else:
+                    run["metrics"]["latency"] = b_values[b_i]; b_i += 1
+        result = summarize(self.runs, self.plan, self.metrics)
+        metric = result["metrics"]["latency"]
+        self.assertGreater(metric["headline_delta_percent"], 0)
+        self.assertNotEqual(metric["outcome"], "improved")
+
 
 class SnapshotSafetyTests(unittest.TestCase):
     def test_copy_preserves_source_and_rejects_nonempty_wal(self):

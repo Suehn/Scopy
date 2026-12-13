@@ -17,131 +17,126 @@ final class SearchMatchContextBuilderTests: XCTestCase {
         })
     }
 
-    func testExactFTSEvidenceDoesNotHighlightTokenSeparator() throws {
-        let context = try XCTUnwrap(
-            makeContext(query: "Agents.md", mode: .exact, text: "prefix AGENTS.md suffix")
-        )
-
-        XCTAssertEqual(context.fragments.count, 1)
-        XCTAssertEqual(highlightedText(context.fragments[0]), ["AGENTS", "md"])
+    /// One row per evidence rule: what is highlighted, in the original spelling, from which source,
+    /// and how many occurrences are counted.
+    private struct EvidenceCase {
+        let rule: String
+        let query: String
+        let mode: SearchMode
+        let text: String
+        var note: String?
+        let highlights: [String]
+        var count: Int?
+        var sources: [SearchMatchSource]?
     }
 
-    func testExactMatchCountsCaseVariantsWithoutChangingOriginalText() throws {
-        let context = try XCTUnwrap(
-            makeContext(query: "alpha", mode: .exact, text: "Alpha alpha ALPHA")
-        )
-
-        XCTAssertEqual(context.occurrenceCount, 3)
-        XCTAssertEqual(highlightedText(context.fragments[0]), ["Alpha", "alpha", "ALPHA"])
-    }
-
-    func testShortExactMatchKeepsCJKCharacterBoundaries() throws {
-        let context = try XCTUnwrap(
-            makeContext(query: "搜索", mode: .exact, text: "前文搜索结果后文")
-        )
-
-        XCTAssertEqual(highlightedText(context.fragments[0]), ["搜索"])
-    }
-
-    func testExactFTSEvidenceUsesUnicodeTokenizerBoundaries() throws {
-        let context = try XCTUnwrap(
-            makeContext(query: "foo_bar", mode: .exact, text: "prefix foo bar suffix")
-        )
-
-        XCTAssertEqual(highlightedText(context.fragments[0]), ["foo", "bar"])
-    }
-
-    func testExactFTSEvidenceLeavesDifferentPunctuationBetweenTokensUnhighlighted() throws {
-        let context = try XCTUnwrap(
-            makeContext(query: "foo_bar", mode: .exact, text: "prefix foo.bar suffix")
-        )
-
-        XCTAssertEqual(highlightedText(context.fragments[0]), ["foo", "bar"])
-    }
-
-    func testUnicode61DoesNotFoldFullwidthTokenIntoASCIIEvidence() throws {
-        let context = try XCTUnwrap(
-            makeContext(query: "ABC", mode: .exact, text: "ＡＢＣ marker ABC")
-        )
-
-        XCTAssertEqual(context.occurrenceCount, 1)
-        XCTAssertEqual(context.fragments.flatMap(highlightedText), ["ABC"])
-    }
-
-    func testUnicode61DoesNotRemoveGreekDiacriticFromEvidence() throws {
-        let context = try XCTUnwrap(
-            makeContext(query: "αλφα", mode: .exact, text: "άλφα marker αλφα")
-        )
-
-        XCTAssertEqual(context.occurrenceCount, 1)
-        XCTAssertEqual(context.fragments.flatMap(highlightedText), ["αλφα"])
-    }
-
-    func testUnicode61TokenRangeCountsSurrogatePairsBeforeTheToken() throws {
-        let text = String(repeating: "😀 数据，", count: 3_000) + "\r\nneedle。"
-        let context = try XCTUnwrap(makeContext(query: "needle", mode: .exact, text: text))
-
-        XCTAssertEqual(context.occurrenceCount, 1)
-        XCTAssertEqual(context.fragments.flatMap(highlightedText), ["needle"])
-    }
-
-    func testLiteralEvidenceRangesSurviveMultiByteScalarsBeforeTheMatch() throws {
-        let text = String(repeating: "é😀 ", count: 400) + "前文数据后文"
-        let context = try XCTUnwrap(makeContext(query: "数据", mode: .exact, text: text))
-
-        XCTAssertEqual(context.occurrenceCount, 1)
-        XCTAssertEqual(context.fragments.flatMap(highlightedText), ["数据"])
-    }
-
-    func testExactFTSEvidenceDoesNotMarkSubstringInsideLargerToken() throws {
-        let context = try XCTUnwrap(
-            makeContext(query: "foo", mode: .exact, text: "foobar comes first; standalone foo follows")
-        )
-
-        XCTAssertEqual(context.occurrenceCount, 1)
-        XCTAssertEqual(context.fragments.flatMap(highlightedText), ["foo"])
-    }
-
-    func testExactFTSEvidenceUsesRealNoteHitInsteadOfFalseContentSubstring() throws {
-        let context = try XCTUnwrap(
-            makeContext(
-                query: "foo",
-                mode: .exact,
-                text: "foobar is not an FTS token match",
-                note: "standalone foo is the indexed match"
+    func testEvidenceHighlightsTheMatchInTheOriginalText() throws {
+        let cases = [
+            // Exact: the whole literal, case-insensitively, in the original spelling.
+            EvidenceCase(rule: "punctuation", query: "Agents.md", mode: .exact, text: "prefix AGENTS.md suffix",
+                         highlights: ["AGENTS.md"]),
+            EvidenceCase(rule: "case variants", query: "alpha", mode: .exact, text: "Alpha alpha ALPHA",
+                         highlights: ["Alpha", "alpha", "ALPHA"], count: 3),
+            EvidenceCase(rule: "short CJK", query: "搜索", mode: .exact, text: "前文搜索结果后文", highlights: ["搜索"]),
+            EvidenceCase(rule: "inside words", query: "ello", mode: .exact, text: "Hello, HELLO",
+                         highlights: ["ello", "ELLO"], count: 2),
+            EvidenceCase(rule: "inside a CJK run", query: "数学公式", mode: .exact, text: "学习数学公式推导",
+                         highlights: ["数学公式"]),
+            EvidenceCase(rule: "whitespace unhighlighted", query: "Alpha Beta", mode: .exact, text: "x alpha beta y",
+                         note: "alpha", highlights: ["alpha", "beta"], count: 1, sources: [.content]),
+            EvidenceCase(rule: "substring inside a larger word", query: "foo", mode: .exact,
+                         text: "foobar comes first; standalone foo follows", highlights: ["foo", "foo"], count: 2),
+            EvidenceCase(rule: "content and note", query: "foo", mode: .exact, text: "foobar holds the literal",
+                         note: "standalone foo too", highlights: ["foo", "foo"], sources: [.content, .note]),
+            EvidenceCase(rule: "note only", query: "needle", mode: .exact, text: "unrelated body",
+                         note: "saved because the needle is explained here", highlights: ["needle"], sources: [.note]),
+            EvidenceCase(rule: "short note only", query: "ab", mode: .exact, text: "unrelated body",
+                         note: "ab exists only in the note", highlights: ["ab"], sources: [.note]),
+            // Exact: Unicode boundaries map back to whole graphemes of the original text.
+            EvidenceCase(rule: "İ lowercases one unit longer", query: "ZMIR", mode: .exact, text: "İstanbul İİ İzmir",
+                         highlights: ["zmir"]),
+            EvidenceCase(rule: "fullwidth not folded", query: "ABC", mode: .exact, text: "ＡＢＣ marker ABC",
+                         highlights: ["ABC"], count: 1),
+            EvidenceCase(rule: "Greek diacritic kept", query: "αλφα", mode: .exact, text: "άλφα marker αλφα",
+                         highlights: ["αλφα"], count: 1),
+            EvidenceCase(rule: "surrogate pairs before the match", query: "needle", mode: .exact,
+                         text: String(repeating: "😀 数据，", count: 3_000) + "\r\nneedle。", highlights: ["needle"], count: 1),
+            EvidenceCase(rule: "multi-byte scalars before the match", query: "数据", mode: .exact,
+                         text: String(repeating: "é😀 ", count: 400) + "前文数据后文", highlights: ["数据"], count: 1),
+            EvidenceCase(rule: "canonical equivalence", query: "CAFÉ", mode: .exact, text: "A cafe\u{301} nearby",
+                         highlights: ["cafe\u{301}"]),
+            EvidenceCase(rule: "short decomposed grapheme", query: "é", mode: .exact, text: "A cafe\u{301} nearby",
+                         highlights: ["e\u{301}"]),
+            // Fuzzy: the greedy witness, or the contiguous occurrence when it scores higher.
+            EvidenceCase(rule: "greedy witness", query: "cmd", mode: .fuzzy, text: "create my document",
+                         highlights: ["c", "m", "d"], count: 1),
+            EvidenceCase(rule: "earliest greedy witness before a later literal", query: "cmd", mode: .fuzzy,
+                         text: "create my document, then cmd", highlights: ["c", "m", "d"]),
+            EvidenceCase(rule: "contiguous CJK outscores greedy", query: "原文错了嘛", mode: .fuzzyPlus,
+                         text: "也就是你最开始回答的推导和原文有冲突？是原文错了嘛", highlights: ["原文错了嘛"]),
+            EvidenceCase(rule: "contiguous ASCII outscores greedy", query: "abc", mode: .fuzzy, text: "ab_abc",
+                         highlights: ["abc"]),
+            EvidenceCase(rule: "contiguous occurrence in the note", query: "数学题", mode: .fuzzyPlus, text: "数",
+                         note: "x数学题", highlights: ["数学题"], sources: [.note]),
+            EvidenceCase(rule: "short fuzzy is contiguous", query: "ab", mode: .fuzzy, text: "a then b, followed by ab",
+                         highlights: ["ab"], count: 1),
+            EvidenceCase(rule: "ASCII inside a decomposed character", query: "cafe", mode: .fuzzy,
+                         text: "/Users/example/Cafe\u{301}.txt", highlights: ["Cafe\u{301}"]),
+            EvidenceCase(rule: "diacritic grapheme", query: "ca", mode: .fuzzy, text: "A café nearby", highlights: ["ca"]),
+            // Regex: every visible match, from either source, on grapheme boundaries.
+            EvidenceCase(rule: "all visible matches", query: #"foo\d"#, mode: .regex, text: "foo1 then foo2",
+                         highlights: ["foo1", "foo2"], count: 2),
+            EvidenceCase(rule: "regex note only", query: #"R-\d+"#, mode: .regex, text: "unrelated body",
+                         note: "ticket R-42 is saved here", highlights: ["R-42"], sources: [.note]),
+            EvidenceCase(rule: "emoji grapheme", query: "👩‍💻", mode: .regex, text: "before 👩‍💻 after",
+                         highlights: ["👩‍💻"]),
+        ]
+        for row in cases {
+            let label = "\(row.mode) \(row.rule)"
+            let context = try XCTUnwrap(
+                makeContext(query: row.query, mode: row.mode, text: row.text, note: row.note), label
             )
-        )
-
-        XCTAssertEqual(context.fragments.map(\.source), [.note])
-        XCTAssertEqual(context.fragments.flatMap(highlightedText), ["foo"])
+            XCTAssertEqual(context.fragments.flatMap(highlightedText), row.highlights, label)
+            if let count = row.count {
+                XCTAssertEqual(context.occurrenceCount, count, label)
+            }
+            if let sources = row.sources {
+                XCTAssertEqual(context.fragments.map(\.source), sources, label)
+            }
+        }
     }
 
-    func testExactFTSStyleTokensExplainContentAndNoteMatch() throws {
-        let context = try XCTUnwrap(
-            makeContext(
+    /// Matches that cover no visible text are reported as positions, with no highlight.
+    func testZeroWidthAndInvisibleRegexMatchesAreReportedAsPositions() throws {
+        let cases: [(query: String, text: String, count: Int, fragmentTexts: [String]?)] = [
+            (#"(?=foo)"#, "foo and foo", 2, nil),
+            ("^", "", 1, [""]),
+            (#"\s+"#, " \n\t ", 1, [""]),
+        ]
+        for row in cases {
+            let context = try XCTUnwrap(makeContext(query: row.query, mode: .regex, text: row.text), row.query)
+            XCTAssertEqual(context.occurrenceCount, row.count, row.query)
+            XCTAssertTrue(context.isPositionOnly, row.query)
+            XCTAssertTrue(context.fragments.allSatisfy { $0.highlightedRanges.isEmpty }, row.query)
+            if let fragmentTexts = row.fragmentTexts {
+                XCTAssertEqual(context.fragments.map(\.text), fragmentTexts, row.query)
+            }
+        }
+    }
+
+    func testExactEvidenceRequiresTheLiteralNotItsTokensOrFoldedDiacritics() throws {
+        XCTAssertNil(try makeContext(query: "cafe", mode: .exact, text: "A café nearby"))
+        XCTAssertNil(try makeContext(query: "cafe", mode: .exact, text: "A cafe\u{301} nearby"))
+        XCTAssertNil(try makeContext(query: "foo_bar", mode: .exact, text: "prefix foo bar suffix"))
+        XCTAssertNil(try makeContext(query: "foo_bar", mode: .exact, text: "prefix foo.bar suffix"))
+        XCTAssertNil(
+            try makeContext(
                 query: "alpha beta",
                 mode: .exact,
                 text: "alpha appears in the body",
                 note: "the note explains beta"
             )
         )
-
-        XCTAssertEqual(context.fragments.map(\.source), [.content, .note])
-        XCTAssertEqual(Set(context.fragments.flatMap(highlightedText).map { $0.lowercased() }), ["alpha", "beta"])
-    }
-
-    func testNoteOnlyMatchUsesNoteSource() throws {
-        let context = try XCTUnwrap(
-            makeContext(
-                query: "needle",
-                mode: .exact,
-                text: "unrelated body",
-                note: "saved because the needle is explained here"
-            )
-        )
-
-        XCTAssertEqual(context.fragments.map(\.source), [.note])
-        XCTAssertEqual(highlightedText(context.fragments[0]), ["needle"])
     }
 
     func testExactEvidenceKeepsNoteSourceAfterBodyOccurrenceCap() throws {
@@ -154,51 +149,6 @@ final class SearchMatchContextBuilderTests: XCTestCase {
         XCTAssertEqual(context.occurrenceCount, 33)
         XCTAssertTrue(context.occurrenceCountIsTruncated)
         XCTAssertEqual(highlightedText(context.fragments[1]), ["needle"])
-    }
-
-    func testShortExactUsesRealNoteOnlyEvidence() throws {
-        let context = try XCTUnwrap(
-            makeContext(
-                query: "ab",
-                mode: .exact,
-                text: "unrelated body",
-                note: "ab exists only in the note"
-            )
-        )
-
-        XCTAssertEqual(context.fragments.map(\.source), [.note])
-        XCTAssertEqual(highlightedText(context.fragments[0]), ["ab"])
-    }
-
-    func testFuzzyMatchHighlightsGreedySubsequenceWitness() throws {
-        let context = try XCTUnwrap(
-            makeContext(query: "cmd", mode: .fuzzy, text: "create my document")
-        )
-
-        XCTAssertEqual(context.occurrenceCount, 1)
-        XCTAssertEqual(highlightedText(context.fragments[0]).map { $0.lowercased() }, ["c", "m", "d"])
-    }
-
-    func testFuzzyEvidenceUsesEarliestGreedyWitnessInsteadOfLaterLiteral() throws {
-        let context = try XCTUnwrap(
-            makeContext(query: "cmd", mode: .fuzzy, text: "create my document, then cmd")
-        )
-
-        XCTAssertEqual(highlightedText(context.fragments[0]).map { $0.lowercased() }, ["c", "m", "d"])
-    }
-
-    func testFuzzyEvidenceHighlightsTheContiguousOccurrenceThatOutscoresGreedy() throws {
-        let cjk = try XCTUnwrap(
-            makeContext(
-                query: "原文错了嘛",
-                mode: .fuzzyPlus,
-                text: "也就是你最开始回答的推导和原文有冲突？是原文错了嘛"
-            )
-        )
-        XCTAssertEqual(cjk.fragments.flatMap(highlightedText), ["原文错了嘛"])
-
-        let ascii = try XCTUnwrap(makeContext(query: "abc", mode: .fuzzy, text: "ab_abc"))
-        XCTAssertEqual(ascii.fragments.flatMap(highlightedText), ["abc"])
     }
 
     func testFuzzyEvidenceHighlightsAContiguousOccurrenceAfterTheGreedyMatch() throws {
@@ -222,17 +172,6 @@ final class SearchMatchContextBuilderTests: XCTestCase {
         XCTAssertEqual(context.fragments.flatMap(highlightedText), ["ab", "cd"])
     }
 
-    func testASCIIFuzzyEvidenceMatchesInsideADecomposedCharacterLikeTheScore() throws {
-        let context = try XCTUnwrap(
-            makeContext(query: "cafe", mode: .fuzzy, text: "/Users/example/Cafe\u{301}.txt")
-        )
-
-        XCTAssertEqual(context.fragments.flatMap(highlightedText), ["Cafe\u{301}"])
-    }
-
-    /// Every text of up to nine characters over two letters, against every three- and
-    /// four-character query, on the character path (CJK) and the UTF-16 path (ASCII): evidence
-    /// highlights the greedy match, or the first contiguous occurrence when it scores higher.
     func testFuzzyEvidenceMatchesItsDefinitionExhaustively() throws {
         for alphabet in [Array("原文"), Array("ab")] {
             func strings(length: Int) -> [[Character]] {
@@ -255,24 +194,6 @@ final class SearchMatchContextBuilderTests: XCTestCase {
                 }
             }
         }
-    }
-
-    func testFuzzyEvidenceFindsTheContiguousOccurrenceInTheNote() throws {
-        let context = try XCTUnwrap(
-            makeContext(query: "数学题", mode: .fuzzyPlus, text: "数", note: "x数学题")
-        )
-
-        XCTAssertEqual(context.fragments.map(\.source), [.note])
-        XCTAssertEqual(context.fragments.flatMap(highlightedText), ["数学题"])
-    }
-
-    func testShortFuzzyEvidenceUsesContiguousBackendSemantics() throws {
-        let context = try XCTUnwrap(
-            makeContext(query: "ab", mode: .fuzzy, text: "a then b, followed by ab")
-        )
-
-        XCTAssertEqual(context.occurrenceCount, 1)
-        XCTAssertEqual(highlightedText(context.fragments[0]).map { $0.lowercased() }, ["ab"])
     }
 
     func testFuzzyPlusCanExplainTokensAcrossContentAndNote() throws {
@@ -312,64 +233,6 @@ final class SearchMatchContextBuilderTests: XCTestCase {
         XCTAssertEqual(Set(context.fragments.flatMap(highlightedText).map { $0.lowercased() }), ["alpha", "beta"])
     }
 
-    func testRegexCountsAllVisibleMatches() throws {
-        let context = try XCTUnwrap(
-            makeContext(query: #"foo\d"#, mode: .regex, text: "foo1 then foo2")
-        )
-
-        XCTAssertEqual(context.occurrenceCount, 2)
-        XCTAssertEqual(highlightedText(context.fragments[0]), ["foo1", "foo2"])
-    }
-
-    func testRegexUsesRealNoteOnlyEvidence() throws {
-        let context = try XCTUnwrap(
-            makeContext(
-                query: #"R-\d+"#,
-                mode: .regex,
-                text: "unrelated body",
-                note: "ticket R-42 is saved here"
-            )
-        )
-
-        XCTAssertEqual(context.fragments.map(\.source), [.note])
-        XCTAssertEqual(highlightedText(context.fragments[0]), ["R-42"])
-    }
-
-    func testZeroWidthRegexProducesPositionEvidence() throws {
-        let context = try XCTUnwrap(
-            makeContext(query: #"(?=foo)"#, mode: .regex, text: "foo and foo")
-        )
-
-        XCTAssertEqual(context.occurrenceCount, 2)
-        XCTAssertTrue(context.isPositionOnly)
-        XCTAssertTrue(context.fragments.allSatisfy { $0.highlightedRanges.isEmpty })
-    }
-
-    func testZeroWidthRegexExplainsEmptyImageContent() throws {
-        let context = try XCTUnwrap(makeContext(query: "^", mode: .regex, text: ""))
-
-        XCTAssertEqual(context.occurrenceCount, 1)
-        XCTAssertTrue(context.isPositionOnly)
-        XCTAssertEqual(context.fragments.map(\.text), [""])
-    }
-
-    func testWhitespaceRegexProducesVisiblePositionEvidence() throws {
-        let context = try XCTUnwrap(makeContext(query: #"\s+"#, mode: .regex, text: " \n\t "))
-
-        XCTAssertEqual(context.occurrenceCount, 1)
-        XCTAssertTrue(context.isPositionOnly)
-        XCTAssertEqual(context.fragments.map(\.text), [""])
-    }
-
-    func testRegexKeepsEmojiGraphemeIntact() throws {
-        let emoji = "👩‍💻"
-        let context = try XCTUnwrap(
-            makeContext(query: emoji, mode: .regex, text: "before \(emoji) after")
-        )
-
-        XCTAssertEqual(highlightedText(context.fragments[0]), [emoji])
-    }
-
     func testRegexBacktrackingReportsProgressForCooperativeCancellation() throws {
         enum ExpectedCancellation: Error { case stop }
 
@@ -402,23 +265,6 @@ final class SearchMatchContextBuilderTests: XCTestCase {
         XCTAssertNil(try makeContext(query: " \n\t ", mode: .exact, text: "anything"))
         XCTAssertNil(try makeContext(query: " \n\t ", mode: .fuzzy, text: "anything"))
         XCTAssertNil(try makeContext(query: " \n\t ", mode: .fuzzyPlus, text: "anything"))
-    }
-
-    func testCanonicalDiacriticMatchHighlightsOriginalGrapheme() throws {
-        let context = try XCTUnwrap(
-            makeContext(query: "cafe", mode: .exact, text: "A café nearby")
-        )
-
-        XCTAssertEqual(highlightedText(context.fragments[0]), ["café"])
-    }
-
-    func testDecomposedDiacriticMatchKeepsGraphemeIntact() throws {
-        let decomposed = "cafe\u{301}"
-        let context = try XCTUnwrap(
-            makeContext(query: "cafe", mode: .exact, text: "A \(decomposed) nearby")
-        )
-
-        XCTAssertEqual(highlightedText(context.fragments[0]), [decomposed])
     }
 
     func testLongTailMatchProducesBoundedSingleLineFragment() throws {
@@ -467,8 +313,8 @@ final class SearchMatchContextBuilderTests: XCTestCase {
         enum ExpectedCancellation: Error { case stop }
 
         let matcher = try SearchMatchContextBuilder.prepare(
-            request: SearchRequest(query: "needle", mode: .exact),
-            coverage: .complete
+            request: SearchRequest(query: "needle", mode: .fuzzy),
+            coverage: .stagedRefine
         )
         var checkCount = 0
 

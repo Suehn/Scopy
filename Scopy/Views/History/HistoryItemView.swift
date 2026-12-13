@@ -59,10 +59,6 @@ struct HistoryItemView: View, Equatable {
     /// stall during a 12 s scroll.
     @State private var control = HistoryRowControlState()
 
-    private static let isUITestTapPreviewEnabled: Bool =
-        ProcessInfo.processInfo.arguments.contains("--uitesting")
-            && ProcessInfo.processInfo.environment["SCOPY_UITEST_OPEN_PREVIEW_ON_TAP"] == "1"
-
     private static let inactivePopoverToken = UUID(uuidString: "00000000-0000-0000-0000-000000000000")!
 
     #if DEBUG
@@ -775,13 +771,13 @@ struct HistoryItemView: View, Equatable {
             interactionCoordinator: interactionCoordinator
         )
             .contentShape(Rectangle())
-            .onTapGesture(perform: handlePrimaryAction)
+            .onTapGesture(perform: onSelect)
             .frame(maxWidth: .infinity, alignment: .leading)
             .accessibilityElement(children: .combine)
             .accessibilityAddTraits(.isButton)
             .accessibilityIdentifier("HistoryItem.MainAction")
             .accessibilityHint("Activate this history item")
-            .accessibilityAction(.default, handlePrimaryAction)
+            .accessibilityAction(.default, onSelect)
     }
 
     private var rowVisualContent: some View {
@@ -846,9 +842,6 @@ struct HistoryItemView: View, Equatable {
         rowVisualContent
         .onAppear {
             control.isAppeared = true
-            if HistoryListUITestRuntime.isEnabled {
-                HistoryListUITestProbe.shared.recordRowAppeared(itemID: item.id)
-            }
             attachRetainedInteractionStateIfNeeded()
         }
         .onChange(of: contentRevision) { _, _ in
@@ -1110,9 +1103,6 @@ struct HistoryItemView: View, Equatable {
             if let state = interactionState,
                state.ownsViewAttachment(control.sessionAttachmentToken) {
                 requestPopover(nil)
-            }
-            if HistoryListUITestRuntime.isEnabled {
-                HistoryListUITestProbe.shared.recordRowDisappeared(itemID: item.id)
             }
             control.isAppeared = false
             control.isPointerInsideRow = false
@@ -1500,27 +1490,6 @@ struct HistoryItemView: View, Equatable {
                   ),
                   state.ownsViewAttachment(attachmentToken) else { return }
             self.dismissNoteEditor()
-        }
-    }
-
-    private func handlePrimaryAction() {
-        if Self.isUITestTapPreviewEnabled {
-            dismissOtherPopovers()
-            control.isPointerInsideRow = true
-            guard let state = ensureInteractionState(for: .presentedPopover) else { return }
-            state.previewCoordinator.isHovering = true
-            // A UI-test tap keeps only row hover: faking popover hover would make the scroll dismissal
-            // path treat the popover as hovered and skip closing it.
-            state.previewCoordinator.isPopoverHovering = false
-            if item.type == .image && showThumbnails {
-                startPreviewTask(state: state)
-            } else if item.type == .file {
-                startFilePreviewTask(state: state)
-            } else if item.type == .text || item.type == .rtf || item.type == .html {
-                startTextPreviewTask(state: state)
-            }
-        } else {
-            onSelect()
         }
     }
 

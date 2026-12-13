@@ -37,9 +37,12 @@ public struct LinkEnrichmentFetcher: Sendable {
 
     init(configuration: URLSessionConfiguration, hostResolver: @escaping HostResolver) {
         self.hostResolver = hostResolver
-        let delegate = LinkEnrichmentSessionDelegate { url in
-            Self.isPublicURL(url, hostResolver: hostResolver)
-        }
+        let delegate = LinkEnrichmentSessionDelegate(
+            isAllowedRedirect: { url in Self.isPublicURL(url, hostResolver: hostResolver) },
+            isAllowedRemoteAddress: { address, isProxyConnection in
+                Self.isAllowedRemoteAddress(address, isProxyConnection: isProxyConnection)
+            }
+        )
         self.sessionBox = LinkEnrichmentSessionBox(configuration: configuration, delegate: delegate)
     }
 
@@ -105,27 +108,21 @@ public struct LinkEnrichmentFetcher: Sendable {
     func fetchFavicon(origin: URL) async -> Data? {
         guard origin.path == "/", origin.query == nil, origin.fragment == nil,
               origin.user == nil, origin.password == nil else { return nil }
-        return await withTaskGroup(of: Data?.self) { group in
-            group.addTask { await faviconPNG(origin.appendingPathComponent("favicon.ico").absoluteString) }
-            group.addTask {
-                guard let url = validatedPublicURL(origin.absoluteString),
-                      let (data, response) = try? await sessionBox.delegate.load(
-                        from: url, maximumBytes: Self.maximumHTMLBytes, session: sessionBox.session),
-                      let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode)
-                else { return nil }
-                let base = http.url ?? origin
-                let candidates = Self.faviconCandidates(in: String(decoding: data, as: UTF8.self), base: base)
-                for candidate in candidates.prefix(3) {
-                    guard !Task.isCancelled else { return nil }
-                    if let png = await faviconPNG(candidate) { return png }
-                }
-                return nil
-            }
-            for await png in group {
-                if let png { group.cancelAll(); return png }
-            }
-            return nil
+        // Most sites serve /favicon.ico; the homepage (up to 512 KB) is fetched only when it does not.
+        if let png = await faviconPNG(origin.appendingPathComponent("favicon.ico").absoluteString) { return png }
+        guard !Task.isCancelled,
+              let url = await validatedPublicURL(origin.absoluteString),
+              let (data, response) = try? await sessionBox.delegate.load(
+                from: url, maximumBytes: Self.maximumHTMLBytes, session: sessionBox.session),
+              let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode)
+        else { return nil }
+        let base = http.url ?? origin
+        let candidates = Self.faviconCandidates(in: String(decoding: data, as: UTF8.self), base: base)
+        for candidate in candidates.prefix(3) {
+            guard !Task.isCancelled else { return nil }
+            if let png = await faviconPNG(candidate) { return png }
         }
+        return nil
     }
 
     private func faviconPNG(_ url: String) async -> Data? {
@@ -137,26 +134,11 @@ public struct LinkEnrichmentFetcher: Sendable {
     }
 
     /// Attribute order, quote style, rel token lists and relative CDN URLs are independent.
-    /// Raster candidates precede SVG, which ImageIO may not decode; /favicon.ico races this path.
+    /// Raster candidates precede SVG, which ImageIO may not decode; /favicon.ico is tried before this path.
     static func faviconCandidates(in html: String, base: URL) -> [String] {
-        guard let tags = try? NSRegularExpression(pattern: #"<link\b[^>]{0,4096}>"#, options: [.caseInsensitive]),
-              let attributes = try? NSRegularExpression(
-                pattern: #"([a-zA-Z][\w:-]*)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))"#)
-        else { return [] }
         var results: [(String, Int)] = []
-        for match in tags.matches(in: html, range: NSRange(html.startIndex..., in: html)).prefix(64) {
-            guard let range = Range(match.range, in: html) else { continue }
-            let tag = String(html[range])
-            var values: [String: String] = [:]
-            for attribute in attributes.matches(in: tag, range: NSRange(tag.startIndex..., in: tag)) {
-                guard let keyRange = Range(attribute.range(at: 1), in: tag) else { continue }
-                for index in 2...4 {
-                    if let valueRange = Range(attribute.range(at: index), in: tag) {
-                        values[String(tag[keyRange]).lowercased()] = decodeEntities(String(tag[valueRange]))
-                        break
-                    }
-                }
-            }
+        for tag in HTMLTagScanner.tags(named: "link", in: Array(html.utf8)).prefix(64) {
+            let values = tag.attributes.mapValues(decodeEntities)
             let rel = Set((values["rel"] ?? "").lowercased().split(whereSeparator: { $0.isWhitespace }).map(String.init))
             guard !rel.isDisjoint(with: ["icon", "apple-touch-icon", "apple-touch-icon-precomposed"]),
                   let href = values["href"], let url = URL(string: href, relativeTo: base)?.absoluteURL,
@@ -170,7 +152,8 @@ public struct LinkEnrichmentFetcher: Sendable {
     }
 
     func isSafePublicURL(_ urlString: String) -> Bool {
-        validatedPublicURL(urlString) != nil
+        guard let url = URL(string: urlString) else { return false }
+        return Self.isPublicURL(url, hostResolver: hostResolver)
     }
 
     func isSafeRedirectURL(_ urlString: String) -> Bool {
@@ -190,7 +173,7 @@ public struct LinkEnrichmentFetcher: Sendable {
     }
 
     private func fetchMetadata(urlString: String) async -> PageMetadata? {
-        guard let url = validatedPublicURL(urlString) else { return nil }
+        guard let url = await validatedPublicURL(urlString) else { return nil }
         guard let (data, response) = try? await sessionBox.delegate.load(
             from: url,
             maximumBytes: Self.maximumHTMLBytes,
@@ -200,14 +183,13 @@ public struct LinkEnrichmentFetcher: Sendable {
               (200..<300).contains(http.statusCode)
         else { return nil }
         let head = String(decoding: data, as: UTF8.self)
+        let bytes = Array(data)
+        let metaContents = Self.metaContents(in: bytes)
 
         func meta(_ names: [String]) -> String? {
-            for name in names {
-                if let value = metaContent(in: head, name: name) { return value }
-            }
-            return nil
+            names.lazy.compactMap { metaContents[$0] }.first
         }
-        guard let rawTitle = meta(["og:title", "twitter:title"]) ?? htmlTitle(in: head) else { return nil }
+        guard let rawTitle = meta(["og:title", "twitter:title"]) ?? Self.htmlTitle(in: bytes) else { return nil }
         let title = Self.decodeEntities(rawTitle).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !title.isEmpty else { return nil }
 
@@ -225,29 +207,30 @@ public struct LinkEnrichmentFetcher: Sendable {
         return metadata
     }
 
-    private func metaContent(in html: String, name: String) -> String? {
-        let escaped = NSRegularExpression.escapedPattern(for: name)
-        let patterns = [
-            "<meta[^>]+(?:property|name)=[\"']\(escaped)[\"'][^>]*content=[\"']([^\"']+)[\"']",
-            "<meta[^>]+content=[\"']([^\"']+)[\"'][^>]*(?:property|name)=[\"']\(escaped)[\"']"
-        ]
-        for pattern in patterns {
-            if let value = firstCapture(pattern, in: html) { return value }
+    /// `content` of every `<meta>` by lowercased `property`/`name`; the first declaration of a key wins.
+    private static func metaContents(in html: [UInt8]) -> [String: String] {
+        var contents: [String: String] = [:]
+        for tag in HTMLTagScanner.tags(named: "meta", in: html).prefix(512) {
+            guard let content = tag.attributes["content"], !content.isEmpty else { continue }
+            for key in ["property", "name"] {
+                guard let name = tag.attributes[key]?.lowercased(), contents[name] == nil else { continue }
+                contents[name] = content
+            }
         }
-        return nil
+        return contents
     }
 
-    private func htmlTitle(in html: String) -> String? {
-        firstCapture("<title[^>]*>([^<]{1,400})</title>", in: html)
-    }
-
-    private func firstCapture(_ pattern: String, in text: String) -> String? {
-        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]),
-              let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
-              match.numberOfRanges > 1,
-              let range = Range(match.range(at: 1), in: text)
+    /// Text of the first `<title>` element, if it is 1–400 characters with no markup.
+    private static func htmlTitle(in html: [UInt8]) -> String? {
+        guard let tag = HTMLTagScanner.tags(named: "title", in: html).first else { return nil }
+        let textStart = tag.endOffset
+        let lessThan = UInt8(ascii: "<")
+        guard let textEnd = html[textStart...].firstIndex(of: lessThan),
+              HTMLTagScanner.hasTagName("/title", in: html, at: textEnd + 1)
         else { return nil }
-        return String(text[range])
+        let title = String(decoding: html[textStart..<textEnd], as: UTF8.self)
+        guard (1...400).contains(title.count) else { return nil }
+        return title
     }
 
     /// Decodes the named and numeric HTML entities that commonly appear in Open Graph
@@ -259,13 +242,13 @@ public struct LinkEnrichmentFetcher: Sendable {
             .replacingOccurrences(of: "&quot;", with: "\"")
             .replacingOccurrences(of: "&nbsp;", with: "\u{00A0}")
         if result.contains("&#"),
-           let regex = try? NSRegularExpression(pattern: #"&#(x[0-9a-fA-F]{1,6}|[0-9]{1,7});"#) {
+           let regex = try? NSRegularExpression(pattern: #"&#([xX][0-9a-fA-F]{1,6}|[0-9]{1,7});"#) {
             let matches = regex.matches(in: result, range: NSRange(result.startIndex..., in: result))
             for match in matches.reversed() {
                 guard let whole = Range(match.range, in: result),
                       let bodyRange = Range(match.range(at: 1), in: result) else { continue }
                 let body = result[bodyRange]
-                let scalarValue = body.hasPrefix("x")
+                let scalarValue = body.hasPrefix("x") || body.hasPrefix("X")
                     ? UInt32(body.dropFirst(), radix: 16)
                     : UInt32(body)
                 guard let scalarValue, scalarValue >= 0x20, let scalar = Unicode.Scalar(scalarValue) else { continue }
@@ -294,7 +277,7 @@ public struct LinkEnrichmentFetcher: Sendable {
         encodedCap: Int,
         type: UTType
     ) async -> EncodedImage? {
-        guard let url = validatedPublicURL(urlString) else { return nil }
+        guard let url = await validatedPublicURL(urlString) else { return nil }
         guard let (data, response) = try? await sessionBox.delegate.load(
             from: url,
             maximumBytes: Self.maximumImageBytes,
@@ -333,22 +316,39 @@ public struct LinkEnrichmentFetcher: Sendable {
 
     // MARK: - URL safety
 
+    /// Blocking `getaddrinfo` calls run here rather than on Swift's cooperative pool, whose few
+    /// threads a slow resolver would otherwise stall for every other task in the process.
+    private static let resolverQueue = DispatchQueue(
+        label: "com.scopy.link-enrichment.dns",
+        qos: .utility,
+        attributes: .concurrent
+    )
+
     /// http(s) only, no credentials, and every address currently returned for the host
     /// must be globally routable. URLSession still owns the connection-time DNS lookup;
-    /// this validation does not pin the resolver result to the socket.
-    private func validatedPublicURL(_ urlString: String) -> URL? {
-        guard let url = URL(string: urlString),
-              Self.isPublicURL(url, hostResolver: hostResolver)
-        else { return nil }
-        return url
+    /// this validation does not pin the resolver result to the socket (see
+    /// `isAllowedRemoteAddress` for the post-connection check).
+    private func validatedPublicURL(_ urlString: String) async -> URL? {
+        guard let url = URL(string: urlString) else { return nil }
+        let hostResolver = hostResolver
+        let isPublic = await withCheckedContinuation { continuation in
+            Self.resolverQueue.async {
+                continuation.resume(returning: Self.isPublicURL(url, hostResolver: hostResolver))
+            }
+        }
+        return isPublic ? url : nil
     }
 
     private static func isPublicURL(_ url: URL, hostResolver: HostResolver) -> Bool {
         guard let scheme = url.scheme?.lowercased(),
               scheme == "http" || scheme == "https",
               url.user == nil, url.password == nil,
-              let host = url.host?.lowercased(), !host.isEmpty,
-              host != "localhost", !host.hasSuffix(".localhost"), !host.hasSuffix(".local")
+              let rawHost = url.host?.lowercased()
+        else { return false }
+        // `localhost.` and `router.local.` are the same names as their dotless forms.
+        let host = String(rawHost.reversed().drop(while: { $0 == "." }).reversed())
+        guard !host.isEmpty,
+              host != "localhost", !host.hasSuffix(".localhost"), host != "local", !host.hasSuffix(".local")
         else { return false }
 
         if let numericAddresses = resolveAddresses(host: host, flags: AI_NUMERICHOST) {
@@ -368,6 +368,13 @@ public struct LinkEnrichmentFetcher: Sendable {
         guard inet_pton(AF_INET, addressWithoutZone, &v4) == 1 else { return false }
         let value = UInt32(bigEndian: v4.s_addr)
         return value & 0xfffe_0000 == 0xc612_0000
+    }
+
+    /// The address URLSession actually connected to. A proxy connection reports the proxy's address
+    /// (often loopback), which says nothing about the origin, so only direct connections are checked.
+    static func isAllowedRemoteAddress(_ address: String?, isProxyConnection: Bool) -> Bool {
+        guard !isProxyConnection, let address else { return true }
+        return isPublicAddress(address) || isFakeIPBenchmarkAddress(address)
     }
 
     private static func isPublicAddress(_ address: String) -> Bool {
@@ -416,8 +423,13 @@ public struct LinkEnrichmentFetcher: Sendable {
                 | UInt32(bytes[15])
             return isPublicIPv4(mapped)
         }
+        // Only 2000::/3 is global unicast; this also excludes NAT64 64:ff9b::/96 and 64:ff9b:1::/48.
         guard bytes[0] & 0xe0 == 0x20 else { return false }
+        // Documentation 2001:db8::/32.
         if bytes[0] == 0x20, bytes[1] == 0x01, bytes[2] == 0x0d, bytes[3] == 0xb8 { return false }
+        // Teredo 2001::/32 and 6to4 2002::/16 tunnel to embedded IPv4 addresses that may be private.
+        if bytes[0] == 0x20, bytes[1] == 0x01, bytes[2] == 0x00, bytes[3] == 0x00 { return false }
+        if bytes[0] == 0x20, bytes[1] == 0x02 { return false }
         return true
     }
 
@@ -478,6 +490,7 @@ private final class LinkEnrichmentSessionDelegate: NSObject, URLSessionDataDeleg
     private let lock = NSLock()
     private var requests: [Int: LinkEnrichmentBoundedRequest] = [:]
     private let isAllowedRedirect: @Sendable (URL) -> Bool
+    private let isAllowedRemoteAddress: @Sendable (String?, Bool) -> Bool
     #if DEBUG
     private var nextTaskCompletionGateForTesting: (@Sendable () -> Void)?
 
@@ -486,8 +499,12 @@ private final class LinkEnrichmentSessionDelegate: NSObject, URLSessionDataDeleg
     }
     #endif
 
-    init(isAllowedRedirect: @escaping @Sendable (URL) -> Bool) {
+    init(
+        isAllowedRedirect: @escaping @Sendable (URL) -> Bool,
+        isAllowedRemoteAddress: @escaping @Sendable (String?, Bool) -> Bool
+    ) {
         self.isAllowedRedirect = isAllowedRedirect
+        self.isAllowedRemoteAddress = isAllowedRemoteAddress
     }
 
     func load(from url: URL, maximumBytes: Int, session: URLSession) async throws -> (Data, URLResponse) {
@@ -542,6 +559,17 @@ private final class LinkEnrichmentSessionDelegate: NSObject, URLSessionDataDeleg
         }
     }
 
+    /// Closes as much of the DNS-rebinding window as URLSession allows: the preflight cannot bind its answer to the
+    /// socket, but the metrics name every address actually connected to. URLSession delivers them before the
+    /// terminal callback, so a private connection discards the body instead of returning it.
+    func urlSession(_ session: URLSession, task: URLSessionTask, didFinishCollecting metrics: URLSessionTaskMetrics) {
+        let connectedToPrivateAddress = metrics.transactionMetrics.contains { transaction in
+            !isAllowedRemoteAddress(transaction.remoteAddress, transaction.isProxyConnection)
+        }
+        guard connectedToPrivateAddress else { return }
+        request(for: task.taskIdentifier)?.rejectRemoteAddress()
+    }
+
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         #if DEBUG
         let gate = lock.withLock {
@@ -564,6 +592,7 @@ private final class LinkEnrichmentBoundedRequest: @unchecked Sendable {
     private enum Failure: Error {
         case responseTooLarge
         case missingResponse
+        case privateRemoteAddress
     }
 
     private let lock = NSLock()
@@ -599,6 +628,13 @@ private final class LinkEnrichmentBoundedRequest: @unchecked Sendable {
             return self.task
         }
         task?.cancel()
+    }
+
+    func rejectRemoteAddress() {
+        lock.withLock {
+            failure = .privateRemoteAddress
+            data = Data()
+        }
     }
 
     func receive(response: URLResponse) -> Bool {
@@ -647,5 +683,110 @@ private final class LinkEnrichmentBoundedRequest: @unchecked Sendable {
             return (continuation, result)
         }
         if let (continuation, result) = completion { continuation.resume(with: result) }
+    }
+}
+
+/// Finds start tags in fetched HTML in one forward pass. The position of the next `>` only moves forward and
+/// attribute parsing never backtracks, so a hostile page (for example 500 KB of unterminated `<meta ` openers)
+/// costs linear time instead of the quadratic backtracking of a `<meta[^>]+…` regular expression.
+enum HTMLTagScanner {
+    struct Tag {
+        /// Lowercased attribute names to raw (entity-encoded) values; the first occurrence of a name wins.
+        let attributes: [String: String]
+        /// Offset just past the tag's closing `>`.
+        let endOffset: Int
+    }
+
+    static let maximumTagBytes = 4_096
+
+    private static let lessThan = UInt8(ascii: "<")
+    private static let greaterThan = UInt8(ascii: ">")
+    private static let equals = UInt8(ascii: "=")
+    private static let slash = UInt8(ascii: "/")
+    private static let doubleQuote = UInt8(ascii: "\"")
+    private static let singleQuote = UInt8(ascii: "'")
+
+    static func tags(named name: String, in html: [UInt8]) -> [Tag] {
+        let nameLength = name.utf8.count
+        var tags: [Tag] = []
+        var nextGreaterThan = 0
+        var index = 0
+        while index < html.count {
+            guard html[index] == lessThan, hasTagName(name, in: html, at: index + 1) else {
+                index += 1
+                continue
+            }
+            if nextGreaterThan <= index {
+                nextGreaterThan = index + 1
+                while nextGreaterThan < html.count, html[nextGreaterThan] != greaterThan { nextGreaterThan += 1 }
+            }
+            guard nextGreaterThan < html.count else { break }
+            guard nextGreaterThan - index <= maximumTagBytes else {
+                index += 1
+                continue
+            }
+            let attributeBytes = html[(index + 1 + nameLength)..<nextGreaterThan]
+            tags.append(Tag(attributes: attributes(in: attributeBytes), endOffset: nextGreaterThan + 1))
+            index = nextGreaterThan + 1
+        }
+        return tags
+    }
+
+    /// Whether `name` (ASCII, matched case-insensitively) starts at `offset` and is followed by a tag delimiter.
+    static func hasTagName(_ name: String, in html: [UInt8], at offset: Int) -> Bool {
+        var position = offset
+        for expected in name.utf8 {
+            guard position < html.count, asciiLowercased(html[position]) == expected else { return false }
+            position += 1
+        }
+        guard position < html.count else { return true }
+        let next = html[position]
+        return isSpace(next) || next == greaterThan || next == slash
+    }
+
+    private static func attributes(in bytes: ArraySlice<UInt8>) -> [String: String] {
+        var result: [String: String] = [:]
+        var index = bytes.startIndex
+        let end = bytes.endIndex
+        func text(_ range: Range<Int>) -> String { String(decoding: bytes[range], as: UTF8.self) }
+
+        while index < end {
+            while index < end, isSpace(bytes[index]) || bytes[index] == slash { index += 1 }
+            guard index < end else { break }
+            let nameStart = index
+            // A leading `=` belongs to the name, which also guarantees progress.
+            if bytes[index] == equals { index += 1 }
+            while index < end, !isSpace(bytes[index]), bytes[index] != equals, bytes[index] != slash { index += 1 }
+            let name = text(nameStart..<index).lowercased()
+            while index < end, isSpace(bytes[index]) { index += 1 }
+
+            var value = ""
+            if index < end, bytes[index] == equals {
+                index += 1
+                while index < end, isSpace(bytes[index]) { index += 1 }
+                if index < end, bytes[index] == doubleQuote || bytes[index] == singleQuote {
+                    let quote = bytes[index]
+                    index += 1
+                    let valueStart = index
+                    while index < end, bytes[index] != quote { index += 1 }
+                    value = text(valueStart..<index)
+                    if index < end { index += 1 }
+                } else {
+                    let valueStart = index
+                    while index < end, !isSpace(bytes[index]) { index += 1 }
+                    value = text(valueStart..<index)
+                }
+            }
+            if result[name] == nil { result[name] = value }
+        }
+        return result
+    }
+
+    private static func isSpace(_ byte: UInt8) -> Bool {
+        byte == 0x20 || byte == 0x09 || byte == 0x0a || byte == 0x0c || byte == 0x0d
+    }
+
+    private static func asciiLowercased(_ byte: UInt8) -> UInt8 {
+        (0x41...0x5a).contains(byte) ? byte + 0x20 : byte
     }
 }

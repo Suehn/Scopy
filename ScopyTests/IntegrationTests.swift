@@ -1,6 +1,7 @@
 import AppKit
+import SQLite3
 import XCTest
-import ScopyKit
+@testable import ScopyKit
 
 @MainActor
 final class PollingIntervalSettingTests: XCTestCase {
@@ -224,61 +225,15 @@ final class SettingsStorePersistenceTests: XCTestCase {
 @MainActor
 final class SearchHintTests: XCTestCase {
 
-    private final class StubClipboardService: ClipboardServiceProtocol {
-        var eventStream: AsyncStream<ClipboardEvent> { AsyncStream { $0.finish() } }
-
-        func start() async throws {}
-        func stop() {}
-        func stopAndWait() async {}
-        func fetchRecent(limit: Int, offset: Int) async throws -> [ClipboardItemDTO] { [] }
-        func fetchPinned() async throws -> [ClipboardItemDTO] { [] }
-        func fetchHistoryPage(limit _: Int, after _: RecentHistoryCursor?) async throws -> RecentHistoryPage {
-            RecentHistoryPage(pinnedItems: [], items: [], total: 0, nextCursor: nil, mutationSeq: 0)
-        }
-
-        func fetchHistoryItems(itemIDs: Set<UUID>) async throws -> HistoryItemsSnapshot {
-            HistoryItemsSnapshot(requestedItemIDs: itemIDs, items: [], mutationSeq: 0)
-        }
-        func search(query: SearchRequest) async throws -> SearchResultPage {
-            SearchResultPage(hits: [], total: 0, hasMore: false, coverage: .complete, mutationSeq: 0)
-        }
-        func pin(itemID: UUID) async throws {}
-        func unpin(itemID: UUID) async throws {}
-        func updateNote(itemID: UUID, note: String?) async throws {}
-        func delete(itemID: UUID, expectedUseCount: Int) async throws -> HistoryItemsSnapshot {
-            HistoryItemsSnapshot(requestedItemIDs: [itemID], items: [], mutationSeq: 0)
-        }
-        func clearAll() async throws {}
-        func copyToClipboard(itemID: UUID) async throws {}
-        func copyToClipboardOptimizedForCodex(itemID: UUID) async throws {}
-        func fileURLs(itemID: UUID) async throws -> [URL] { [] }
-        func updateSettings(_ patch: SettingsPatch) async throws -> SettingsDTO {
-            SettingsDTO.default.applying(patch)
-        }
-        func getSettings() async throws -> SettingsDTO { .default }
-        func getStorageStats() async throws -> (itemCount: Int, sizeBytes: Int) { (0, 0) }
-        func getDetailedStorageStats() async throws -> StorageStatsDTO {
-            StorageStatsDTO(
-                itemCount: 0,
-                databaseSizeBytes: 0,
-                externalStorageSizeBytes: 0,
-                thumbnailSizeBytes: 0,
-                totalSizeBytes: 0,
-                databasePath: ""
-            )
-        }
-        func getImageData(itemID: UUID) async throws -> Data? { nil }
-        func optimizeImage(itemID: UUID) async throws -> ImageOptimizationOutcomeDTO {
-            ImageOptimizationOutcomeDTO(result: .noChange, originalBytes: 0, optimizedBytes: 0)
-        }
-        func syncExternalImageSizeBytesFromDisk() async throws -> Int { 0 }
-        func getRecentApps(limit: Int) async throws -> [String] { [] }
+    /// A view model over an unstarted real service: the hint depends only on the query state.
+    private func makeViewModel() async throws -> HistoryViewModel {
+        let stack = try await RealStack.service(start: false)
+        addTeardownBlock { await stack.tearDown() }
+        return stack.makeViewModel()
     }
 
-    func testExactShortQueryShowsHint() {
-        let service = StubClipboardService()
-        let settings = SettingsViewModel(service: service)
-        let viewModel = HistoryViewModel(service: service, settingsViewModel: settings)
+    func testExactShortQueryShowsHint() async throws {
+        let viewModel = try await makeViewModel()
 
         viewModel.searchMode = .exact
         viewModel.searchQuery = "ab"
@@ -288,10 +243,8 @@ final class SearchHintTests: XCTestCase {
         XCTAssertTrue(hint?.contains("2000") ?? false)
     }
 
-    func testExactLongQueryDoesNotShowHint() {
-        let service = StubClipboardService()
-        let settings = SettingsViewModel(service: service)
-        let viewModel = HistoryViewModel(service: service, settingsViewModel: settings)
+    func testExactLongQueryDoesNotShowHint() async throws {
+        let viewModel = try await makeViewModel()
 
         viewModel.searchMode = .exact
         viewModel.searchQuery = "abc"
@@ -299,10 +252,8 @@ final class SearchHintTests: XCTestCase {
         XCTAssertNil(viewModel.searchCoverageHint)
     }
 
-    func testRegexShowsHint() {
-        let service = StubClipboardService()
-        let settings = SettingsViewModel(service: service)
-        let viewModel = HistoryViewModel(service: service, settingsViewModel: settings)
+    func testRegexShowsHint() async throws {
+        let viewModel = try await makeViewModel()
 
         viewModel.searchMode = .regex
         viewModel.searchQuery = "Item \\\\d+"
@@ -312,10 +263,8 @@ final class SearchHintTests: XCTestCase {
         XCTAssertTrue(hint?.contains("2000") ?? false)
     }
 
-    func testFuzzyStagedCoverageShowsProgressHint() {
-        let service = StubClipboardService()
-        let settings = SettingsViewModel(service: service)
-        let viewModel = HistoryViewModel(service: service, settingsViewModel: settings)
+    func testFuzzyStagedCoverageShowsProgressHint() async throws {
+        let viewModel = try await makeViewModel()
 
         viewModel.searchMode = .fuzzyPlus
         viewModel.searchQuery = "cmd"
@@ -326,10 +275,8 @@ final class SearchHintTests: XCTestCase {
         XCTAssertTrue(hint?.contains("full search") ?? false)
     }
 
-    func testApplySettingsDoesNotOverrideManualSessionSearchMode() {
-        let service = StubClipboardService()
-        let settings = SettingsViewModel(service: service)
-        let viewModel = HistoryViewModel(service: service, settingsViewModel: settings)
+    func testApplySettingsDoesNotOverrideManualSessionSearchMode() async throws {
+        let viewModel = try await makeViewModel()
 
         var initial = SettingsDTO.default
         initial.defaultSearchMode = .exact
@@ -342,5 +289,69 @@ final class SearchHintTests: XCTestCase {
         viewModel.applySettings(updated)
 
         XCTAssertEqual(viewModel.searchMode, .regex)
+    }
+}
+
+/// Deletes are committed as soft deletes, so a crash inside the Undo window loses nothing and
+/// leaves nothing behind: the next start purges the row and its external file.
+@MainActor
+final class SoftDeleteStartupPurgeTests: XCTestCase {
+    func testStartPurgesRowsSoftDeletedBeforeACrashTogetherWithTheirFiles() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("scopy-soft-delete-crash-\(UUID())", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let path = directory.appendingPathComponent("clipboard.db").path
+        let pasteboard = NSPasteboard.withUniqueName()
+        let privatePasteboardName = pasteboard.name.rawValue
+        addTeardownBlock {
+            await MainActor.run {
+                NSPasteboard(name: NSPasteboard.Name(privatePasteboardName)).releaseGlobally()
+            }
+            try? FileManager.default.removeItem(at: directory)
+        }
+
+        let crashed = StorageService(databasePath: path)
+        try await crashed.open()
+        let bytes = Data(repeating: 0x42, count: StorageService.externalStorageThreshold + 1)
+        let deleted = try await crashed.upsertItem(ClipboardMonitor.ClipboardContent(
+            type: .image, plainText: "[Image]", payload: .data(bytes),
+            appBundleID: nil, contentHash: "crash-inside-undo", sizeBytes: bytes.count
+        ))
+        let kept = try await crashed.upsertItem(ClipboardMonitor.ClipboardContent(
+            type: .text, plainText: "kept", payload: .none,
+            appBundleID: nil, contentHash: "crash-kept", sizeBytes: 4
+        ))
+        let payloadPath = try XCTUnwrap(deleted.storageRef)
+        let deletion = try await crashed.softDeleteItem(deleted.id)
+        XCTAssertTrue(deletion.deleted)
+        // The process dies inside the Undo window: no purge ran.
+        await crashed.close()
+        XCTAssertTrue(FileManager.default.fileExists(atPath: payloadPath))
+        XCTAssertEqual(try Self.physicalRowCount(path), 2)
+
+        let backend = ClipboardBackend(
+            databasePath: path,
+            settingsStore: SettingsStore(suiteName: directory.appendingPathComponent("settings").path),
+            monitorPasteboardName: privatePasteboardName,
+            monitorPollingInterval: 60
+        )
+        try await backend.start()
+        let undo = try await backend.undoDelete(itemID: deleted.id)
+        XCTAssertEqual(undo.missingItemIDs, [deleted.id], "The previous session's Undo is over")
+        let page = try await backend.fetchHistoryPage(limit: 10, after: nil)
+        XCTAssertEqual(page.items.map(\.id), [kept.id])
+        XCTAssertEqual(page.total, 1)
+        await backend.stop()
+
+        XCTAssertFalse(FileManager.default.fileExists(atPath: payloadPath), "The purge unlinks the unreferenced payload")
+        XCTAssertEqual(try Self.physicalRowCount(path), 1)
+    }
+
+    private static func physicalRowCount(_ path: String) throws -> Int {
+        let connection = try SQLiteConnection(path: path, flags: SQLITE_OPEN_READONLY)
+        defer { connection.close() }
+        let statement = try connection.prepare("SELECT COUNT(*) FROM clipboard_items")
+        XCTAssertTrue(try statement.step())
+        return statement.columnInt(0)
     }
 }

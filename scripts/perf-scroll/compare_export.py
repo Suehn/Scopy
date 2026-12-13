@@ -42,14 +42,14 @@ def load_harness(directory):
     return module
 
 
-def observe_export(harness, app, fixture, output, idle_seconds):
+def observe_export(harness, app, fixture, output, idle_seconds, stage_cache=None):
     class PrivateSession(harness.Session):
         def observe(self, name):
             # Export proof comes from the PNG/private board. Never dump a clipboard AX tree.
             return {"name": name, "scope": "export_artifacts_only"}
 
     domain = "com.scopy.e2e.perf." + uuid.uuid4().hex
-    session = PrivateSession(app, output, domain, None)
+    session = PrivateSession(app, output, domain, None, stage_cache=stage_cache)
     png, error = output / "export.png", output / "export.error.txt"
     stop = output / "stop-observers"
     watchers, streams = [], []
@@ -164,6 +164,7 @@ def main():
     parser.add_argument("--candidate-commit", required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--fixture", type=Path, action="append")
+    parser.add_argument("--baseline-version", default="0.86.0", help="Expected CFBundleShortVersionString for baseline (empty to skip)")
     parser.add_argument("--e2e-root", type=Path, default=ROOT / "scripts/e2e")
     parser.add_argument("--abba-groups", type=int, default=3)
     parser.add_argument("--idle-seconds", type=float, default=2)
@@ -178,12 +179,12 @@ def main():
     harness = load_harness(args.e2e_root.resolve())
     variants = {"A": args.baseline.resolve(), "B": args.candidate.resolve()}
     versions = {name: plistlib.loads((app / "Contents/Info.plist").read_bytes()) for name, app in variants.items()}
-    if versions["A"].get("CFBundleShortVersionString") != "0.85.0":
-        raise RuntimeError("Baseline bundle must be v0.85.0")
+    if args.baseline_version and versions["A"].get("CFBundleShortVersionString") != args.baseline_version:
+        raise RuntimeError(f"Baseline bundle must be v{args.baseline_version}")
     quiet()
     output.mkdir(parents=True, mode=0o700)
-    fixtures = [path.resolve() for path in args.fixture or [ROOT / "ScopyUITests/Fixtures/user_markdown_stress.md"]]
-    plan = {"reference": "v0.85.0", "candidate_commit": args.candidate_commit, "schedule": schedule(3, args.abba_groups),
+    fixtures = [path.resolve() for path in args.fixture or [ROOT / "ScopyTests/Fixtures/Markdown/user_markdown_stress.md"]]
+    plan = {"reference": f"v{args.baseline_version}" if args.baseline_version else "custom", "candidate_commit": args.candidate_commit, "schedule": schedule(3, args.abba_groups),
             "workloads": {fixture.stem: {"metrics": METRICS, "fixture": str(fixture), "sha256": sha(fixture)} for fixture in fixtures},
             "variants": {name: {"app": str(app), "binary_sha256": sha(app / "Contents/MacOS/Scopy"),
                                  "version": versions[name].get("CFBundleShortVersionString"),
@@ -206,7 +207,8 @@ def main():
                     record = {**intended, "workload": fixture.stem, "valid": False}
                     try:
                         metrics, proof = observe_export(harness, variants[intended["variant"]], fixture,
-                                                        output / f"{fixture.stem}-{intended['id']}", args.idle_seconds)
+                                                        output / f"{fixture.stem}-{intended['id']}", args.idle_seconds,
+                                                        stage_cache=output / "staged-apps")
                         if expected_png is None:
                             expected_png = proof["png_sha256"]
                         if proof["png_sha256"] != expected_png:

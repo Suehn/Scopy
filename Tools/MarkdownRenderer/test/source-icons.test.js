@@ -4,8 +4,8 @@ import { readFileSync } from "node:fs";
 import { render } from "../src/render.js";
 import { BUNDLED_IMAGE_ASSETS, bundledFaviconAssetForHost } from "../src/scopyLocalImageAssets.js";
 
-const fixture = new URL("../../../ScopyUITests/Fixtures/markdown_link_icons.md", import.meta.url);
-const png = "data:image/png;base64," + readFileSync(new URL("../../../ScopyUITests/Fixtures/Assets/chatgpt-rich/favicon-hsbc-hk-32.png", import.meta.url)).toString("base64");
+const fixture = new URL("../../../ScopyTests/Fixtures/Markdown/markdown_link_icons.md", import.meta.url);
+const png = "data:image/png;base64," + readFileSync(new URL("../../../ScopyTests/Fixtures/Markdown/Assets/chatgpt-rich/favicon-hsbc-hk-32.png", import.meta.url)).toString("base64");
 
 test("bank links, citations and news/search sources share exact-host branded artwork offline", () => {
   const { html } = render(readFileSync(fixture, "utf8"));
@@ -17,7 +17,7 @@ test("bank links, citations and news/search sources share exact-host branded art
   assert.doesNotMatch(html, /scopy-icon--external-link|<img[^>]+src="https?:/);
   for (const name of ["favicon-elebank-150", "favicon-hsbc-hk-32"]) {
     const file = BUNDLED_IMAGE_ASSETS[name].split("/").at(-1);
-    assert.deepEqual(readFileSync(new URL(`../../../Scopy/Resources/MarkdownPreview/rich/${file}`, import.meta.url)), readFileSync(new URL(`../../../ScopyUITests/Fixtures/Assets/chatgpt-rich/${file}`, import.meta.url)));
+    assert.deepEqual(readFileSync(new URL(`../../../Scopy/Resources/MarkdownPreview/rich/${file}`, import.meta.url)), readFileSync(new URL(`../../../ScopyTests/Fixtures/Markdown/Assets/chatgpt-rich/${file}`, import.meta.url)));
   }
 });
 

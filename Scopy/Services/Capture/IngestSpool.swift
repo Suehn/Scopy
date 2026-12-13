@@ -24,6 +24,9 @@ enum IngestSpool {
         let precomputedHash: String?
         let imageDataWasTIFF: Bool
         let payloadFileName: String?
+        /// When the pasteboard was read; replay keeps it as the item's time. Envelopes written
+        /// before this field existed decode without it.
+        let capturedAt: Date?
 
         var type: ClipboardItemType {
             ClipboardItemType(rawValue: typeRawValue) ?? .other
@@ -69,7 +72,8 @@ enum IngestSpool {
             sizeBytes: rawData.sizeBytes,
             precomputedHash: rawData.precomputedHash,
             imageDataWasTIFF: rawData.imageDataWasTIFF,
-            payloadFileName: payloadFileName
+            payloadFileName: payloadFileName,
+            capturedAt: Date()
         )
 
         let envelopeURL = ingestDirectory.appendingPathComponent("\(id.uuidString).envelope.json")
@@ -83,8 +87,14 @@ enum IngestSpool {
         try StorageService.writeAtomically(data, to: url.path)
     }
 
-    /// Pending envelopes in capture order. Envelopes are written to a temporary file and renamed,
-    /// so creation date approximates capture time; the file name breaks ties deterministically.
+    /// Only the capture time, so ordering never keeps a decoded envelope's text.
+    private struct CaptureTime: Decodable {
+        let capturedAt: Date?
+    }
+
+    /// Pending envelopes in capture order: the recorded capture time, or for an older envelope
+    /// without one its creation date (it was renamed into place right after capture); the file
+    /// name breaks ties deterministically.
     static func discoverPendingEnvelopeURLs(in directory: URL) -> [URL] {
         guard let urls = try? FileManager.default.contentsOfDirectory(
             at: directory,
@@ -94,12 +104,16 @@ enum IngestSpool {
             return []
         }
 
-        func creationDate(_ url: URL) -> Date {
-            (try? url.resourceValues(forKeys: [.creationDateKey]))?.creationDate ?? .distantPast
+        func captureTime(_ url: URL) -> Date {
+            if let data = try? Data(contentsOf: url),
+               let capturedAt = (try? JSONDecoder().decode(CaptureTime.self, from: data))?.capturedAt {
+                return capturedAt
+            }
+            return (try? url.resourceValues(forKeys: [.creationDateKey]))?.creationDate ?? .distantPast
         }
         let envelopes: [(url: URL, created: Date)] = urls
-            .filter { $0.lastPathComponent.hasSuffix(".envelope.json") }
-            .map { ($0, creationDate($0)) }
+            .filter { $0.lastPathComponent.hasSuffix(pendingEnvelopeSuffix) }
+            .map { ($0, captureTime($0)) }
         return envelopes
             .sorted { lhs, rhs in
                 if lhs.created != rhs.created { return lhs.created < rhs.created }
@@ -292,14 +306,33 @@ enum IngestSpool {
             )) != nil else {
                 return nil
             }
-            guard !FileManager.default.fileExists(atPath: markerURL.path) else { return nil }
-            do {
-                try FileManager.default.moveItem(at: pendingURL, to: markerURL)
-            } catch {
-                ScopyLog.monitor.warning(
-                    "Failed to transition ingest envelope to terminal state: \(error.localizedDescription, privacy: .private)"
-                )
-                return nil
+            if FileManager.default.fileExists(atPath: markerURL.path) {
+                // An earlier acknowledgement already reached the terminal state, which owns the
+                // payload. The redundant pending copy only blocks the FIFO, so remove it.
+                guard (try? loadValidatedEnvelope(
+                    from: markerURL,
+                    ingestDirectory: ingestDirectory,
+                    suffix: terminalEnvelopeSuffix
+                )) != nil else {
+                    return nil
+                }
+                do {
+                    try FileManager.default.removeItem(at: pendingURL)
+                } catch {
+                    ScopyLog.monitor.warning(
+                        "Failed to remove an already acknowledged ingest envelope: \(error.localizedDescription, privacy: .private)"
+                    )
+                    return nil
+                }
+            } else {
+                do {
+                    try FileManager.default.moveItem(at: pendingURL, to: markerURL)
+                } catch {
+                    ScopyLog.monitor.warning(
+                        "Failed to transition ingest envelope to terminal state: \(error.localizedDescription, privacy: .private)"
+                    )
+                    return nil
+                }
             }
         }
 
@@ -330,25 +363,30 @@ enum IngestSpool {
               ) else {
             return []
         }
-        return Array(urls
+        // The file name carries the ID, so excluded markers are skipped before any read, and
+        // reading stops once `limit` valid markers are found.
+        var acknowledgements: [ClipboardMonitor.TerminalIngestAcknowledgement] = []
+        let markers = urls
             .filter { $0.lastPathComponent.hasSuffix(terminalEnvelopeSuffix) }
             .sorted { $0.lastPathComponent < $1.lastPathComponent }
-            .compactMap { markerURL in
-                guard let envelope = try? loadValidatedEnvelope(
+        for markerURL in markers {
+            guard acknowledgements.count < limit else { break }
+            let idText = String(markerURL.lastPathComponent.dropLast(terminalEnvelopeSuffix.count))
+            guard let id = UUID(uuidString: idText), !excludedIDs.contains(id),
+                  let envelope = try? loadValidatedEnvelope(
                     from: markerURL,
                     ingestDirectory: directory,
                     suffix: terminalEnvelopeSuffix
-                ) else {
-                    return nil
-                }
-                return ClipboardMonitor.TerminalIngestAcknowledgement(
-                    ingestID: envelope.id,
-                    markerURL: markerURL,
-                    payloadFileName: envelope.payloadFileName
-                )
+                  ) else {
+                continue
             }
-            .filter { !excludedIDs.contains($0.ingestID) }
-            .prefix(limit))
+            acknowledgements.append(ClipboardMonitor.TerminalIngestAcknowledgement(
+                ingestID: envelope.id,
+                markerURL: markerURL,
+                payloadFileName: envelope.payloadFileName
+            ))
+        }
+        return acknowledgements
     }
 
     static func validateTerminalAcknowledgement(
@@ -565,6 +603,7 @@ enum IngestSpool {
             return
         }
         let cutoff = Date().addingTimeInterval(-staleControlledArtifactAge)
+        let names = Set(urls.map(\.lastPathComponent))
         var removed = 0
         for url in urls.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
             guard removed < maxControlledArtifactsPerSweep else { break }
@@ -572,7 +611,7 @@ enum IngestSpool {
             let orphanPayloadID = standalonePayloadID(from: name)
             guard isControlledTransientArtifactName(name) || orphanPayloadID != nil else { continue }
             if let orphanPayloadID,
-               hasEnvelopeAuthority(for: orphanPayloadID, in: directory) {
+               hasEnvelopeAuthority(for: orphanPayloadID, among: names) {
                 continue
             }
             guard let values = try? url.resourceValues(forKeys: [.contentModificationDateKey, .isRegularFileKey]),
@@ -594,6 +633,10 @@ enum IngestSpool {
     }
 
     private static func isControlledTransientArtifactName(_ name: String) -> Bool {
+        // A crashed `writeAtomically` leaves a hidden sibling named after its target.
+        if let target = StorageService.atomicWriteTarget(ofTemporaryName: name) {
+            return target.hasPrefix(transientWorkPrefix) || isControlledTransientArtifactName(target + ".tmp")
+        }
         if name.hasPrefix(transientWorkPrefix) { return true }
         guard name.hasSuffix(".tmp") else { return false }
         let base = String(name.dropLast(4))
@@ -612,18 +655,14 @@ enum IngestSpool {
     }
 
     /// A pending, terminal, or quarantined envelope remains the conservative authority for its
-    /// payload. Only an aged UUID payload with no such sibling is an owned crash orphan.
-    private static func hasEnvelopeAuthority(for id: UUID, in directory: URL) -> Bool {
-        let base = id.uuidString
-        let authorityNames = [
-            base + pendingEnvelopeSuffix,
-            base + terminalEnvelopeSuffix,
-            base + pendingEnvelopeSuffix + corruptEnvelopeSuffix
-        ]
-        return authorityNames.contains { name in
-            FileManager.default.fileExists(
-                atPath: directory.appendingPathComponent(name).path
-            )
+    /// payload. Quarantine keeps the pending name plus `.quarantine`, or plus a unique infix when
+    /// an earlier copy was already isolated. Only an aged UUID payload with no such sibling is an
+    /// owned crash orphan.
+    private static func hasEnvelopeAuthority(for id: UUID, among names: Set<String>) -> Bool {
+        let pendingName = id.uuidString + pendingEnvelopeSuffix
+        if names.contains(pendingName) || names.contains(id.uuidString + terminalEnvelopeSuffix) {
+            return true
         }
+        return names.contains { $0.hasPrefix(pendingName) && $0.hasSuffix(corruptEnvelopeSuffix) }
     }
 }

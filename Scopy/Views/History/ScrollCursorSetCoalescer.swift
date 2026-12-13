@@ -1,6 +1,5 @@
 import AppKit
 import ObjectiveC
-import ScopyKit
 
 /// Skips redundant `NSCursor.set` bursts.
 ///
@@ -16,10 +15,7 @@ enum ScrollCursorSetCoalescer {
     nonisolated(unsafe) private static var lastSetNanos: UInt64 = 0
     nonisolated(unsafe) private static var lastSetCursor: ObjectIdentifier?
     nonisolated(unsafe) private static var installed = false
-    nonisolated(unsafe) private static var skipped = 0
-    nonisolated(unsafe) private static var performed = 0
     private static let burstWindowNanos: UInt64 = 100_000_000
-    private static let traceEnabled = ProcessInfo.processInfo.environment["SCOPY_PERF_TRACE_CURSOR_SET"] == "1"
 
     @MainActor
     static func install() {
@@ -40,12 +36,6 @@ enum ScrollCursorSetCoalescer {
             && now &- lastSetNanos < burstWindowNanos
         lastSetNanos = now
         lastSetCursor = identifier
-        if traceEnabled {
-            if redundant { skipped += 1 } else { performed += 1 }
-            if (skipped + performed) % 120 == 0 {
-                ScopyLog.ui.info("[cursor-set] performed=\(performed, privacy: .public) skipped=\(skipped, privacy: .public)")
-            }
-        }
         return redundant
     }
 }

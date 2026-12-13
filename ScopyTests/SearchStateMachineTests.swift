@@ -1,729 +1,303 @@
 import XCTest
-import ScopyKit
+@testable import ScopyKit
 
+/// The view model's search lifecycle over the real service: superseded queries, paging,
+/// failures, settings changes and committed changes during an active query. Interception only
+/// holds or fails a request; every result comes from SQLite and the search engine.
 @MainActor
 final class SearchStateMachineTests: XCTestCase {
+    typealias Gate = InterceptingClipboardService.Gate
 
-    private enum SyntheticSearchError: Error {
-        case invalidQuery
+    /// A started service stack seeded through `seed`, and a view model over it.
+    private func makeViewModel(
+        _ seed: (RealStack) async throws -> Void
+    ) async throws -> (RealStack, HistoryViewModel) {
+        let stack = try await RealStack.service(start: false)
+        addTeardownBlock { await stack.tearDown() }
+        try await seed(stack)
+        try await stack.start()
+        let viewModel = stack.makeViewModel()
+        addTeardownBlock { viewModel.stop() }
+        return (stack, viewModel)
     }
 
-    private final class LifecycleClipboardService: ClipboardServiceProtocol {
-        var eventStream: AsyncStream<ClipboardEvent> { AsyncStream { $0.finish() } }
-
-        var delayedQueries: Set<String> = []
-        var failingQueries: Set<String> = []
-        var recordedSearchRequests: [SearchRequest] = []
-
-        func start() async throws {}
-        func stop() {}
-        func stopAndWait() async {}
-        func fetchRecent(limit _: Int, offset _: Int) async throws -> [ClipboardItemDTO] { [] }
-        func fetchPinned() async throws -> [ClipboardItemDTO] { [] }
-        func fetchHistoryPage(limit _: Int, after _: RecentHistoryCursor?) async throws -> RecentHistoryPage {
-            RecentHistoryPage(pinnedItems: [], items: [], total: 0, nextCursor: nil, mutationSeq: 0)
-        }
-
-        func fetchHistoryItems(itemIDs: Set<UUID>) async throws -> HistoryItemsSnapshot {
-            HistoryItemsSnapshot(requestedItemIDs: itemIDs, items: [], mutationSeq: 0)
-        }
-
-        func search(query: SearchRequest) async throws -> SearchResultPage {
-            recordedSearchRequests.append(query)
-            if failingQueries.contains(query.query) {
-                throw SyntheticSearchError.invalidQuery
-            }
-            if delayedQueries.contains(query.query) {
-                // Intentionally ignore cancellation so the view model's version boundary is tested.
-                try? await Task.sleep(nanoseconds: 180_000_000)
-            }
-
-            let item = makeItem(text: "\(query.mode.rawValue) result \(query.query)")
-            let context = try SearchMatchContextBuilder.makeContext(
-                plainText: item.plainText,
-                note: item.note,
-                request: query,
-                coverage: .complete
-            )
-            return SearchResultPage(
-                hits: [SearchResultHit(item: item, matchContext: context)],
-                total: 1,
-                hasMore: false,
-                coverage: .complete,
-                mutationSeq: 0
-            )
-        }
-
-        func pin(itemID _: UUID) async throws {}
-        func unpin(itemID _: UUID) async throws {}
-        func updateNote(itemID _: UUID, note _: String?) async throws {}
-        func delete(itemID: UUID, expectedUseCount: Int) async throws -> HistoryItemsSnapshot {
-            HistoryItemsSnapshot(requestedItemIDs: [itemID], items: [], mutationSeq: 0)
-        }
-        func clearAll() async throws {}
-        func copyToClipboard(itemID _: UUID) async throws {}
-        func copyToClipboardOptimizedForCodex(itemID: UUID) async throws {
-            try await copyToClipboard(itemID: itemID)
-        }
-        func fileURLs(itemID _: UUID) async throws -> [URL] { [] }
-        func updateSettings(_ patch: SettingsPatch) async throws -> SettingsDTO {
-            SettingsDTO.default.applying(patch)
-        }
-        func getSettings() async throws -> SettingsDTO { .default }
-        func getStorageStats() async throws -> (itemCount: Int, sizeBytes: Int) { (0, 0) }
-        func getDetailedStorageStats() async throws -> StorageStatsDTO {
-            StorageStatsDTO(
-                itemCount: 0,
-                databaseSizeBytes: 0,
-                externalStorageSizeBytes: 0,
-                thumbnailSizeBytes: 0,
-                totalSizeBytes: 0,
-                databasePath: ""
-            )
-        }
-        func getImageData(itemID _: UUID) async throws -> Data? { nil }
-        func optimizeImage(itemID _: UUID) async throws -> ImageOptimizationOutcomeDTO {
-            ImageOptimizationOutcomeDTO(result: .noChange, originalBytes: 0, optimizedBytes: 0)
-        }
-        func syncExternalImageSizeBytesFromDisk() async throws -> Int { 0 }
-        func getRecentApps(limit _: Int) async throws -> [String] { [] }
-
-        private func makeItem(text: String) -> ClipboardItemDTO {
-            ClipboardItemDTO(
-                id: UUID(),
-                type: .text,
-                contentHash: text,
-                plainText: text,
-                appBundleID: "com.test.lifecycle",
-                createdAt: Date(),
-                lastUsedAt: Date(),
-                isPinned: false,
-                sizeBytes: text.utf8.count,
-                thumbnailPath: nil,
-                storageRef: nil,
-                useCount: 1
-            )
-        }
-    }
-
-    private final class ControlledClipboardService: ClipboardServiceProtocol {
-        private struct RequestKey: Hashable {
-            let query: String
-            let offset: Int
-        }
-
-        private struct Page {
-            let items: [ClipboardItemDTO]
-            let total: Int
-            let hasMore: Bool
-            let coverage: SearchCoverage
-        }
-
-        var eventStream: AsyncStream<ClipboardEvent> { AsyncStream { $0.finish() } }
-        private(set) var recordedSearchRequests: [SearchRequest] = []
-
-        var mutationSeq: Int64 = 0
-        private var pages: [RequestKey: Page] = [:]
-        private var blockedRequests: Set<RequestKey> = []
-        private var startedRequests: Set<RequestKey> = []
-        private var requestContinuations: [RequestKey: CheckedContinuation<Void, Never>] = [:]
-
-        func setPage(
-            query: String,
-            offset: Int,
-            items: [ClipboardItemDTO],
-            total: Int,
-            hasMore: Bool,
-            coverage: SearchCoverage = .complete
-        ) {
-            pages[RequestKey(query: query, offset: offset)] = Page(
-                items: items,
-                total: total,
-                hasMore: hasMore,
-                coverage: coverage
-            )
-        }
-
-        func blockRequest(query: String, offset: Int) {
-            blockedRequests.insert(RequestKey(query: query, offset: offset))
-        }
-
-        func hasStartedRequest(query: String, offset: Int) -> Bool {
-            startedRequests.contains(RequestKey(query: query, offset: offset))
-        }
-
-        func releaseRequest(query: String, offset: Int) {
-            let key = RequestKey(query: query, offset: offset)
-            blockedRequests.remove(key)
-            requestContinuations.removeValue(forKey: key)?.resume()
-        }
-
-        func releaseAllRequests() {
-            blockedRequests.removeAll()
-            let continuations = Array(requestContinuations.values)
-            requestContinuations.removeAll()
-            continuations.forEach { $0.resume() }
-        }
-
-        func start() async throws {}
-        func stop() {}
-        func stopAndWait() async {}
-        func fetchRecent(limit _: Int, offset _: Int) async throws -> [ClipboardItemDTO] { [] }
-        func fetchPinned() async throws -> [ClipboardItemDTO] { [] }
-        func fetchHistoryPage(limit _: Int, after _: RecentHistoryCursor?) async throws -> RecentHistoryPage {
-            RecentHistoryPage(pinnedItems: [], items: [], total: 0, nextCursor: nil, mutationSeq: mutationSeq)
-        }
-
-        func fetchHistoryItems(itemIDs: Set<UUID>) async throws -> HistoryItemsSnapshot {
-            HistoryItemsSnapshot(requestedItemIDs: itemIDs, items: [], mutationSeq: mutationSeq)
-        }
-
-        func search(query: SearchRequest) async throws -> SearchResultPage {
-            recordedSearchRequests.append(query)
-            let key = RequestKey(query: query.query, offset: query.offset)
-            if blockedRequests.contains(key) {
-                startedRequests.insert(key)
-                await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-                    requestContinuations[key] = continuation
-                }
-            }
-
-            let page = pages[key] ?? Page(
-                items: [],
-                total: 0,
-                hasMore: false,
-                coverage: .complete
-            )
-            let matcher = try SearchMatchContextBuilder.prepare(
-                request: query,
-                coverage: page.coverage
-            )
-            return SearchResultPage(
-                hits: try page.items.map { item in
-                    SearchResultHit(
-                        item: item,
-                        matchContext: try matcher.makeContext(
-                            plainText: item.plainText,
-                            note: item.note
-                        )
-                    )
-                },
-                total: page.total,
-                hasMore: page.hasMore,
-                coverage: page.coverage,
-                mutationSeq: mutationSeq
-            )
-        }
-
-        func pin(itemID _: UUID) async throws {}
-        func unpin(itemID _: UUID) async throws {}
-        func updateNote(itemID _: UUID, note _: String?) async throws {}
-        func delete(itemID: UUID, expectedUseCount: Int) async throws -> HistoryItemsSnapshot {
-            HistoryItemsSnapshot(requestedItemIDs: [itemID], items: [], mutationSeq: 0)
-        }
-        func clearAll() async throws {}
-        func copyToClipboard(itemID _: UUID) async throws {}
-        func copyToClipboardOptimizedForCodex(itemID: UUID) async throws {
-            try await copyToClipboard(itemID: itemID)
-        }
-        func fileURLs(itemID _: UUID) async throws -> [URL] { [] }
-        func updateSettings(_ patch: SettingsPatch) async throws -> SettingsDTO {
-            SettingsDTO.default.applying(patch)
-        }
-        func getSettings() async throws -> SettingsDTO { .default }
-        func getStorageStats() async throws -> (itemCount: Int, sizeBytes: Int) { (0, 0) }
-        func getDetailedStorageStats() async throws -> StorageStatsDTO {
-            StorageStatsDTO(
-                itemCount: 0,
-                databaseSizeBytes: 0,
-                externalStorageSizeBytes: 0,
-                thumbnailSizeBytes: 0,
-                totalSizeBytes: 0,
-                databasePath: ""
-            )
-        }
-        func getImageData(itemID _: UUID) async throws -> Data? { nil }
-        func optimizeImage(itemID _: UUID) async throws -> ImageOptimizationOutcomeDTO {
-            ImageOptimizationOutcomeDTO(result: .noChange, originalBytes: 0, optimizedBytes: 0)
-        }
-        func syncExternalImageSizeBytesFromDisk() async throws -> Int { 0 }
-        func getRecentApps(limit _: Int) async throws -> [String] { [] }
-    }
-
-    private final class DelayedClipboardService: ClipboardServiceProtocol {
-        var eventStream: AsyncStream<ClipboardEvent> { AsyncStream { $0.finish() } }
-
-        var recentItems: [ClipboardItemDTO] = []
-
-        func start() async throws {}
-        func stop() {}
-        func stopAndWait() async {}
-
-        func fetchRecent(limit: Int, offset: Int) async throws -> [ClipboardItemDTO] {
-            Array(recentItems.dropFirst(offset).prefix(limit))
-        }
-
-        func fetchPinned() async throws -> [ClipboardItemDTO] { [] }
-        func fetchHistoryPage(limit: Int, after cursor: RecentHistoryCursor?) async throws -> RecentHistoryPage {
-            RecentHistoryPage(slicing: recentItems, limit: limit, after: cursor, mutationSeq: 0)
-        }
-
-        func fetchHistoryItems(itemIDs: Set<UUID>) async throws -> HistoryItemsSnapshot {
-            HistoryItemsSnapshot(requestedItemIDs: itemIDs, items: recentItems.filter { itemIDs.contains($0.id) }, mutationSeq: 0)
-        }
-
-        func search(query: SearchRequest) async throws -> SearchResultPage {
-            if query.query == "a" && query.offset > 0 {
-                try? await Task.sleep(nanoseconds: 200_000_000)
-                if Task.isCancelled {
-                    return SearchResultPage(
-                        hits: [],
-                        total: 100,
-                        hasMore: true,
-                        coverage: .complete,
-                        mutationSeq: 0
-                    )
-                }
-
-                return SearchResultPage(
-                    hits: try [
-                        Self.makeItem(text: "a-more-1"),
-                        Self.makeItem(text: "a-more-2")
-                    ].map { try Self.makeHit(item: $0, request: query) },
-                    total: 100,
-                    hasMore: true,
-                    coverage: .complete,
-                    mutationSeq: 0
-                )
-            }
-
-            if query.query == "a" {
-                return SearchResultPage(
-                    hits: try [
-                        Self.makeItem(text: "a-1"),
-                        Self.makeItem(text: "a-2")
-                    ].map { try Self.makeHit(item: $0, request: query) },
-                    total: 100,
-                    hasMore: true,
-                    coverage: .complete,
-                    mutationSeq: 0
-                )
-            }
-
-            return SearchResultPage(hits: [], total: 0, hasMore: false, coverage: .complete, mutationSeq: 0)
-        }
-
-        func pin(itemID: UUID) async throws {}
-        func unpin(itemID: UUID) async throws {}
-        func updateNote(itemID: UUID, note: String?) async throws {}
-        func delete(itemID: UUID, expectedUseCount: Int) async throws -> HistoryItemsSnapshot {
-            HistoryItemsSnapshot(requestedItemIDs: [itemID], items: [], mutationSeq: 0)
-        }
-        func clearAll() async throws {}
-        func copyToClipboard(itemID: UUID) async throws {}
-        func copyToClipboardOptimizedForCodex(itemID: UUID) async throws {
-            try await copyToClipboard(itemID: itemID)
-        }
-        func fileURLs(itemID: UUID) async throws -> [URL] { [] }
-        func updateSettings(_ patch: SettingsPatch) async throws -> SettingsDTO {
-            SettingsDTO.default.applying(patch)
-        }
-        func getSettings() async throws -> SettingsDTO { .default }
-        func getStorageStats() async throws -> (itemCount: Int, sizeBytes: Int) { (recentItems.count, 0) }
-        func getDetailedStorageStats() async throws -> StorageStatsDTO {
-            StorageStatsDTO(
-                itemCount: recentItems.count,
-                databaseSizeBytes: 0,
-                externalStorageSizeBytes: 0,
-                thumbnailSizeBytes: 0,
-                totalSizeBytes: 0,
-                databasePath: ""
-            )
-        }
-        func getImageData(itemID: UUID) async throws -> Data? { nil }
-        func optimizeImage(itemID: UUID) async throws -> ImageOptimizationOutcomeDTO {
-            ImageOptimizationOutcomeDTO(result: .noChange, originalBytes: 0, optimizedBytes: 0)
-        }
-        func syncExternalImageSizeBytesFromDisk() async throws -> Int { 0 }
-        func getRecentApps(limit: Int) async throws -> [String] { [] }
-
-        private static func makeItem(text: String) -> ClipboardItemDTO {
-            ClipboardItemDTO(
-                id: UUID(),
-                type: .text,
-                contentHash: text,
-                plainText: text,
-                appBundleID: "com.test.app",
-                createdAt: Date(),
-                lastUsedAt: Date(),
-                isPinned: false,
-                sizeBytes: text.utf8.count,
-                thumbnailPath: nil,
-                storageRef: nil,
-                useCount: 1
-            )
-        }
-
-        private static func makeHit(
-            item: ClipboardItemDTO,
-            request: SearchRequest
-        ) throws -> SearchResultHit {
-            SearchResultHit(
-                item: item,
-                matchContext: try SearchMatchContextBuilder.makeContext(
-                    plainText: item.plainText,
-                    note: item.note,
-                    request: request,
-                    coverage: .complete
-                )
-            )
-        }
-    }
-
-    private final class RecentOnlyClipboardService: ClipboardServiceProtocol {
-        var eventStream: AsyncStream<ClipboardEvent> { AsyncStream { $0.finish() } }
-
-        var recentItems: [ClipboardItemDTO] = []
-        var recordedSearchRequests: [SearchRequest] = []
-
-        func start() async throws {}
-        func stop() {}
-        func stopAndWait() async {}
-
-        func fetchRecent(limit: Int, offset: Int) async throws -> [ClipboardItemDTO] {
-            Array(recentItems.dropFirst(offset).prefix(limit))
-        }
-
-        func fetchPinned() async throws -> [ClipboardItemDTO] { [] }
-        func fetchHistoryPage(limit: Int, after cursor: RecentHistoryCursor?) async throws -> RecentHistoryPage {
-            RecentHistoryPage(slicing: recentItems, limit: limit, after: cursor, mutationSeq: 0)
-        }
-
-        func fetchHistoryItems(itemIDs: Set<UUID>) async throws -> HistoryItemsSnapshot {
-            HistoryItemsSnapshot(requestedItemIDs: itemIDs, items: recentItems.filter { itemIDs.contains($0.id) }, mutationSeq: 0)
-        }
-
-        func search(query: SearchRequest) async throws -> SearchResultPage {
-            recordedSearchRequests.append(query)
-            let suffix = query.offset == 0 ? "first" : "more"
-            let items = [
-                Self.makeItem(text: "\(query.mode.rawValue)-\(suffix)-1"),
-                Self.makeItem(text: "\(query.mode.rawValue)-\(suffix)-2")
-            ]
-            return SearchResultPage(
-                hits: items.map { SearchResultHit(item: $0, matchContext: nil) },
-                total: 100,
-                hasMore: true,
-                coverage: .recentOnly(limit: 2000),
-                mutationSeq: 0
-            )
-        }
-
-        func pin(itemID: UUID) async throws {}
-        func unpin(itemID: UUID) async throws {}
-        func updateNote(itemID: UUID, note: String?) async throws {}
-        func delete(itemID: UUID, expectedUseCount: Int) async throws -> HistoryItemsSnapshot {
-            HistoryItemsSnapshot(requestedItemIDs: [itemID], items: [], mutationSeq: 0)
-        }
-        func clearAll() async throws {}
-        func copyToClipboard(itemID: UUID) async throws {}
-        func copyToClipboardOptimizedForCodex(itemID: UUID) async throws {
-            try await copyToClipboard(itemID: itemID)
-        }
-        func fileURLs(itemID: UUID) async throws -> [URL] { [] }
-        func updateSettings(_ patch: SettingsPatch) async throws -> SettingsDTO {
-            SettingsDTO.default.applying(patch)
-        }
-        func getSettings() async throws -> SettingsDTO { .default }
-        func getStorageStats() async throws -> (itemCount: Int, sizeBytes: Int) { (recentItems.count, 0) }
-        func getDetailedStorageStats() async throws -> StorageStatsDTO {
-            StorageStatsDTO(
-                itemCount: recentItems.count,
-                databaseSizeBytes: 0,
-                externalStorageSizeBytes: 0,
-                thumbnailSizeBytes: 0,
-                totalSizeBytes: 0,
-                databasePath: ""
-            )
-        }
-        func getImageData(itemID: UUID) async throws -> Data? { nil }
-        func optimizeImage(itemID: UUID) async throws -> ImageOptimizationOutcomeDTO {
-            ImageOptimizationOutcomeDTO(result: .noChange, originalBytes: 0, optimizedBytes: 0)
-        }
-        func syncExternalImageSizeBytesFromDisk() async throws -> Int { 0 }
-        func getRecentApps(limit: Int) async throws -> [String] { [] }
-
-        private static func makeItem(text: String) -> ClipboardItemDTO {
-            ClipboardItemDTO(
-                id: UUID(),
-                type: .text,
-                contentHash: text,
-                plainText: text,
-                appBundleID: "com.test.app",
-                createdAt: Date(),
-                lastUsedAt: Date(),
-                isPinned: false,
-                sizeBytes: text.utf8.count,
-                thumbnailPath: nil,
-                storageRef: nil,
-                useCount: 1
-            )
-        }
-    }
-
-    private func makeItem(
-        id: UUID = UUID(),
-        text: String,
-        note: String? = nil
-    ) -> ClipboardItemDTO {
-        ClipboardItemDTO(
-            id: id,
-            type: .text,
-            contentHash: text,
-            plainText: text,
-            note: note,
-            appBundleID: "com.test.state-machine",
-            createdAt: Date(),
-            lastUsedAt: Date(),
-            isPinned: false,
-            sizeBytes: text.utf8.count,
-            thumbnailPath: nil,
-            storageRef: nil,
-            useCount: 1
-        )
-    }
-
-    private func replacingNote(
-        in item: ClipboardItemDTO,
-        with note: String?
-    ) -> ClipboardItemDTO {
-        ClipboardItemDTO(
-            id: item.id,
-            type: item.type,
-            contentHash: item.contentHash,
-            plainText: item.plainText,
-            note: note,
-            appBundleID: item.appBundleID,
-            createdAt: item.createdAt,
-            lastUsedAt: item.lastUsedAt,
-            isPinned: item.isPinned,
-            sizeBytes: item.sizeBytes,
-            fileSizeBytes: item.fileSizeBytes,
-            thumbnailPath: item.thumbnailPath,
-            storageRef: item.storageRef,
-            useCount: item.useCount
-        )
-    }
-
-    func testClearingSearchCancelsInFlightLoadMore() async {
-        let service = DelayedClipboardService()
-        service.recentItems = [
-            ClipboardItemDTO(
-                id: UUID(),
-                type: .text,
-                contentHash: "recent",
-                plainText: "recent",
-                appBundleID: "com.test.app",
-                createdAt: Date(),
-                lastUsedAt: Date(),
-                isPinned: false,
-                sizeBytes: 6,
-                thumbnailPath: nil,
-                storageRef: nil,
-                useCount: 1
-            )
-        ]
-
-        let settings = SettingsViewModel(service: service)
-        let viewModel = HistoryViewModel(service: service, settingsViewModel: settings)
-        viewModel.configureTiming(.tests)
-
-        viewModel.searchMode = .exact
-        viewModel.searchQuery = "a"
+    private func search(_ viewModel: HistoryViewModel, _ query: String, mode: SearchMode = .exact) {
+        viewModel.searchMode = mode
+        viewModel.searchQuery = query
         viewModel.search()
+    }
 
-        await waitForCondition(timeout: 2.0, pollInterval: 0.01, { viewModel.loadedCount == 2 })
-        XCTAssertTrue(viewModel.canLoadMore)
-        XCTAssertEqual(viewModel.searchMatchContexts.count, 2)
-        XCTAssertTrue(viewModel.items.allSatisfy {
-            viewModel.searchMatchContext(for: $0.id) != nil
+    // MARK: - Superseded work
+
+    func testClearingSearchCancelsInFlightLoadMore() async throws {
+        let (stack, viewModel) = try await makeViewModel { stack in
+            try await stack.insertItems(60, prefix: "alpha")
+            try await stack.insert("recent", lastUsedAt: Date().addingTimeInterval(60))
+        }
+        let paging = Gate()
+        stack.client.onSearch = { request, proceed in
+            if request.offset > 0 { await paging.wait() }
+            return try await proceed()
+        }
+
+        search(viewModel, "alpha")
+        await waitForCondition(timeout: 2.0, pollInterval: 0.01, {
+            viewModel.loadedCount == HistoryViewModel.initialPageSize && !viewModel.isLoading
         })
+        XCTAssertTrue(viewModel.canLoadMore)
+        XCTAssertEqual(viewModel.searchMatchContexts.count, HistoryViewModel.initialPageSize)
+        XCTAssertTrue(viewModel.items.allSatisfy { viewModel.searchMatchContext(for: $0.id) != nil })
 
         let loadMore = Task { await viewModel.loadMore() }
-        try? await Task.sleep(nanoseconds: 10_000_000)
+        await waitForCondition(timeout: 1.0, pollInterval: 0.005, { paging.entered == 1 })
 
-        viewModel.searchQuery = ""
-        viewModel.search()
-
+        search(viewModel, "")
+        await waitForCondition(timeout: 2.0, pollInterval: 0.01, {
+            viewModel.items.first?.plainText == "recent" && !viewModel.isLoading
+        })
+        paging.open()
         _ = await loadMore.result
-        await waitForCondition(timeout: 2.0, pollInterval: 0.01, { viewModel.items.count == 1 })
 
-        XCTAssertEqual(viewModel.items.count, 1)
+        let firstPage = try await stack.client.fetchHistoryPage(limit: HistoryViewModel.initialPageSize, after: nil)
+        XCTAssertEqual(viewModel.items.map(\.id), firstPage.items.map(\.id), "The late page is not appended")
         XCTAssertEqual(viewModel.items.first?.plainText, "recent")
         XCTAssertTrue(viewModel.searchMatchContexts.isEmpty)
     }
 
-    func testCancelledLoadMoreCannotClearLoadingOwnedByNewSearch() async {
-        let service = ControlledClipboardService()
-        defer { service.releaseAllRequests() }
-
-        let alphaFirst = makeItem(text: "alpha first")
-        let alphaMore = makeItem(text: "alpha more")
-        let betaResult = makeItem(text: "beta result")
-        service.setPage(
-            query: "alpha",
-            offset: 0,
-            items: [alphaFirst],
-            total: 2,
-            hasMore: true
-        )
-        service.setPage(
-            query: "alpha",
-            offset: 1,
-            items: [alphaMore],
-            total: 2,
-            hasMore: false
-        )
-        service.setPage(
-            query: "beta",
-            offset: 0,
-            items: [betaResult],
-            total: 1,
-            hasMore: false
-        )
-
-        let settings = SettingsViewModel(service: service)
-        let viewModel = HistoryViewModel(service: service, settingsViewModel: settings)
-        viewModel.configureTiming(.tests)
-        viewModel.searchMode = .exact
-        viewModel.searchQuery = "alpha"
-        viewModel.search()
-        await waitForCondition(timeout: 1.0, pollInterval: 0.005) {
-            viewModel.items.map(\.id) == [alphaFirst.id] && !viewModel.isLoading
+    func testCancelledLoadMoreCannotClearLoadingOwnedByNewSearch() async throws {
+        let (stack, viewModel) = try await makeViewModel { stack in
+            try await stack.insertItems(HistoryViewModel.initialPageSize + 1, prefix: "alpha")
+            try await stack.insert("beta result")
+        }
+        let alphaMore = Gate()
+        let beta = Gate()
+        stack.client.onSearch = { request, proceed in
+            if request.query == "alpha", request.offset > 0 { await alphaMore.wait() }
+            if request.query == "beta" { await beta.wait() }
+            return try await proceed()
+        }
+        defer {
+            alphaMore.open()
+            beta.open()
         }
 
-        service.blockRequest(query: "alpha", offset: 1)
+        search(viewModel, "alpha")
+        await waitForCondition(timeout: 2.0, pollInterval: 0.005) {
+            viewModel.loadedCount == HistoryViewModel.initialPageSize && !viewModel.isLoading
+        }
+        let alphaFirstPage = viewModel.items.map(\.id)
+
         let pagingTask = Task { await viewModel.loadMore() }
         await waitForCondition(timeout: 1.0, pollInterval: 0.005) {
-            service.hasStartedRequest(query: "alpha", offset: 1) && viewModel.isLoading
+            alphaMore.entered == 1 && viewModel.isLoading
         }
 
-        service.blockRequest(query: "beta", offset: 0)
-        viewModel.searchQuery = "beta"
-        viewModel.search()
+        search(viewModel, "beta")
         await waitForCondition(timeout: 1.0, pollInterval: 0.005) {
-            service.hasStartedRequest(query: "beta", offset: 0) && viewModel.isLoading
+            beta.entered == 1 && viewModel.isLoading
         }
 
-        service.releaseRequest(query: "alpha", offset: 1)
+        alphaMore.open()
         await pagingTask.value
 
-        XCTAssertTrue(viewModel.isLoading, "The delayed beta search still owns the loading state")
-        XCTAssertEqual(viewModel.items.map(\.id), [alphaFirst.id], "The alpha projection stays until beta lands")
-        XCTAssertEqual(viewModel.searchMatchContexts.count, 1)
+        XCTAssertTrue(viewModel.isLoading, "The held beta search still owns the loading state")
+        XCTAssertEqual(viewModel.items.map(\.id), alphaFirstPage, "The alpha projection stays until beta lands")
+        XCTAssertEqual(viewModel.searchMatchContexts.count, HistoryViewModel.initialPageSize)
 
-        service.releaseRequest(query: "beta", offset: 0)
-        await waitForCondition(timeout: 1.0, pollInterval: 0.005) {
-            viewModel.items.map(\.id) == [betaResult.id] && !viewModel.isLoading
+        beta.open()
+        await waitForCondition(timeout: 2.0, pollInterval: 0.005) {
+            viewModel.items.map(\.plainText) == ["beta result"] && !viewModel.isLoading
         }
 
-        XCTAssertEqual(viewModel.items.map(\.id), [betaResult.id])
-        XCTAssertNotNil(viewModel.searchMatchContext(for: betaResult.id))
-        XCTAssertFalse(viewModel.items.contains { $0.id == alphaMore.id })
+        XCTAssertEqual(viewModel.items.map(\.plainText), ["beta result"])
+        XCTAssertNotNil(viewModel.searchMatchContext(for: try XCTUnwrap(viewModel.items.first).id))
     }
 
-    func testExactRecentOnlyPagingDoesNotTriggerFullRefine() async {
-        let service = RecentOnlyClipboardService()
-        let settings = SettingsViewModel(service: service)
-        let viewModel = HistoryViewModel(service: service, settingsViewModel: settings)
-        viewModel.configureTiming(.tests)
-
-        viewModel.searchMode = .exact
-        viewModel.searchQuery = "ab"
-        viewModel.search()
-
-        await waitForCondition(timeout: 2.0, pollInterval: 0.01, {
-            viewModel.loadedCount == 2 && viewModel.canLoadMore && !viewModel.isLoading
-        })
-        await viewModel.loadMore()
-
-        XCTAssertEqual(service.recordedSearchRequests.count, 2)
-        XCTAssertFalse(service.recordedSearchRequests[1].forceFullFuzzy)
-        XCTAssertEqual(service.recordedSearchRequests[1].offset, 2)
-        XCTAssertEqual(service.recordedSearchRequests[1].limit, HistoryViewModel.loadMorePageSize)
-        XCTAssertEqual(viewModel.searchCoverage, .recentOnly(limit: 2000))
-    }
-
-    func testRegexRecentOnlyPagingDoesNotTriggerFullRefine() async {
-        let service = RecentOnlyClipboardService()
-        let settings = SettingsViewModel(service: service)
-        let viewModel = HistoryViewModel(service: service, settingsViewModel: settings)
-        viewModel.configureTiming(.tests)
-
-        viewModel.searchMode = .regex
-        viewModel.searchQuery = "item\\\\d+"
-        viewModel.search()
-
-        await waitForCondition(timeout: 2.0, pollInterval: 0.01, {
-            viewModel.loadedCount == 2 && viewModel.canLoadMore && !viewModel.isLoading
-        })
-        await viewModel.loadMore()
-
-        XCTAssertEqual(service.recordedSearchRequests.count, 2)
-        XCTAssertFalse(service.recordedSearchRequests[1].forceFullFuzzy)
-        XCTAssertEqual(service.recordedSearchRequests[1].offset, 2)
-        XCTAssertEqual(service.recordedSearchRequests[1].limit, HistoryViewModel.loadMorePageSize)
-        XCTAssertEqual(viewModel.searchCoverage, .recentOnly(limit: 2000))
-    }
-
-    func testReplacingQueryClearsProjectionAndRejectsDelayedOldEvidence() async {
-        let service = LifecycleClipboardService()
-        service.delayedQueries = ["alpha"]
-        let settings = SettingsViewModel(service: service)
-        let viewModel = HistoryViewModel(service: service, settingsViewModel: settings)
-        viewModel.configureTiming(.tests)
-        viewModel.searchMode = .exact
-
-        viewModel.searchQuery = "alpha"
-        viewModel.search()
-        await waitForCondition(timeout: 1.0, pollInterval: 0.005) {
-            service.recordedSearchRequests.contains { $0.query == "alpha" }
+    func testReplacingQueryClearsProjectionAndRejectsDelayedOldEvidence() async throws {
+        let (stack, viewModel) = try await makeViewModel { stack in
+            try await stack.insert("alpha result")
+            try await stack.insert("beta result")
+        }
+        let alpha = Gate()
+        var finishedAlpha = 0
+        stack.client.onSearch = { request, proceed in
+            guard request.query == "alpha" else { return try await proceed() }
+            defer { finishedAlpha += 1 }
+            await alpha.wait()
+            return try await proceed()
         }
 
-        viewModel.searchQuery = "beta"
-        viewModel.search()
+        search(viewModel, "alpha")
+        await waitForCondition(timeout: 1.0, pollInterval: 0.005) { alpha.entered == 1 }
+
+        search(viewModel, "beta")
         XCTAssertTrue(viewModel.items.isEmpty, "Nothing had landed for alpha yet, so nothing is retained")
         XCTAssertTrue(viewModel.searchMatchContexts.isEmpty)
 
-        await waitForCondition(timeout: 1.0, pollInterval: 0.005) {
-            viewModel.items.first?.plainText.contains("beta") == true && !viewModel.isLoading
+        await waitForCondition(timeout: 2.0, pollInterval: 0.005) {
+            viewModel.items.first?.plainText == "beta result" && !viewModel.isLoading
         }
-        try? await Task.sleep(nanoseconds: 220_000_000)
+        alpha.open()
+        await waitForCondition(timeout: 2.0, pollInterval: 0.005) { finishedAlpha == 1 }
+        await Task.yield()
 
-        XCTAssertEqual(viewModel.items.count, 1)
-        XCTAssertTrue(viewModel.items[0].plainText.contains("beta"))
+        XCTAssertEqual(viewModel.items.map(\.plainText), ["beta result"])
         XCTAssertEqual(viewModel.searchMatchContext(for: viewModel.items[0].id)?.mode, .exact)
     }
 
-    func testFailedSearchKeepsPreviousRowsAndReportsFailureInsteadOfNoResults() async {
-        let service = LifecycleClipboardService()
-        service.failingQueries = ["bar"]
-        let settings = SettingsViewModel(service: service)
-        let viewModel = HistoryViewModel(service: service, settingsViewModel: settings)
-        viewModel.configureTiming(.tests)
+    /// A slower, older query that finishes last does not replace the newer query's result, and
+    /// queries typed before any search started coalesce into the latest one.
+    func testSearchVersionPreventsStaleResults() async throws {
+        let (stack, viewModel) = try await makeViewModel { stack in
+            try await stack.insertItems(200, prefix: "Test item")
+        }
+        let slow = Gate()
+        var finished: [String] = []
+        stack.client.onSearch = { request, proceed in
+            defer { finished.append(request.query) }
+            if request.query == "1" { await slow.wait() }
+            return try await proceed()
+        }
+        viewModel.searchMode = .exact
+        for query in ["T", "Te", "Test item 2"] {
+            viewModel.searchQuery = query
+            viewModel.search()
+        }
+        await assertEventually(timeout: 2.0, pollInterval: 0.01, {
+            finished == ["Test item 2"] && !viewModel.isLoading
+        }, message: "Unstarted queries should coalesce into the latest input")
+        XCTAssertEqual(Set(viewModel.items.map(\.plainText)), Set(["Test item 2"] + (20...29).map { "Test item \($0)" }))
 
-        viewModel.searchMode = .regex
-        viewModel.searchQuery = "foo"
-        viewModel.search()
-        await waitForCondition(timeout: 1.0, pollInterval: 0.005) {
+        search(viewModel, "1")
+        await assertEventually(timeout: 2.0, pollInterval: 0.01, {
+            slow.entered == 1
+        }, message: "The slow search starts before the newer search supersedes it")
+
+        search(viewModel, "2")
+        await assertEventually(timeout: 2.0, pollInterval: 0.01, {
+            finished.last == "2" && !viewModel.isLoading && !viewModel.items.isEmpty
+        }, message: "The newer search completes first")
+        let newer = viewModel.items.map(\.id)
+        XCTAssertTrue(viewModel.items.allSatisfy { $0.plainText.contains("2") })
+        XCTAssertEqual(newer.count, 38, "Every number below 200 with the digit 2")
+
+        slow.open()
+        await assertEventually(timeout: 2.0, pollInterval: 0.01, {
+            finished.contains("1")
+        }, message: "The slow search eventually completes")
+        await Task.yield()
+        XCTAssertEqual(viewModel.items.map(\.id), newer)
+    }
+
+    /// An older plain load does not replace a later search's result.
+    func testLoadDoesNotOverwriteNewerSearchResults() async throws {
+        let (stack, viewModel) = try await makeViewModel { stack in
+            try await stack.insertItems(200, prefix: "Test item")
+        }
+        let load = Gate()
+        stack.client.onFetchHistoryPage = { _, proceed in
+            let page = try await proceed()
+            await load.wait()
+            return page
+        }
+
+        let loadTask = Task { await viewModel.load() }
+        await assertEventually(timeout: 1.0, pollInterval: 0.01, {
+            load.entered == 1
+        }, message: "The plain load must start before the newer query")
+
+        search(viewModel, "199")
+        await assertEventually(timeout: 2.0, pollInterval: 0.01, {
+            viewModel.items.map(\.plainText) == ["Test item 199"] && !viewModel.isLoading
+        }, message: "Newer search should complete before the held load returns")
+
+        load.open()
+        await loadTask.value
+
+        XCTAssertEqual(viewModel.items.map(\.plainText), ["Test item 199"])
+        XCTAssertEqual(viewModel.totalCount, 1)
+        XCTAssertFalse(viewModel.canLoadMore)
+        XCTAssertFalse(viewModel.isLoading)
+    }
+
+    // MARK: - Paging
+
+    func testExactRecentOnlyPagingDoesNotTriggerFullRefine() async throws {
+        try await assertRecentOnlyPagingStaysRecentOnly(mode: .exact, query: "ab")
+    }
+
+    func testRegexRecentOnlyPagingDoesNotTriggerFullRefine() async throws {
+        try await assertRecentOnlyPagingStaysRecentOnly(mode: .regex, query: "ab \\d+")
+    }
+
+    /// Short Exact and Regex queries scan only the recent rows; paging them asks for the next
+    /// recent-only page instead of a full-history refine.
+    private func assertRecentOnlyPagingStaysRecentOnly(mode: SearchMode, query: String) async throws {
+        let (stack, viewModel) = try await makeViewModel { stack in
+            try await stack.insertItems(HistoryViewModel.initialPageSize + 10, prefix: "ab")
+        }
+        search(viewModel, query, mode: mode)
+        await waitForCondition(timeout: 2.0, pollInterval: 0.01, {
+            viewModel.loadedCount == HistoryViewModel.initialPageSize && viewModel.canLoadMore && !viewModel.isLoading
+        })
+        await viewModel.loadMore()
+
+        let requests = stack.client.searchRequests
+        XCTAssertEqual(requests.count, 2, "\(mode)")
+        XCTAssertFalse(requests[1].forceFullFuzzy)
+        XCTAssertEqual(requests[1].offset, HistoryViewModel.initialPageSize)
+        XCTAssertEqual(requests[1].limit, HistoryViewModel.loadMorePageSize)
+        XCTAssertEqual(viewModel.searchCoverage, .recentOnly(limit: 2000))
+        XCTAssertEqual(viewModel.loadedCount, HistoryViewModel.initialPageSize + 10)
+    }
+
+    func testSuccessfulLoadMorePreservesExistingEvidenceAndAddsCompleteNewEvidence() async throws {
+        let (stack, viewModel) = try await makeViewModel { stack in
+            try await stack.insertItems(HistoryViewModel.initialPageSize + 2, prefix: "needle")
+        }
+        search(viewModel, "needle")
+        await waitForCondition(timeout: 2.0, pollInterval: 0.005) {
+            viewModel.loadedCount == HistoryViewModel.initialPageSize
+                && viewModel.searchMatchContexts.count == HistoryViewModel.initialPageSize
+                && !viewModel.isLoading
+        }
+        let firstPage = viewModel.items.map(\.id)
+        let firstContext = try XCTUnwrap(viewModel.searchMatchContext(for: firstPage[0]))
+        let secondContext = try XCTUnwrap(viewModel.searchMatchContext(for: firstPage[1]))
+
+        await viewModel.loadMore()
+
+        XCTAssertEqual(Array(viewModel.items.map(\.id).prefix(firstPage.count)), firstPage)
+        XCTAssertEqual(viewModel.items.count, HistoryViewModel.initialPageSize + 2)
+        XCTAssertEqual(viewModel.searchMatchContexts.count, HistoryViewModel.initialPageSize + 2)
+        XCTAssertEqual(viewModel.searchMatchContext(for: firstPage[0]), firstContext)
+        XCTAssertEqual(viewModel.searchMatchContext(for: firstPage[1]), secondContext)
+        XCTAssertTrue(viewModel.items.allSatisfy { viewModel.searchMatchContext(for: $0.id) != nil })
+        XCTAssertFalse(viewModel.canLoadMore)
+        XCTAssertEqual(stack.client.searchRequests.last?.offset, HistoryViewModel.initialPageSize)
+    }
+
+    // MARK: - Failures and settings
+
+    func testFailedSearchKeepsPreviousRowsAndReportsFailureInsteadOfNoResults() async throws {
+        let (stack, viewModel) = try await makeViewModel { stack in
+            try await stack.insert("foo row")
+            try await stack.insert("bar row")
+        }
+        stack.client.onSearch = { request, proceed in
+            if request.query == "bar" { throw InterceptingClipboardService.InjectedFailure() }
+            return try await proceed()
+        }
+
+        search(viewModel, "foo", mode: .regex)
+        await waitForCondition(timeout: 2.0, pollInterval: 0.005) {
             viewModel.items.count == 1 && !viewModel.isLoading
         }
         let previousRow = viewModel.items[0].id
 
-        viewModel.searchQuery = "bar"
-        viewModel.search()
-        await waitForCondition(timeout: 1.0, pollInterval: 0.005) {
-            service.recordedSearchRequests.last?.query == "bar" && !viewModel.isLoading
+        search(viewModel, "bar", mode: .regex)
+        await waitForCondition(timeout: 2.0, pollInterval: 0.005) {
+            stack.client.searchRequests.last?.query == "bar" && !viewModel.isLoading
         }
 
         XCTAssertEqual(viewModel.items.map(\.id), [previousRow])
@@ -731,125 +305,84 @@ final class SearchStateMachineTests: XCTestCase {
         XCTAssertNotNil(viewModel.fetchFailureMessage)
         XCTAssertEqual(viewModel.searchCoverage, .incomplete)
 
-        service.failingQueries = []
+        stack.client.onSearch = nil
         viewModel.search()
         XCTAssertNil(viewModel.fetchFailureMessage, "A retry clears the failure as soon as it starts")
-        await waitForCondition(timeout: 1.0, pollInterval: 0.005) {
-            viewModel.items.first?.plainText.contains("bar") == true && !viewModel.isLoading
+        await waitForCondition(timeout: 2.0, pollInterval: 0.005) {
+            viewModel.items.first?.plainText == "bar row" && !viewModel.isLoading
         }
         XCTAssertNil(viewModel.fetchFailureMessage)
     }
 
-    func testPersistedModeChangeWithActiveQueryStartsFreshSearch() async {
-        let service = LifecycleClipboardService()
-        let settingsViewModel = SettingsViewModel(service: service)
-        let viewModel = HistoryViewModel(service: service, settingsViewModel: settingsViewModel)
-        viewModel.configureTiming(.tests)
+    func testPersistedModeChangeWithActiveQueryStartsFreshSearch() async throws {
+        let (stack, viewModel) = try await makeViewModel { stack in
+            try await stack.insert("needle row")
+        }
 
         viewModel.searchQuery = "needle"
         viewModel.search()
-        await waitForCondition(timeout: 1.0, pollInterval: 0.005) {
+        await waitForCondition(timeout: 2.0, pollInterval: 0.005) {
             viewModel.items.count == 1 && !viewModel.isLoading
         }
-        XCTAssertEqual(service.recordedSearchRequests.last?.mode, .fuzzyPlus)
+        XCTAssertEqual(stack.client.searchRequests.last?.mode, .fuzzyPlus)
 
         var updatedSettings = SettingsDTO.default
         updatedSettings.defaultSearchMode = .exact
         viewModel.applySettings(updatedSettings)
         XCTAssertEqual(viewModel.items.count, 1, "The previous projection stays until the fresh search lands")
         XCTAssertEqual(viewModel.searchMatchContexts.count, 1)
-        await waitForCondition(timeout: 1.0, pollInterval: 0.005) {
-            service.recordedSearchRequests.last?.mode == .exact && !viewModel.isLoading
+        await waitForCondition(timeout: 2.0, pollInterval: 0.005) {
+            stack.client.searchRequests.last?.mode == .exact && !viewModel.isLoading
         }
 
-        XCTAssertEqual(
-            viewModel.items.first.flatMap { viewModel.searchMatchContext(for: $0.id)?.mode },
-            .exact
-        )
+        XCTAssertEqual(viewModel.items.first.flatMap { viewModel.searchMatchContext(for: $0.id)?.mode }, .exact)
     }
 
+    // MARK: - Committed changes during a query
+
+    /// A copy records a use: the row moves in time but keeps its evidence, without a new search.
     func testMetadataOnlyItemUpdateKeepsSearchOrderAndEvidenceWithoutRequery() async throws {
-        let service = LifecycleClipboardService()
-        let settings = SettingsViewModel(service: service)
-        let viewModel = HistoryViewModel(service: service, settingsViewModel: settings)
-        viewModel.configureTiming(.tests)
-        viewModel.searchMode = .exact
-        viewModel.searchQuery = "needle"
-        viewModel.search()
-        await waitForCondition(timeout: 1.0, pollInterval: 0.005) {
+        let (stack, viewModel) = try await makeViewModel { stack in
+            try await stack.insert("needle row", lastUsedAt: Date().addingTimeInterval(-60))
+        }
+        search(viewModel, "needle")
+        await waitForCondition(timeout: 2.0, pollInterval: 0.005) {
             viewModel.items.count == 1 && !viewModel.isLoading
         }
 
         let original = try XCTUnwrap(viewModel.items.first)
         let originalContext = try XCTUnwrap(viewModel.searchMatchContext(for: original.id))
-        let requestCount = service.recordedSearchRequests.count
-        let updated = ClipboardItemDTO(
-            id: original.id,
-            type: original.type,
-            contentHash: original.contentHash,
-            plainText: original.plainText,
-            note: original.note,
-            appBundleID: original.appBundleID,
-            createdAt: original.createdAt,
-            lastUsedAt: original.lastUsedAt.addingTimeInterval(10),
-            isPinned: original.isPinned,
-            sizeBytes: original.sizeBytes,
-            fileSizeBytes: original.fileSizeBytes,
-            thumbnailPath: original.thumbnailPath,
-            storageRef: original.storageRef,
-            useCount: original.useCount
-        )
+        let requestCount = stack.client.searchRequests.count
 
-        await viewModel.handleEvent(.history(CommittedHistoryChange(mutationSeq: 1, totalCount: 1, change: .itemsChanged([updated], kind: .usage))))
+        try await stack.client.copyToClipboard(itemID: original.id)
+        await viewModel.handleEvent(try await stack.nextHistoryEvent())
 
-        XCTAssertEqual(service.recordedSearchRequests.count, requestCount)
+        XCTAssertEqual(stack.client.searchRequests.count, requestCount)
         XCTAssertEqual(viewModel.items.map(\.id), [original.id])
-        XCTAssertEqual(viewModel.items.first?.lastUsedAt, updated.lastUsedAt)
+        XCTAssertGreaterThan(try XCTUnwrap(viewModel.items.first).lastUsedAt, original.lastUsedAt)
+        XCTAssertEqual(viewModel.items.first?.useCount, original.useCount + 1)
         XCTAssertEqual(viewModel.searchMatchContext(for: original.id), originalContext)
     }
 
+    /// A note edit is a content change: the active query runs again, so the evidence follows the
+    /// new note and the row leaves once the note no longer matches.
     func testContentUpdateReplacesThenRemovesEvidenceForActiveQuery() async throws {
-        let service = ControlledClipboardService()
-        let itemID = UUID()
-        let original = makeItem(
-            id: itemID,
-            text: "document body",
-            note: "needle old note"
-        )
-        service.setPage(
-            query: "needle",
-            offset: 0,
-            items: [original],
-            total: 1,
-            hasMore: false
-        )
-
-        let settings = SettingsViewModel(service: service)
-        let viewModel = HistoryViewModel(service: service, settingsViewModel: settings)
-        viewModel.configureTiming(.tests)
-        viewModel.searchMode = .exact
-        viewModel.searchQuery = "needle"
-        viewModel.search()
-        await waitForCondition(timeout: 1.0, pollInterval: 0.005) {
-            viewModel.items.map(\.id) == [itemID] && !viewModel.isLoading
+        let (stack, viewModel) = try await makeViewModel { stack in
+            try await stack.insert("document body", note: "needle old note")
         }
-
+        search(viewModel, "needle")
+        await waitForCondition(timeout: 2.0, pollInterval: 0.005) {
+            viewModel.items.count == 1 && !viewModel.isLoading
+        }
+        let itemID = try XCTUnwrap(viewModel.items.first).id
         let originalContext = try XCTUnwrap(viewModel.searchMatchContext(for: itemID))
-        let updated = replacingNote(in: original, with: "needle replacement note")
-        service.setPage(
-            query: "needle",
-            offset: 0,
-            items: [updated],
-            total: 1,
-            hasMore: false
-        )
-        let requestCount = service.recordedSearchRequests.count
+        let requestCount = stack.client.searchRequests.count
 
-        service.mutationSeq = 1
-        await viewModel.handleEvent(.history(CommittedHistoryChange(mutationSeq: 1, totalCount: 1, change: .itemsChanged([updated], kind: .content))))
-        await waitForCondition(timeout: 1.0, pollInterval: 0.005) {
-            service.recordedSearchRequests.count == requestCount + 1
-                && viewModel.items.first?.note == updated.note
+        try await stack.client.updateNote(itemID: itemID, note: "needle replacement note")
+        await viewModel.handleEvent(try await stack.nextHistoryEvent())
+        await waitForCondition(timeout: 2.0, pollInterval: 0.005) {
+            stack.client.searchRequests.count == requestCount + 1
+                && viewModel.items.first?.note == "needle replacement note"
                 && !viewModel.isLoading
         }
 
@@ -859,75 +392,14 @@ final class SearchStateMachineTests: XCTestCase {
             fragment.source == .note && fragment.text.contains("replacement")
         })
 
-        let noLongerMatching = replacingNote(in: updated, with: "no longer matching")
-        service.setPage(
-            query: "needle",
-            offset: 0,
-            items: [],
-            total: 0,
-            hasMore: false
-        )
-        service.mutationSeq = 2
-        await viewModel.handleEvent(.history(CommittedHistoryChange(mutationSeq: 2, totalCount: 1, change: .itemsChanged([noLongerMatching], kind: .content))))
-        await waitForCondition(timeout: 1.0, pollInterval: 0.005) {
-            service.recordedSearchRequests.count == requestCount + 2 && !viewModel.isLoading
+        try await stack.client.updateNote(itemID: itemID, note: "no longer matching")
+        await viewModel.handleEvent(try await stack.nextHistoryEvent())
+        await waitForCondition(timeout: 2.0, pollInterval: 0.005) {
+            stack.client.searchRequests.count == requestCount + 2 && !viewModel.isLoading
         }
 
         XCTAssertTrue(viewModel.items.isEmpty)
         XCTAssertNil(viewModel.searchMatchContext(for: itemID))
         XCTAssertTrue(viewModel.searchMatchContexts.isEmpty)
-    }
-
-    func testSuccessfulLoadMorePreservesExistingEvidenceAndAddsCompleteNewEvidence() async throws {
-        let service = ControlledClipboardService()
-        let first = makeItem(text: "needle first page one")
-        let second = makeItem(text: "needle first page two")
-        let third = makeItem(text: "needle later page three")
-        let fourth = makeItem(text: "needle later page four")
-        service.setPage(
-            query: "needle",
-            offset: 0,
-            items: [first, second],
-            total: 4,
-            hasMore: true
-        )
-        service.setPage(
-            query: "needle",
-            offset: 2,
-            items: [third, fourth],
-            total: 4,
-            hasMore: false
-        )
-
-        let settings = SettingsViewModel(service: service)
-        let viewModel = HistoryViewModel(service: service, settingsViewModel: settings)
-        viewModel.configureTiming(.tests)
-        viewModel.searchMode = .exact
-        viewModel.searchQuery = "needle"
-        viewModel.search()
-        await waitForCondition(timeout: 1.0, pollInterval: 0.005) {
-            viewModel.items.map(\.id) == [first.id, second.id]
-                && viewModel.searchMatchContexts.count == 2
-                && !viewModel.isLoading
-        }
-
-        let firstContext = try XCTUnwrap(viewModel.searchMatchContext(for: first.id))
-        let secondContext = try XCTUnwrap(viewModel.searchMatchContext(for: second.id))
-        await viewModel.loadMore()
-
-        XCTAssertEqual(
-            viewModel.items.map(\.id),
-            [first.id, second.id, third.id, fourth.id]
-        )
-        XCTAssertEqual(viewModel.searchMatchContexts.count, 4)
-        XCTAssertEqual(viewModel.searchMatchContext(for: first.id), firstContext)
-        XCTAssertEqual(viewModel.searchMatchContext(for: second.id), secondContext)
-        XCTAssertTrue(viewModel.items.allSatisfy { item in
-            viewModel.searchMatchContext(for: item.id) != nil
-        })
-        XCTAssertNotNil(viewModel.searchMatchContext(for: third.id))
-        XCTAssertNotNil(viewModel.searchMatchContext(for: fourth.id))
-        XCTAssertFalse(viewModel.canLoadMore)
-        XCTAssertEqual(service.recordedSearchRequests.last?.offset, 2)
     }
 }

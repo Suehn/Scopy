@@ -1,0 +1,61 @@
+#!/usr/bin/env python3
+"""Unit tests for scripts/lint/structure.py."""
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lint"))
+import structure
+
+
+class StructureLintTests(unittest.TestCase):
+    def test_detects_privacy_log_and_fortesting_outside_debug(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "Scopy").mkdir()
+            (root / "ScopyUISupport").mkdir()
+            (root / "Scopy/Sample.swift").write_text(
+                'import Foundation\n'
+                'func bad(_ error: Error) {\n'
+                '    ScopyLog.ui.error("Fail: \\(error.localizedDescription, privacy: .public)")\n'
+                '    print("leak")\n'
+                '}\n'
+                'func leakedForTesting() {}\n'
+                '#if DEBUG\n'
+                'func okForTesting() {}\n'
+                '#endif\n'
+            )
+            privacy = structure.check_privacy_logs(root)
+            self.assertEqual(len(privacy), 2)
+            ft = structure.check_fortesting_outside_debug(root)
+            self.assertEqual(len(ft), 1)
+            self.assertIn("leakedForTesting", ft[0]["detail"])
+
+    def test_detects_zero_assertion_test(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "ScopyTests").mkdir()
+            (root / "ScopyTests/SampleTests.swift").write_text(
+                'import XCTest\n'
+                'final class SampleTests: XCTestCase {\n'
+                '    func testNoAssertions() {\n'
+                '        let x = 1 + 1\n'
+                '        _ = x\n'
+                '    }\n'
+                '    func testWithAssertion() {\n'
+                '        XCTAssertEqual(1 + 1, 2)\n'
+                '    }\n'
+                '}\n'
+            )
+            findings = structure.check_zero_assertion_tests(root)
+            self.assertEqual(len(findings), 1)
+            self.assertIn("testNoAssertions", findings[0]["detail"])
+
+    def test_module_partition_passes_on_repo(self):
+        findings = structure.check_module_partition(structure.ROOT)
+        self.assertEqual(findings, [])
+
+
+if __name__ == "__main__":
+    unittest.main()

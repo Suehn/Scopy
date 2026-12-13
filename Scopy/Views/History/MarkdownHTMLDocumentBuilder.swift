@@ -66,7 +66,7 @@ enum MarkdownHTMLDocumentBuilder {
     }
 
     /// The policy object embedded next to the source. `render.js#normalizePolicy` reads exactly
-    /// these keys; `MarkdownRenderingCorpusContractTests` pins its bytes in the rendered document against the
+    /// these keys; `MarkdownRenderingTests` pins its bytes in the rendered document against the
     /// shared fixture `Tools/MarkdownRenderer/test/fixtures/policy-contract.json`.
     private static func policyPayload(context: MarkdownRenderContext) -> RenderPolicyPayload {
         RenderPolicyPayload(

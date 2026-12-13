@@ -151,8 +151,8 @@ def prepare(args):
         inputs = ["Scopy", "ScopyUISupport", "Tools/ScopyBench", "Package.swift", "project.yml"]
         if command("git", "status", "--porcelain", "--untracked-files=all", "--", *inputs, cwd=checkout):
             raise RuntimeError("Commit production inputs before measuring")
-        if name == "A" and command("git", "diff", "--name-only", "v0.85.0", "HEAD", "--", *inputs, cwd=checkout):
-            raise RuntimeError("Baseline production inputs differ from v0.85.0")
+        if name == "A" and args.baseline_ref and command("git", "diff", "--name-only", args.baseline_ref, "HEAD", "--", *inputs, cwd=checkout):
+            raise RuntimeError(f"Baseline production inputs differ from {args.baseline_ref}")
         pinned = output / "bin" / name / "ScopyBench"
         pinned.parent.mkdir(parents=True)
         shutil.copy2(binary, pinned)
@@ -163,7 +163,7 @@ def prepare(args):
         if not build_log.is_file():
             raise RuntimeError("Provide each Release build log; a binary path alone cannot establish its build mode")
         shutil.copy2(build_log, output / "bin" / name / "build.log")
-    plan = {"schema_version": 1, "reference": "v0.85.0", "created_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    plan = {"schema_version": 1, "reference": args.baseline_ref or "HEAD", "created_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "snapshot": str(copied), "snapshot_sha256": snapshot_sha, "snapshot_stats": stats,
             "variants": variants, "schedule": schedule(args.aa_pairs, args.abba_groups),
             "workloads": {name: {**WORKLOADS[name], "metrics": workload_metrics(name)} for name in args.workload},
@@ -248,6 +248,7 @@ def main():
     parser.add_argument("--aa-pairs", type=int, default=3)
     parser.add_argument("--abba-groups", type=int, default=3)
     parser.add_argument("--workload", action="append", choices=WORKLOADS)
+    parser.add_argument("--baseline-ref", default="v0.86.0", help="Git ref baseline checkout must match (empty to skip)")
     parser.add_argument("--prepare-only", action="store_true", help="Freeze offline inputs without starting a benchmark")
     args = parser.parse_args()
     if args.run_plan:

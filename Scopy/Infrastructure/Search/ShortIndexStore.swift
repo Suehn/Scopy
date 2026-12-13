@@ -16,8 +16,12 @@ final class ShortIndexStore {
     private static let tombstoneMinCountForRebuild = 256
 
     private let dbPath: String
+    /// Lets an older disk cache load and catch up instead of rebuilding.
+    private let commitJournal: StorageCommitJournal?
     /// Smaller corpora scan SQL instead of keeping the index, unless a caller forces a build.
     private let minimumItemCount: Int
+    /// The latest deletion the disk cache must not predate; see `FullIndexStore`.
+    private var deletionBarrier: Int64 = 0
 
     private(set) var index: ShortQueryIndex?
     private(set) var mutationSeq: Int64?
@@ -29,8 +33,9 @@ final class ShortIndexStore {
     private(set) var lastSnapshotSource: ShortQueryIndexSnapshotSource?
 #endif
 
-    init(dbPath: String, minimumItemCount: Int) {
+    init(dbPath: String, commitJournal: StorageCommitJournal?, minimumItemCount: Int) {
         self.dbPath = dbPath
+        self.commitJournal = commitJournal
         self.minimumItemCount = minimumItemCount
     }
 
@@ -51,9 +56,9 @@ final class ShortIndexStore {
 
         buildGeneration &+= 1
         let generation = buildGeneration
-        let task = Task.detached(priority: .utility) { [dbPath] in
+        let task = Task.detached(priority: .utility) { [dbPath, commitJournal] in
             let loadStart = ProcessInfo.processInfo.systemUptime
-            let cached = SearchIndexDiskCache.loadShortSnapshot(dbPath: dbPath)
+            let cached = SearchIndexDiskCache.loadShortSnapshot(dbPath: dbPath, journal: commitJournal)
             let loadMs = (ProcessInfo.processInfo.systemUptime - loadStart) * 1000
             ScopyLog.search.info("Short index disk cache load \(cached == nil ? "miss" : "hit", privacy: .public) in \(loadMs, format: .fixed(precision: 0), privacy: .public) ms")
             let snapshot = cached ?? SearchReadStore.loadShortQueryIndex(dbPath: dbPath, reserveSlots: estimatedCount)
@@ -159,7 +164,7 @@ final class ShortIndexStore {
     /// Writes the index to the disk cache stamped with `mutationSeq` unless a write is running.
     /// `finish` runs on the engine actor.
     func startPersistIfNeeded(finish: @escaping @Sendable () async -> Void) {
-        guard persistTask == nil, let index, let mutationSeq else { return }
+        guard persistTask == nil, let index, let mutationSeq, mutationSeq >= deletionBarrier else { return }
         guard let request = SearchIndexDiskCache.makeShortPersistRequest(
             index: index,
             dbPath: dbPath,
@@ -177,6 +182,11 @@ final class ShortIndexStore {
 
     func finishPersist() {
         persistTask = nil
+    }
+
+    /// The disk cache was deleted after the deletion committed at `mutationSeq`.
+    func diskCacheDiscarded(deletedThrough mutationSeq: Int64) {
+        deletionBarrier = max(deletionBarrier, mutationSeq)
     }
 
 #if DEBUG

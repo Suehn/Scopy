@@ -56,6 +56,39 @@ final class LinkEnrichmentTests: XCTestCase {
         ], "backslash-escaped ampersands must unescape to match the parsed AST URL")
     }
 
+    func testAssistantGateStaysLinearOnUnclosedBracketRuns() {
+        let unclosedLines = String(repeating: "[unclosed reference label\n", count: 3_000)
+        let unclosedGroups = String(repeating: "([a", count: 26_000)
+        for sample in [unclosedLines, unclosedGroups] {
+            let start = Date()
+            XCTAssertFalse(LinkEnrichmentEligibility.isAssistantContent(sample))
+            XCTAssertLessThan(Date().timeIntervalSince(start), 0.25)
+        }
+    }
+
+    func testCandidateURLsSkipFencedCodeBlocks() {
+        let markdown = """
+        # News
+
+        ```markdown
+        - [Fenced](https://example.com/fenced?utm_source=chatgpt.com)
+        ``` an info string means this line cannot close the fence
+        - [Still fenced](https://example.com/still-fenced)
+        ````
+        - [Real](https://example.com/real?utm_source=chatgpt.com)
+           ~~~~
+        [Tilde fenced](https://example.com/tilde)
+        ~~~
+        [Short closer stays fenced](https://example.com/short)
+        ~~~~
+        [After](https://example.com/after)
+        """
+        XCTAssertEqual(LinkEnrichmentEligibility.candidateURLs(in: markdown), [
+            "https://example.com/real?utm_source=chatgpt.com",
+            "https://example.com/after"
+        ])
+    }
+
     func testPayloadFingerprintIsOrderIndependentAndContentSensitive() {
         let a = LinkEnrichmentPayload(
             version: 1, fetchedAt: Date(timeIntervalSince1970: 0),
@@ -151,6 +184,59 @@ final class LinkEnrichmentTests: XCTestCase {
         XCTAssertTrue(fakeIPAndPublicFetcher.isSafePublicURL("https://mixed.example/article"))
     }
 
+    func testURLValidationRejectsTrailingDotLocalNamesAndTunneledIPv6Answers() {
+        let publicFetcher = makeFetcher { _ in ["93.184.216.34"] }
+        for url in [
+            "http://localhost./secret",
+            "http://LOCALHOST../secret",
+            "http://router.local./admin",
+            "http://printer.localhost./"
+        ] {
+            XCTAssertFalse(publicFetcher.isSafePublicURL(url), url)
+        }
+        XCTAssertTrue(publicFetcher.isSafePublicURL("https://example.com./article"))
+
+        for answer in [
+            "2002:c0a8:0101::1",
+            "2001:0:4136:e378:8000:63bf:3fff:fdd2",
+            "64:ff9b::c0a8:0101",
+            "2001:db8::1",
+            "fe80::1"
+        ] {
+            XCTAssertFalse(makeFetcher { _ in [answer] }.isSafePublicURL("https://tunnel.example/"), answer)
+        }
+        XCTAssertTrue(makeFetcher { _ in ["2606:4700::6810:84e5"] }.isSafePublicURL("https://public.example/"))
+    }
+
+    func testConnectedRemoteAddressMustBePublicUnlessItIsAProxy() {
+        for address in ["127.0.0.1", "10.0.0.8", "192.168.1.20", "::1", "fe80::1%en0", "2002:c0a8:0101::1"] {
+            XCTAssertFalse(LinkEnrichmentFetcher.isAllowedRemoteAddress(address, isProxyConnection: false), address)
+        }
+        XCTAssertTrue(LinkEnrichmentFetcher.isAllowedRemoteAddress("93.184.216.34", isProxyConnection: false))
+        XCTAssertTrue(LinkEnrichmentFetcher.isAllowedRemoteAddress("198.18.0.6", isProxyConnection: false),
+                      "named hosts may resolve to the local Fake-IP range")
+        XCTAssertTrue(LinkEnrichmentFetcher.isAllowedRemoteAddress("127.0.0.1", isProxyConnection: true),
+                      "a local HTTP proxy's address says nothing about the origin")
+        XCTAssertTrue(LinkEnrichmentFetcher.isAllowedRemoteAddress(nil, isProxyConnection: false))
+    }
+
+    func testMetadataParsingStaysLinearOnUnterminatedTags() async {
+        let metaPadding = String(repeating: "<meta ", count: 80_000)
+        let titlePadding = String(repeating: "<title ", count: 70_000)
+        LinkEnrichmentURLProtocolStub.state.configure(.html([
+            "/meta": metaPadding + "<meta content='Linear &#X41;rticle' PROPERTY=\"OG:TITLE\">",
+            "/title": titlePadding + "<title>Plain title</title>"
+        ]))
+        let fetcher = makeFetcher { _ in ["93.184.216.34"] }
+
+        let start = Date()
+        let entries = await fetcher.enrich(urls: ["https://public.example/meta", "https://public.example/title"])
+
+        XCTAssertLessThan(Date().timeIntervalSince(start), 2)
+        XCTAssertEqual(entries["https://public.example/meta"]?.title, "Linear Article")
+        XCTAssertEqual(entries["https://public.example/title"]?.title, "Plain title")
+    }
+
     func testRedirectHookRejectsPrivatelyResolvedTarget() {
         let fetcher = makeFetcher { host in
             host == "private.example" ? ["192.168.1.20"] : ["93.184.216.34"]
@@ -226,6 +312,7 @@ final class LinkEnrichmentTests: XCTestCase {
             "<tag> \"q\" 'a' &#xh; &#; &#2000000000;",
             "malformed or out-of-range references stay literal"
         )
+        XCTAssertEqual(LinkEnrichmentFetcher.decodeEntities("&#X201C;Q&#X201d;"), "\u{201C}Q\u{201D}")
     }
 
     func testCancellingHoverKeepsThePinnedConsumerOnTheSameFetch() async throws {
@@ -342,6 +429,7 @@ private final class LinkEnrichmentURLProtocolStub: URLProtocol, @unchecked Senda
         case oversized(totalChunks: Int, chunkSize: Int)
         case neverCompletes
         case deferredHTML
+        case html([String: String])
     }
 
     final class State: @unchecked Sendable {
@@ -451,6 +539,18 @@ private final class LinkEnrichmentURLProtocolStub: URLProtocol, @unchecked Senda
             return
         }
         switch behavior {
+        case .html(let pages):
+            guard let url = request.url,
+                  let response = HTTPURLResponse(
+                    url: url,
+                    statusCode: pages[url.path] == nil ? 404 : 200,
+                    httpVersion: "HTTP/1.1",
+                    headerFields: ["Content-Type": "text/html"]
+                  )
+            else { return }
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: Data((pages[url.path] ?? "").utf8))
+            client?.urlProtocolDidFinishLoading(self)
         case .oversized(let totalChunks, let chunkSize):
             guard let url = request.url,
                   let response = HTTPURLResponse(

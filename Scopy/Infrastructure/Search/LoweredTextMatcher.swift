@@ -98,12 +98,15 @@ struct LoweredTextMatcher: Sendable {
             if Self.firstIndex(ofAny: hazards, in: text, before: start ?? text.count) != nil { return .undecided }
             guard let start else { return .miss }
             let prefix = UnsafeBufferPointer(rebasing: text[..<start])
-            // The hit must not share a character with its neighbours.
+            // The hit must not share a character with its neighbours. Plain starters break around
+            // each other except CR LF, which is one character.
             guard let offset = Self.loweredUTF16Length(of: prefix),
                   start == 0 || Self.lastScalar(of: prefix).map(UTF8Text.isPlainStarter) == true else { return .undecided }
+            if start > 0, text[start - 1] == 0x0D, text[start] == 0x0A { return .undecided }
             let end = start + (spellings.first { Self.matches($0, in: text, at: start) }?.count ?? 0)
             if end < text.count {
                 guard let (next, _) = Self.decode(text, at: end), UTF8Text.isPlainStarter(next) else { return .undecided }
+                if end > start, text[end - 1] == 0x0D, text[end] == 0x0A { return .undecided }
             }
             return .hit(utf16Offset: offset)
         }

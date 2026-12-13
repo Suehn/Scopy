@@ -51,12 +51,12 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     private var registerHotKeyForTesting: ((UInt32, UInt32) -> Bool)?
     #endif
     /// Sparkle auto-update: checks the appcast daily, reminds the user when a new version
-    /// exists, and installs + relaunches on confirmation. Disabled in UI-test harnesses.
+    /// exists, and installs + relaunches on confirmation. Disabled under `--uitesting`.
     private(set) var updaterController: SPUStandardUpdaterController?
     private var localEventMonitors: [Any] = []
     private var memoryPressureSource: DispatchSourceMemoryPressure?
     private var pendingTerminationAttempt: UUID?
-    /// Quit waits for deletions and a clean backend shutdown, but never longer than this: storage is
+    /// Quit waits for a clean backend shutdown, but never longer than this: storage is
     /// crash-consistent, so a hung shutdown must not keep Scopy (or a logout or update relaunch) alive.
     private static let terminationDeadline: Duration = .seconds(5)
 
@@ -78,9 +78,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         if ScrollPerformanceProfile.isEnabled {
             ScrollPerformanceProfile.shared.prepareForLaunch()
         }
-        let context = resolveLaunchContext()
+        let isUITesting = ProcessInfo.processInfo.arguments.contains("--uitesting")
 
-        if !context.isUITesting {
+        if !isUITesting {
             updaterController = SPUStandardUpdaterController(
                 startingUpdater: true,
                 updaterDelegate: nil,
@@ -88,26 +88,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             )
         }
 
-        #if DEBUG
-        if context.isExportHarness {
-            uiTestWindow = makeExportHarnessWindow()
-            return
-        }
-
-        if context.isHistoryItemHarness {
-            uiTestWindow = makeHistoryItemHarnessWindow()
-            return
-        }
-
-        if context.isListLiveScrollObserverHarness {
-            uiTestWindow = makeListLiveScrollObserverHarnessWindow()
-            return
-        }
-        #endif
-
         let rootView = makeRootView(appState: appState)
 
-        if context.isUITesting {
+        if isUITesting {
             uiTestWindow = makeUITestWindow(rootView: rootView)
         } else {
             panel = makeMainPanel(rootView: rootView)
@@ -115,12 +98,12 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
         _ = statusItem
 
-        configureAppHandlers(appState: appState, isUITesting: context.isUITesting)
+        configureAppHandlers(appState: appState, isUITesting: isUITesting)
 
         ScrollCursorSetCoalescer.install()
 
         // Profiling harnesses drive the real panel with synthetic input; open it without a hotkey or status-item click.
-        if !context.isUITesting, ProcessInfo.processInfo.environment["SCOPY_PROFILE_OPEN_PANEL"] == "1" {
+        if !isUITesting, ProcessInfo.processInfo.environment["SCOPY_PROFILE_OPEN_PANEL"] == "1" {
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
                 self?.panel?.toggle(positionMode: .statusBar)
             }
@@ -130,9 +113,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             await appState.start()
         }
 
-        if context.isUITesting, ProcessInfo.processInfo.environment["SCOPY_UITEST_AUTO_EXPORT_MARKDOWN"] == "1" {
+        if isUITesting, ProcessInfo.processInfo.environment["SCOPY_UITEST_AUTO_EXPORT_MARKDOWN"] == "1" {
             Task { @MainActor in
-                await self.runUITestAutoExportMarkdown(appState: appState)
+                await self.runUITestAutoExportMarkdown()
             }
         }
 
@@ -141,75 +124,12 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         installMemoryPressureHandler()
     }
 
-    private struct LaunchContext {
-        let isUITesting: Bool
-        let isExportHarness: Bool
-        let isHistoryItemHarness: Bool
-        let isListLiveScrollObserverHarness: Bool
-    }
-
-    private func resolveLaunchContext() -> LaunchContext {
-        let isUITesting = ProcessInfo.processInfo.arguments.contains("--uitesting")
-        #if DEBUG
-        let isExportHarness = isUITesting && ProcessInfo.processInfo.environment["SCOPY_UITEST_EXPORT_HARNESS"] == "1"
-        let isHistoryItemHarness = isUITesting && ProcessInfo.processInfo.environment["SCOPY_UITEST_HISTORY_ITEM_HARNESS"] == "1"
-        let isListLiveScrollObserverHarness = isUITesting
-            && ProcessInfo.processInfo.arguments.contains("--list-live-scroll-observer-harness")
-            && ProcessInfo.processInfo.environment["SCOPY_UITEST_LIST_LIVE_SCROLL_OBSERVER_HARNESS"] == "1"
-        #else
-        // Harness windows and the mock service are compiled only into Debug builds.
-        let isExportHarness = false
-        let isHistoryItemHarness = false
-        let isListLiveScrollObserverHarness = false
-        #endif
-        return LaunchContext(
-            isUITesting: isUITesting,
-            isExportHarness: isExportHarness,
-            isHistoryItemHarness: isHistoryItemHarness,
-            isListLiveScrollObserverHarness: isListLiveScrollObserverHarness
-        )
-    }
-
     private func makeRootView(appState: AppState) -> some View {
         ContentView()
             .environment(appState)
             .environment(appState.historyViewModel)
             .environment(appState.settingsViewModel)
     }
-
-    #if DEBUG
-    private func makeExportHarnessWindow() -> NSWindow {
-        let window = makeHostingWindow(
-            rootView: ExportPreviewHarnessView(),
-            size: NSSize(width: 820, height: 620),
-            styleMask: [.titled, .closable, .resizable, .fullSizeContentView],
-            title: "Scopy Export Harness",
-            level: .floating
-        )
-        return window
-    }
-
-    private func makeHistoryItemHarnessWindow() -> NSWindow {
-        let window = makeHostingWindow(
-            rootView: HistoryItemHarnessView(),
-            size: NSSize(width: 880, height: 360),
-            styleMask: [.titled, .closable, .resizable, .fullSizeContentView],
-            title: "Scopy History Item Harness",
-            level: .floating
-        )
-        return window
-    }
-
-    private func makeListLiveScrollObserverHarnessWindow() -> NSWindow {
-        makeHostingWindow(
-            rootView: ListLiveScrollObserverHarnessView(),
-            size: NSSize(width: 920, height: 700),
-            styleMask: [.titled, .closable, .resizable, .fullSizeContentView],
-            title: "Scopy List Live Scroll Observer Harness",
-            level: .floating
-        )
-    }
-    #endif
 
     private func makeUITestWindow<V: View>(rootView: V) -> NSWindow {
         let window = makeHostingWindow(
@@ -232,11 +152,11 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         panel.onClose = { [weak self] in
             // Hover bitmaps are only useful while the panel is open; pinned windows keep their own.
             HoverPreviewImageCache.shared.removeAll()
-            // What the user last saw deleted must be deleted once the panel is gone.
+            // The deletion is already committed; once the panel is gone there is no Undo to offer.
             guard let self else { return }
             Task { @MainActor in
                 self.appState.historyViewModel.setQuickSlotHintsVisible(false)
-                await self.appState.historyViewModel.commitPendingDeletionNow()
+                self.appState.historyViewModel.dismissUndoDeletion()
             }
         }
         return panel
@@ -257,6 +177,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         MarkdownPreviewCache.shared.removeDocuments()
         ClipboardItemDisplayText.shared.clearCaches()
         HistoryItemPresentationCache.shared.clearCaches()
+        ThumbnailCache.shared.clear()
     }
 
     private func makeHostingWindow<V: View>(
@@ -396,44 +317,28 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         false
     }
 
+    /// Deletions are committed in SQLite when they happen, so Quit has nothing to flush and never
+    /// vetoes: it stops the backend cleanly, bounded by `terminationDeadline`.
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard pendingTerminationAttempt == nil else { return .terminateLater }
         let attempt = UUID()
         pendingTerminationAttempt = attempt
-        let isSystemQuit = Self.isSystemQuit(NSAppleEventManager.shared().currentAppleEvent)
         Task { @MainActor in
-            var canTerminate = await appState.stopForTermination()
-            if !canTerminate && isSystemQuit {
-                // Logout, restart, and shutdown go ahead; the row whose deletion failed stays in history.
-                await appState.stop()
-                canTerminate = true
-            }
-            replyToTermination(sender, attempt: attempt, canTerminate: canTerminate)
+            await appState.stop()
+            replyToTermination(sender, attempt: attempt)
         }
         Task { @MainActor in
             try? await Task.sleep(for: Self.terminationDeadline)
-            replyToTermination(sender, attempt: attempt, canTerminate: true)
+            replyToTermination(sender, attempt: attempt)
         }
         return .terminateLater
     }
 
-    /// Logout, restart, and shutdown quit with a reason (`kAEQuitReason`); a user or updater quit has none.
-    private static func isSystemQuit(_ event: NSAppleEventDescriptor?) -> Bool {
-        guard let event, event.eventClass == AEEventClass(kCoreEventClass),
-              event.eventID == AEEventID(kAEQuitApplication) else { return false }
-        let reason = AEKeyword(kAEQuitReason)
-        return event.attributeDescriptor(forKeyword: reason) != nil || event.paramDescriptor(forKeyword: reason) != nil
-    }
-
     /// Answers one termination attempt exactly once, whichever of shutdown or the deadline comes first.
-    private func replyToTermination(_ sender: NSApplication, attempt: UUID, canTerminate: Bool) {
+    private func replyToTermination(_ sender: NSApplication, attempt: UUID) {
         guard pendingTerminationAttempt == attempt else { return }
         pendingTerminationAttempt = nil
-        if !canTerminate, let panel, !panel.isPresented {
-            // A failed delete restored its row; show it with the error instead of quitting.
-            panel.toggle(positionMode: .statusBar)
-        }
-        sender.reply(toApplicationShouldTerminate: canTerminate)
+        sender.reply(toApplicationShouldTerminate: true)
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -541,49 +446,20 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     // MARK: - UI Testing
 
     @MainActor
-    private func runUITestAutoExportMarkdown(appState: AppState) async {
-        let dumpPath = ProcessInfo.processInfo.environment["SCOPY_EXPORT_DUMP_PATH"] ?? ""
+    private func runUITestAutoExportMarkdown() async {
         let errorPath = ProcessInfo.processInfo.environment["SCOPY_EXPORT_ERROR_DUMP_PATH"] ?? ""
 
-        if let markdownPath = ProcessInfo.processInfo.environment["SCOPY_UITEST_AUTO_EXPORT_MARKDOWN_PATH"],
-           !markdownPath.isEmpty,
-           let markdown = try? String(contentsOfFile: markdownPath, encoding: .utf8),
-           !markdown.isEmpty {
-            let settings = await uiTestMarkdownExportSettings()
-            let result = await HistoryItemMarkdownExportController.exportMarkdownToClipboard(
-                markdownSource: markdown,
-                settings: settings
-            )
-            if case .failure(let error) = result, !errorPath.isEmpty {
-                try? Data(String(describing: error).utf8).write(to: URL(fileURLWithPath: errorPath), options: [.atomic])
-            }
-            return
-        }
-
-        // Wait for history to load.
-        for _ in 0..<200 {
-            if !appState.historyViewModel.items.isEmpty { break }
-            try? await Task.sleep(nanoseconds: 50_000_000)
-        }
-
-        guard let item = appState.historyViewModel.items.first(where: { $0.plainText.contains("SCOPY_EXPORT_TEST_MARKDOWN") }) else {
-            if !errorPath.isEmpty {
-                try? Data("Missing SCOPY_EXPORT_TEST_MARKDOWN fixture".utf8).write(to: URL(fileURLWithPath: errorPath), options: [.atomic])
-            }
-            return
-        }
-
-        let document = await PreparedMarkdownDocument.prepare(
-            source: item.plainText,
-            layoutScale: MarkdownRenderLayoutConstants.defaultChatGPTLayoutScale
+        guard let markdownPath = ProcessInfo.processInfo.environment["SCOPY_UITEST_AUTO_EXPORT_MARKDOWN_PATH"],
+              !markdownPath.isEmpty,
+              let markdown = try? String(contentsOfFile: markdownPath, encoding: .utf8),
+              !markdown.isEmpty else { return }
+        let settings = await uiTestMarkdownExportSettings()
+        let result = await HistoryItemMarkdownExportController.exportMarkdownToClipboard(
+            markdownSource: markdown,
+            settings: settings
         )
-
-        MarkdownExportService.exportToPNGClipboard(html: document.html, targetWidthPixels: MarkdownExportService.defaultTargetWidthPixels) { result in
-            if case .failure(let error) = result, !errorPath.isEmpty {
-                try? Data(String(describing: error).utf8).write(to: URL(fileURLWithPath: errorPath), options: [.atomic])
-            } else if case .success = result, !dumpPath.isEmpty {
-                // exportToPNGClipboard already writes the dump; nothing else needed.
-            }
+        if case .failure(let error) = result, !errorPath.isEmpty {
+            try? Data(String(describing: error).utf8).write(to: URL(fileURLWithPath: errorPath), options: [.atomic])
         }
     }
 

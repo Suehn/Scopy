@@ -71,7 +71,8 @@ enum IngestEnvelopeProcessor {
             payload: payload,
             appBundleID: envelope.appBundleID,
             contentHash: hash,
-            sizeBytes: sizeBytes
+            sizeBytes: sizeBytes,
+            capturedAt: envelope.capturedAt
         ))
     }
 

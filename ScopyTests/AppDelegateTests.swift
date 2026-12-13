@@ -2,7 +2,7 @@ import AppKit
 import Carbon.HIToolbox
 import CoreGraphics
 import XCTest
-import ScopyKit
+@testable import ScopyKit
 @testable import Scopy
 
 #if !SCOPY_TSAN_TESTS
@@ -32,6 +32,38 @@ final class AppDelegateTests: XCTestCase {
 
         XCTAssertTrue(history.makeFirstResponder(searchField))
         XCTAssertFalse(AppDelegate.OptionDeleteShortcut.deletesItem(eventWindow: history, historyWindow: history))
+    }
+
+    func testHotKeyRecorderRequiresCommandControlOrOptionExceptOnFunctionKeys() {
+        let shift = UInt32(shiftKey)
+        XCTAssertFalse(HotKeyRecorder.isAcceptableShortcut(keyCode: UInt32(kVK_ANSI_A), modifiers: 0))
+        XCTAssertFalse(HotKeyRecorder.isAcceptableShortcut(keyCode: UInt32(kVK_ANSI_A), modifiers: shift))
+        XCTAssertTrue(HotKeyRecorder.isAcceptableShortcut(keyCode: UInt32(kVK_ANSI_A), modifiers: shift | UInt32(cmdKey)))
+        XCTAssertTrue(HotKeyRecorder.isAcceptableShortcut(keyCode: UInt32(kVK_ANSI_V), modifiers: UInt32(optionKey)))
+        XCTAssertTrue(HotKeyRecorder.isAcceptableShortcut(keyCode: UInt32(kVK_Space), modifiers: UInt32(controlKey)))
+        XCTAssertTrue(HotKeyRecorder.isAcceptableShortcut(keyCode: UInt32(kVK_F5), modifiers: shift))
+        XCTAssertTrue(HotKeyRecorder.isAcceptableShortcut(keyCode: UInt32(kVK_F20), modifiers: shift))
+        XCTAssertFalse(HotKeyRecorder.isAcceptableShortcut(keyCode: UInt32(kVK_F5), modifiers: 0))
+    }
+
+    func testHotKeyLogAppendsButNeverFollowsAPlantedSymlink() throws {
+        let fileManager = FileManager.default
+        let directory = fileManager.temporaryDirectory.appendingPathComponent("scopy-hotkey-log-\(UUID().uuidString)")
+        try fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? fileManager.removeItem(at: directory) }
+        let log = directory.appendingPathComponent("scopy_hotkey.log")
+        appendHotKeyLog(Data("one\n".utf8), toPath: log.path)
+        appendHotKeyLog(Data("two\n".utf8), toPath: log.path)
+        XCTAssertEqual(try String(contentsOf: log, encoding: .utf8), "one\ntwo\n")
+        let permissions = try fileManager.attributesOfItem(atPath: log.path)[.posixPermissions] as? Int
+        XCTAssertEqual(permissions, 0o600)
+
+        let victim = directory.appendingPathComponent("victim")
+        try Data("keep".utf8).write(to: victim)
+        let planted = directory.appendingPathComponent("planted.log")
+        try fileManager.createSymbolicLink(at: planted, withDestinationURL: victim)
+        appendHotKeyLog(Data("hijack".utf8), toPath: planted.path)
+        XCTAssertEqual(try String(contentsOf: victim, encoding: .utf8), "keep")
     }
 
     @MainActor

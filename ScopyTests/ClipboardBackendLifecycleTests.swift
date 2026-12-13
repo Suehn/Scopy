@@ -1,5 +1,6 @@
 import AppKit
 import Darwin
+import SQLite3
 import XCTest
 @testable import ScopyKit
 
@@ -27,8 +28,64 @@ private actor BackendLifecycleGate {
     }
 }
 
+private actor CleanupCommitGate {
+    private var didPause = false
+    private var arrivalWaiters: [CheckedContinuation<Void, Never>] = []
+    private var releaseWaiter: CheckedContinuation<Void, Never>?
+
+    func pause() async {
+        guard !didPause else { return }
+        didPause = true
+        let waiters = arrivalWaiters
+        arrivalWaiters.removeAll()
+        waiters.forEach { $0.resume() }
+        await withCheckedContinuation { continuation in
+            releaseWaiter = continuation
+        }
+    }
+
+    func waitUntilPaused() async {
+        if didPause { return }
+        await withCheckedContinuation { continuation in
+            arrivalWaiters.append(continuation)
+        }
+    }
+
+    func release() {
+        releaseWaiter?.resume()
+        releaseWaiter = nil
+    }
+}
+
+/// ClipboardBackend start, stop, publication and cleanup lifetimes on real storage.
 @MainActor
 final class ClipboardBackendLifecycleTests: XCTestCase {
+    func testStartFailureDoesNotPoisonServiceAndIsRetryable() async throws {
+        let invalidDBURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("scopy-start-invalid-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: invalidDBURL, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: invalidDBURL) }
+
+        let store = SettingsStore(suiteName: invalidDBURL.appendingPathComponent("settings").path)
+        let pasteboard = NSPasteboard.withUniqueName()
+        let service = ClipboardBackend(
+            databasePath: invalidDBURL.path,
+            settingsStore: store,
+            monitorPasteboardName: pasteboard.name.rawValue,
+            monitorPollingInterval: 0.1
+        )
+
+        do {
+            try await service.start()
+            XCTFail("Expected start() to throw for invalid database path")
+        } catch { }
+
+        do {
+            try await service.start()
+            XCTFail("Expected start() to throw again (retryable) for invalid database path")
+        } catch { }
+    }
+
     func testShutdownJoinsDurableWriteAndNextBackendReplaysItExactlyOnce() async throws {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("scopy-ingest-shutdown-\(UUID().uuidString)", isDirectory: true)
@@ -185,6 +242,34 @@ final class ClipboardBackendLifecycleTests: XCTestCase {
         XCTAssertEqual(changes.last?.mutationSeq, clearedSnapshot.mutationSeq)
     }
 
+    func testClearAndDeleteRemoveSearchIndexDiskCaches() async throws {
+        for operation in ["clear", "delete"] {
+            let fixture = try await makeHistoryFixture()
+            let names = [
+                "clipboard.db.fullindex.v9.bin", "clipboard.db.fullindex.v9.bin.crc32",
+                "clipboard.db.fullindex.v9.bin.metadata.plist", "clipboard.db.shortindex.v5.bin",
+                "clipboard.db.shortindex.v5.bin.crc32", "clipboard.db.fullindex.v8.bin",
+            ]
+            let urls = names.map { fixture.directory.appendingPathComponent($0) }
+            for url in urls {
+                try Data("publication fixture".utf8).write(to: url)
+            }
+
+            if operation == "clear" {
+                try await fixture.backend.clearAll()
+            } else {
+                let page = try await fixture.backend.fetchHistoryPage(limit: 10, after: nil)
+                let item = try XCTUnwrap(page.items.first { $0.id == fixture.itemID })
+                _ = try await fixture.backend.delete(itemID: item.id)
+            }
+
+            for url in urls {
+                XCTAssertFalse(FileManager.default.fileExists(atPath: url.path), "\(operation): \(url.lastPathComponent)")
+            }
+            await fixture.backend.stop()
+        }
+    }
+
     func testSlowPublisherReportsResnapshotWhenItsCommitLogPositionExpires() async throws {
         let fixture = try await makeHistoryFixture()
         let gate = BackendLifecycleGate()
@@ -286,7 +371,25 @@ final class ClipboardBackendLifecycleTests: XCTestCase {
         XCTAssertEqual(emptySearch.mutationSeq, emptyPage.mutationSeq)
     }
 
-    func testStopCancelsAndJoinsInlineIngestCompression() async throws {
+    func testInMemoryCaptureSurvivesABrieflyLockedDatabase() async throws {
+        let fixture = try await makeHistoryFixture(monitorPollingInterval: 0.01)
+        var locker: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(fixture.directory.appendingPathComponent("clipboard.db").path, &locker), SQLITE_OK)
+        defer { sqlite3_close(locker) }
+        XCTAssertEqual(sqlite3_exec(locker, "BEGIN EXCLUSIVE", nil, nil, nil), SQLITE_OK)
+        fixture.pasteboard.clearContents()
+        XCTAssertTrue(fixture.pasteboard.setString("captured while locked", forType: .string))
+        // Outlast the first attempt's 500 ms busy timeout, then release the write lock.
+        try await Task.sleep(for: .milliseconds(1_000))
+        XCTAssertEqual(sqlite3_exec(locker, "COMMIT", nil, nil, nil), SQLITE_OK)
+
+        await waitForConditionAsync(timeout: 3, pollInterval: 0.02) {
+            let items = try? await fixture.backend.fetchRecent(limit: 10, offset: 0)
+            return items?.contains { $0.plainText == "captured while locked" } == true
+        }
+    }
+
+    func testStopCancelsInlineCompressionAndStillStoresQueuedInMemoryCaptures() async throws {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("scopy-ingest-compression-stop-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -333,11 +436,22 @@ final class ClipboardBackendLifecycleTests: XCTestCase {
             FileManager.default.fileExists(atPath: pidURL.path)
         }
         let pid = try XCTUnwrap(Int32(String(contentsOf: pidURL, encoding: .utf8)))
+        // The consumer is busy compressing, so this small copy waits in the content stream.
+        pasteboard.clearContents()
+        XCTAssertTrue(pasteboard.setString("queued behind the image", forType: .string))
+        try await Task.sleep(for: .milliseconds(500))
         await backend.stop()
         XCTAssertTrue(FileManager.default.fileExists(atPath: binary.path + ".cancelled"),
                       "Stop must cancel the compressor instead of waiting for its normal exit")
         XCTAssertEqual(Darwin.kill(pid, 0), -1, "Stop must join the actual compressor process")
         XCTAssertEqual(errno, ESRCH)
+
+        let verifier = StorageService(databasePath: directory.appendingPathComponent("clipboard.db").path)
+        try await verifier.open()
+        let stored = try await verifier.fetchRecent(limit: 10, offset: 0)
+        await verifier.close()
+        XCTAssertEqual(stored.map(\.plainText), ["queued behind the image"],
+                       "An in-memory capture cannot replay; the cancelled image envelope can")
     }
 
     private func makeHistoryFixture(monitorPollingInterval: TimeInterval = 60) async throws -> (
@@ -375,4 +489,124 @@ final class ClipboardBackendLifecycleTests: XCTestCase {
         return (backend, directory, item.id, page.mutationSeq, pasteboard)
     }
 
+    // MARK: - Clipboard Service Cleanup
+
+    func testStopDrainsCommittedCleanupAndKeepsItsWriterLockAfterCallerCancellation() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("scopy-cleanup-cancellation-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let databasePath = directory.appendingPathComponent("clipboard.db").path
+        let seedStorage = StorageService(databasePath: databasePath)
+        try await seedStorage.open()
+        let oldest = try await seedStorage.upsertItem(makeTextContent("oldest"))
+        try await Task.sleep(nanoseconds: 10_000_000)
+        _ = try await seedStorage.upsertItem(makeTextContent("newest"))
+        await seedStorage.close()
+
+        let settingsStore = SettingsStore(suiteName: directory.appendingPathComponent("settings").path)
+        await settingsStore.save(.default)
+
+        let service = ClipboardBackend(
+            databasePath: databasePath,
+            settingsStore: settingsStore,
+            monitorPasteboardName: NSPasteboard.withUniqueName().name.rawValue,
+            monitorPollingInterval: 60
+        )
+        try await service.start()
+
+        let gate = CleanupCommitGate()
+        let publicationGate = CleanupCommitGate()
+        await service.setHistoryPublicationInterlockForTesting { _ in
+            await publicationGate.pause()
+        }
+        await service.setCleanupInterlockForTesting { point in
+            guard case .afterCommitBeforeFileCleanup(let deletedItemIDs) = point,
+                  deletedItemIDs.contains(oldest.id) else { return }
+            await gate.pause()
+        }
+
+        let removalDelivered = expectation(description: "committed cleanup bulk event delivered")
+        var deliveredIDs: [UUID] = []
+        let eventTask = Task { @MainActor in
+            for await event in service.eventStream {
+                guard case .history(let committed) = event,
+                      case .itemsRemoved(let itemIDs) = committed.change else { continue }
+                deliveredIDs = itemIDs
+                removalDelivered.fulfill()
+                return
+            }
+        }
+        defer { eventTask.cancel() }
+
+        var patch = SettingsPatch()
+        patch.maxItems = 1
+        let updateTask = Task {
+            try await service.updateSettings(patch)
+        }
+
+        await gate.waitUntilPaused()
+        await publicationGate.waitUntilPaused()
+        updateTask.cancel()
+        let stopTask = Task { await service.stop() }
+        await waitForConditionAsync(timeout: 2, pollInterval: 0.01) {
+            await service.isDrainingStorageRequestsForTesting
+        }
+        do {
+            _ = try await service.fetchRecent(limit: 1, offset: 0)
+            XCTFail("Shutdown must reject new storage requests while draining the admitted ones")
+        } catch {
+            if case ClipboardBackend.ClipboardBackendError.notStarted = error {
+                // Expected: the admitted cleanup owns the store, but new callers cannot borrow it.
+            } else {
+                XCTFail("Unexpected shutdown admission error: \(error)")
+            }
+        }
+
+        let lockPath = directory.appendingPathComponent(StorageRootLock.lockFileName).path
+        do {
+            let descriptor = try StorageRootLock.lockFile(atPath: lockPath)
+            close(descriptor)
+            XCTFail("Shutdown released its writer lock while committed cleanup was still paused")
+        } catch {
+            XCTAssertEqual(error as? StorageRootLock.HeldByAnotherProcess, .init(rootPath: directory.path))
+        }
+
+        await gate.release()
+        await waitForConditionAsync(timeout: 2, pollInterval: 0.01) {
+            await service.isDrainingHistoryForTesting
+        }
+        do {
+            let descriptor = try StorageRootLock.lockFile(atPath: lockPath)
+            close(descriptor)
+            XCTFail("Shutdown released its writer lock before publishing the final committed sequence")
+        } catch {
+            XCTAssertEqual(error as? StorageRootLock.HeldByAnotherProcess, .init(rootPath: directory.path))
+        }
+        await publicationGate.release()
+        await fulfillment(of: [removalDelivered], timeout: 2.0)
+        _ = try? await updateTask.value
+        await stopTask.value
+        let reacquired = try StorageRootLock.lockFile(atPath: lockPath)
+        close(reacquired)
+
+        XCTAssertEqual(deliveredIDs, [oldest.id])
+        let verifier = StorageService(databasePath: databasePath)
+        try await verifier.open()
+        let remainingCount = try await verifier.getItemCount()
+        await verifier.close()
+        XCTAssertEqual(remainingCount, 1)
+    }
+
+    private func makeTextContent(_ text: String) -> ClipboardMonitor.ClipboardContent {
+        ClipboardMonitor.ClipboardContent(
+            type: .text,
+            plainText: text,
+            payload: .none,
+            appBundleID: "com.scopy.tests",
+            contentHash: "cleanup-\(text)-\(UUID().uuidString)",
+            sizeBytes: text.utf8.count
+        )
+    }
 }

@@ -40,14 +40,54 @@ final class ExportBitmapStorage {
         try? FileManager.default.removeItem(at: directoryURL)
     }
 
+    static let directoryPrefix = "scopy-markdown-export-"
+
+    /// Sweeps directories left by exports that never reached `deinit` (crash, force quit) once per process, in the
+    /// background, before the first export allocates its own.
+    private static let staleDirectorySweep: Void = {
+        DispatchQueue.global(qos: .utility).async {
+            cleanupStaleExportDirectories()
+        }
+    }()
+
+    /// Removes export directories older than `maximumAge`. A live export's directory is seconds to minutes old.
+    static func cleanupStaleExportDirectories(
+        in parent: URL = FileManager.default.temporaryDirectory,
+        olderThan maximumAge: TimeInterval = 3_600,
+        now: Date = Date()
+    ) {
+        let fileManager = FileManager.default
+        let keys: [URLResourceKey] = [.isDirectoryKey, .contentModificationDateKey]
+        guard let entries = try? fileManager.contentsOfDirectory(
+            at: parent,
+            includingPropertiesForKeys: keys,
+            options: [.skipsSubdirectoryDescendants]
+        ) else { return }
+        for entry in entries where entry.lastPathComponent.hasPrefix(directoryPrefix) {
+            guard let values = try? entry.resourceValues(forKeys: Set(keys)),
+                  values.isDirectory == true,
+                  let modified = values.contentModificationDate,
+                  now.timeIntervalSince(modified) > maximumAge
+            else { continue }
+            try? fileManager.removeItem(at: entry)
+        }
+    }
+
+    /// Volumes without preallocation support (e.g. some network or FAT volumes) still get a sparse file from
+    /// `ftruncate`; only a real allocation failure such as a full disk stops the export.
+    static func preallocationFailureIsFatal(_ code: Int32) -> Bool {
+        ![ENOTSUP, EOPNOTSUPP, EINVAL].contains(code)
+    }
+
     static func create(width: Int, height: Int, pixelBytes: Int) throws -> ExportBitmapStorage {
+        _ = staleDirectorySweep
         guard pixelBytes > 0 else {
             throw posixError(operation: "size", code: EINVAL)
         }
         let header = PngquantService.pamHeader(width: width, height: height)
         let totalLength = header.count + pixelBytes
         let directoryURL = FileManager.default.temporaryDirectory.appendingPathComponent(
-            "scopy-markdown-export-\(UUID().uuidString)",
+            "\(directoryPrefix)\(UUID().uuidString)",
             isDirectory: true
         )
         try FileManager.default.createDirectory(at: directoryURL, withIntermediateDirectories: true)
@@ -70,7 +110,9 @@ final class ExportBitmapStorage {
             fst_length: off_t(totalLength),
             fst_bytesalloc: 0
         )
-        guard fcntl(fd, F_PREALLOCATE, &store) != -1 else { throw fail("preallocate", fd: fd) }
+        if fcntl(fd, F_PREALLOCATE, &store) == -1, preallocationFailureIsFatal(errno) {
+            throw fail("preallocate", fd: fd)
+        }
         guard ftruncate(fd, off_t(totalLength)) == 0 else { throw fail("ftruncate", fd: fd) }
         guard let mapping = mmap(nil, totalLength, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0), mapping != MAP_FAILED else {
             throw fail("mmap", fd: fd)

@@ -144,23 +144,25 @@ actor SQLiteClipboardRepository {
         connection = nil
     }
 
+    #if DEBUG
     func setMetadataUpdateInterlockForTesting(
         _ interlock: (@Sendable (MetadataUpdateKind, UUID) async -> Void)?
     ) {
         metadataUpdateInterlock = interlock
     }
 
-    #if DEBUG
     func setHistoryReadInterlockForTesting(_ interlock: (@Sendable () throws -> Void)?) {
         historyReadInterlockForTesting = interlock
     }
     #endif
 
+    /// The row that owns `hash`, live or soft-deleted: a recopy revives a soft-deleted row instead
+    /// of inserting a second row with the same content.
     func fetchItemByHash(_ hash: String) throws -> ClipboardStoredItem? {
         let sql = """
             SELECT \(ClipboardItemRow.fullColumns)
             FROM clipboard_items
-            WHERE content_hash = ? LIMIT 1
+            WHERE content_hash = ? ORDER BY deleted_at IS NOT NULL LIMIT 1
         """
         let stmt = try prepare(sql)
         try stmt.bindText(hash, at: 1)
@@ -170,11 +172,12 @@ actor SQLiteClipboardRepository {
         return nil
     }
 
+    /// The live row with `id`; a soft-deleted row reads as absent.
     func fetchItemByID(_ id: UUID) throws -> ClipboardStoredItem? {
         let sql = """
             SELECT \(ClipboardItemRow.fullColumns)
             FROM clipboard_items
-            WHERE id = ? LIMIT 1
+            WHERE id = ? AND deleted_at IS NULL LIMIT 1
         """
         let stmt = try prepare(sql)
         try stmt.bindText(id.uuidString, at: 1)
@@ -186,7 +189,7 @@ actor SQLiteClipboardRepository {
 
     private func fetchItemSummaryByID(_ id: UUID) throws -> ClipboardStoredItem? {
         let stmt = try prepare(
-            "SELECT \(ClipboardItemRow.summaryColumns) FROM clipboard_items WHERE id = ? LIMIT 1"
+            "SELECT \(ClipboardItemRow.summaryColumns) FROM clipboard_items WHERE id = ? AND deleted_at IS NULL LIMIT 1"
         )
         try stmt.bindText(id.uuidString, at: 1)
         return try stmt.step() ? ClipboardItemRow.decodeSummary(stmt) : nil
@@ -260,11 +263,10 @@ actor SQLiteClipboardRepository {
                 outcome = .alreadyApplied(try fetchItemByID(receiptItemID))
                 return nil
             }
-            guard let existing = try fetchItemByHash(contentHash) else { return nil }
-            let updated = try incrementUsageRow(existing.id, lastUsedAt: lastUsedAt)
-            try insertIngestReceipt(ingestID: ingestID, itemID: updated.id, committedAt: lastUsedAt)
-            outcome = .updated(updated)
-            return .upserted(updated, kind: .usage)
+            guard let recopy = try recordRecopyRow(contentHash: contentHash, lastUsedAt: lastUsedAt) else { return nil }
+            try insertIngestReceipt(ingestID: ingestID, itemID: recopy.item.id, committedAt: lastUsedAt)
+            outcome = .updated(recopy.item)
+            return .upserted(recopy.item, kind: recopy.kind)
         }
         return outcome
     }
@@ -294,11 +296,10 @@ actor SQLiteClipboardRepository {
                 return nil
             }
 
-            if let existing = try fetchItemByHash(contentHash) {
-                let updated = try incrementUsageRow(existing.id, lastUsedAt: lastUsedAt)
-                try insertIngestReceipt(ingestID: ingestID, itemID: updated.id, committedAt: lastUsedAt)
-                outcome = .updated(updated)
-                return .upserted(updated, kind: .usage)
+            if let recopy = try recordRecopyRow(contentHash: contentHash, lastUsedAt: lastUsedAt) {
+                try insertIngestReceipt(ingestID: ingestID, itemID: recopy.item.id, committedAt: lastUsedAt)
+                outcome = .updated(recopy.item)
+                return .upserted(recopy.item, kind: recopy.kind)
             }
 
             try insertItemRow(
@@ -357,7 +358,7 @@ actor SQLiteClipboardRepository {
                 """
                 UPDATE clipboard_items
                 SET last_used_at = MAX(last_used_at, ?), use_count = use_count + 1
-                WHERE id = ?
+                WHERE id = ? AND deleted_at IS NULL
                 """
             )
             try stmt.bindDouble(lastUsedAt.timeIntervalSince1970, at: 1)
@@ -369,9 +370,21 @@ actor SQLiteClipboardRepository {
         return updatedItem
     }
 
+    /// Records a capture of content that a row already owns: one more use, and a soft-deleted row
+    /// becomes live again. Returns nil when no row owns the hash, so the caller inserts one.
+    func recordRecopy(contentHash: String, lastUsedAt: Date) throws -> ClipboardStoredItem? {
+        var updatedItem: ClipboardStoredItem?
+        try performWriteTransaction {
+            guard let recopy = try recordRecopyRow(contentHash: contentHash, lastUsedAt: lastUsedAt) else { return nil }
+            updatedItem = recopy.item
+            return .upserted(recopy.item, kind: recopy.kind)
+        }
+        return updatedItem
+    }
+
     func updatePin(id: UUID, pinned: Bool) throws {
         try performWriteTransaction {
-            let sql = "UPDATE clipboard_items SET is_pinned = ? WHERE id = ? AND is_pinned <> ?"
+            let sql = "UPDATE clipboard_items SET is_pinned = ? WHERE id = ? AND is_pinned <> ? AND deleted_at IS NULL"
             let stmt = try prepare(sql)
             try stmt.bindInt(pinned ? 1 : 0, at: 1)
             try stmt.bindText(id.uuidString, at: 2)
@@ -462,30 +475,71 @@ actor SQLiteClipboardRepository {
         )
     }
 
-    /// The caller's immutable usage count identifies the version it intended to delete. A
-    /// recopy wins over that intent; metadata changes alone do not prevent the deletion.
-    func deleteItem(id: UUID, expectedUseCount: Int) throws -> (
-        item: ClipboardStoredItem?, mutationSeq: Int64, storageRef: String?
-    ) {
-        var retainedItem: ClipboardStoredItem?
-        var storageRef: String?
+    /// Hides a live row from every live read and counter at once; the row, its FTS entries, and
+    /// its external file stay until a purge, so `restoreSoftDeletedItem` can bring it back.
+    func softDeleteItem(id: UUID, deletedAt: Date) throws -> (deleted: Bool, mutationSeq: Int64) {
+        var deleted = false
         let mutationSeq = try performWriteTransaction {
-            guard let current = try fetchItemSummaryByID(id) else { return nil }
-            guard current.useCount == expectedUseCount else {
-                retainedItem = current
-                return nil
-            }
-            if let ref = current.storageRef, !ref.isEmpty {
-                storageRef = ref
-            }
-
-            let sql = "DELETE FROM clipboard_items WHERE id = ?"
-            let stmt = try prepare(sql)
-            try stmt.bindText(id.uuidString, at: 1)
+            let stmt = try prepare(
+                "UPDATE clipboard_items SET deleted_at = ? WHERE id = ? AND deleted_at IS NULL"
+            )
+            try stmt.bindDouble(deletedAt.timeIntervalSince1970, at: 1)
+            try stmt.bindText(id.uuidString, at: 2)
             _ = try stmt.step()
+            guard (connection?.changeCount() ?? 0) > 0 else { return nil }
+            deleted = true
             return .deleted([id])
         }
-        return (retainedItem, mutationSeq, storageRef)
+        return (deleted, mutationSeq)
+    }
+
+    /// Makes a soft-deleted row live again, unchanged. Returns nil when the row is live already
+    /// (a recopy revived it) or was purged.
+    func restoreSoftDeletedItem(id: UUID) throws -> (item: ClipboardStoredItem?, mutationSeq: Int64) {
+        var restored: ClipboardStoredItem?
+        let mutationSeq = try performWriteTransaction {
+            let stmt = try prepare(
+                "UPDATE clipboard_items SET deleted_at = NULL WHERE id = ? AND deleted_at IS NOT NULL"
+            )
+            try stmt.bindText(id.uuidString, at: 1)
+            _ = try stmt.step()
+            guard (connection?.changeCount() ?? 0) > 0 else { return nil }
+            guard let item = try fetchItemSummaryByID(id) else {
+                throw RepositoryError.queryFailed("Restored row could not be read back")
+            }
+            restored = item
+            // Every reader learns about the row as it would about a new one.
+            return .upserted(item, kind: .inserted)
+        }
+        return (restored, mutationSeq)
+    }
+
+    /// Physically removes soft-deleted rows deleted at or before `cutoff` (all of them when nil)
+    /// and returns their external refs for ownership-checked file cleanup. Live reads, counters,
+    /// and the commit journal already treat these rows as deleted, so this maintenance
+    /// transaction advances no `mutation_seq`; the FTS delete triggers drop their entries.
+    func purgeSoftDeletedItems(deletedAtOrBefore cutoff: Date?) throws -> (purgedIDs: [UUID], storageRefs: [String]) {
+        var purgedIDs: [UUID] = []
+        var storageRefs: [String] = []
+        try performMaintenanceWriteTransaction {
+            let predicate = cutoff == nil ? "deleted_at IS NOT NULL" : "deleted_at IS NOT NULL AND deleted_at <= ?"
+            do {
+                let stmt = try prepare("SELECT id, storage_ref FROM clipboard_items WHERE \(predicate)")
+                if let cutoff { try stmt.bindDouble(cutoff.timeIntervalSince1970, at: 1) }
+                while try stmt.step() {
+                    guard let idString = stmt.columnText(0), let id = UUID(uuidString: idString) else {
+                        throw ClipboardItemRow.DecodeError.invalidRow
+                    }
+                    purgedIDs.append(id)
+                    if let ref = stmt.columnText(1), !ref.isEmpty { storageRefs.append(ref) }
+                }
+            }
+            guard !purgedIDs.isEmpty else { return }
+            let delete = try prepare("DELETE FROM clipboard_items WHERE \(predicate)")
+            if let cutoff { try delete.bindDouble(cutoff.timeIntervalSince1970, at: 1) }
+            _ = try delete.step()
+        }
+        return (purgedIDs, storageRefs)
     }
 
     func deleteAllExceptPinnedReturningStorageRefs() throws -> [String] {
@@ -494,19 +548,24 @@ actor SQLiteClipboardRepository {
             var deletedItemIDs: [UUID] = []
             // Finalize the statement before running the DELETE to avoid locking the table in the same connection.
             do {
-                let sql = "SELECT id, storage_ref FROM clipboard_items WHERE is_pinned = 0"
+                // Soft-deleted rows, pinned or not, are purged with the clear; only live rows are
+                // reported as cleared.
+                let sql = """
+                    SELECT id, storage_ref, deleted_at IS NULL FROM clipboard_items
+                    WHERE is_pinned = 0 OR deleted_at IS NOT NULL
+                """
                 let stmt = try prepare(sql)
                 while try stmt.step() {
                     guard let idString = stmt.columnText(0), let id = UUID(uuidString: idString) else {
                         throw ClipboardItemRow.DecodeError.invalidRow
                     }
-                    deletedItemIDs.append(id)
+                    if stmt.columnInt(2) != 0 { deletedItemIDs.append(id) }
                     if let ref = stmt.columnText(1), !ref.isEmpty {
                         refs.append(ref)
                     }
                 }
             }
-            try execute("DELETE FROM clipboard_items WHERE is_pinned = 0")
+            try execute("DELETE FROM clipboard_items WHERE is_pinned = 0 OR deleted_at IS NOT NULL")
             return .clearedUnpinned(deletedItemIDs: deletedItemIDs)
         }
         return refs
@@ -516,7 +575,7 @@ actor SQLiteClipboardRepository {
         var sql = """
             SELECT id, content_hash, size_bytes, storage_ref
             FROM clipboard_items
-            WHERE storage_ref IS NOT NULL AND storage_ref != ''
+            WHERE storage_ref IS NOT NULL AND storage_ref != '' AND deleted_at IS NULL
         """
 
         if typeFilter != nil {
@@ -552,6 +611,7 @@ actor SQLiteClipboardRepository {
         let sql = """
             SELECT \(ClipboardItemRow.summaryColumns)
             FROM clipboard_items
+            WHERE deleted_at IS NULL
             ORDER BY is_pinned DESC, last_used_at DESC, id ASC
             LIMIT ? OFFSET ?
         """
@@ -571,7 +631,7 @@ actor SQLiteClipboardRepository {
         let sql = """
             SELECT \(ClipboardItemRow.summaryColumns)
             FROM clipboard_items
-            WHERE is_pinned = 1
+            WHERE is_pinned = 1 AND deleted_at IS NULL
             ORDER BY last_used_at DESC, id ASC
         """
         let stmt = try prepare(sql)
@@ -590,7 +650,7 @@ actor SQLiteClipboardRepository {
         let sql = """
             SELECT \(ClipboardItemRow.summaryColumns)
             FROM clipboard_items
-            WHERE is_pinned = 0 \(keyset)
+            WHERE is_pinned = 0 AND deleted_at IS NULL \(keyset)
             ORDER BY last_used_at DESC, id ASC
             LIMIT ?1
         """
@@ -663,7 +723,10 @@ actor SQLiteClipboardRepository {
                 let batch = ids[start..<min(start + batchSize, ids.count)]
                 let placeholders = batch.map { _ in "?" }.joined(separator: ",")
                 let statement = try prepare(
-                    "SELECT \(ClipboardItemRow.summaryColumns) FROM clipboard_items WHERE id IN (\(placeholders)) ORDER BY id"
+                    """
+                    SELECT \(ClipboardItemRow.summaryColumns) FROM clipboard_items
+                    WHERE id IN (\(placeholders)) AND deleted_at IS NULL ORDER BY id
+                    """
                 )
                 for (index, id) in batch.enumerated() {
                     try statement.bindText(id.uuidString, at: Int32(index + 1))
@@ -689,7 +752,7 @@ actor SQLiteClipboardRepository {
         let sql = """
             SELECT app_bundle_id
             FROM clipboard_items
-            WHERE app_bundle_id IS NOT NULL AND app_bundle_id != ''
+            WHERE app_bundle_id IS NOT NULL AND app_bundle_id != '' AND deleted_at IS NULL
             GROUP BY app_bundle_id
             ORDER BY MAX(last_used_at) DESC
             LIMIT ?
@@ -735,7 +798,7 @@ actor SQLiteClipboardRepository {
                 """
                 UPDATE clipboard_items
                 SET size_bytes = ?
-                WHERE id = ? AND content_hash = ? AND size_bytes = ? AND storage_ref = ?
+                WHERE id = ? AND content_hash = ? AND size_bytes = ? AND storage_ref = ? AND deleted_at IS NULL
                 """
             )
             for update in updates where update.sizeBytes != update.expectedSizeBytes {
@@ -758,7 +821,8 @@ actor SQLiteClipboardRepository {
         return updatedCount
     }
 
-    /// Distinct (type, content hash) pairs of rows that can own a thumbnail.
+    /// Distinct (type, content hash) pairs of rows that can own a thumbnail, soft-deleted rows
+    /// included: Undo restores a row with its thumbnail.
     func fetchThumbnailOwners() throws -> [(type: ClipboardItemType, contentHash: String)] {
         let stmt = try prepare(
             "SELECT DISTINCT type, content_hash FROM clipboard_items WHERE type IN ('image', 'file')"
@@ -773,6 +837,8 @@ actor SQLiteClipboardRepository {
         return owners
     }
 
+    /// Every row's external file name, soft-deleted rows included: a file stays owned until the
+    /// purge removes its row.
     func fetchExternalRefFilenames() throws -> Set<String> {
         let sql = "SELECT storage_ref FROM clipboard_items WHERE storage_ref IS NOT NULL AND storage_ref <> ''"
         let stmt = try prepare(sql)
@@ -786,51 +852,27 @@ actor SQLiteClipboardRepository {
         return filenames
     }
 
-    func isStorageRefReferenced(_ storageRef: String) throws -> Bool {
-        let filename = (storageRef as NSString).lastPathComponent
-        let escapedFilename = filename
-            .replacingOccurrences(of: "\\", with: "\\\\")
-            .replacingOccurrences(of: "%", with: "\\%")
-            .replacingOccurrences(of: "_", with: "\\_")
-        let stmt = try prepare(
-            """
-            SELECT 1
-            FROM clipboard_items
-            WHERE storage_ref = ? OR storage_ref LIKE ? ESCAPE '\\'
-            LIMIT 1
-            """
-        )
-        try stmt.bindText(storageRef, at: 1)
-        try stmt.bindText("%/\(escapedFilename)", at: 2)
-        return try stmt.step()
-    }
-
-    /// Batch ownership check for post-commit cleanup. Callers hold process-wide file reservations
-    /// for these exact paths while this query and unlink run, avoiding per-file actor round trips.
+    /// Batch ownership check for cleanup. Callers hold process-wide file reservations for these
+    /// paths while this query and unlink run. A path stays owned while any row's `storage_ref`
+    /// names the same file: managed files have unique UUID names, so refs compare by file name,
+    /// whether a row stores a full path under another spelling of the root or a relative one.
+    /// Soft-deleted rows own their files until the purge, so Undo never finds the payload gone.
     func unreferencedStorageRefs(_ storageRefs: [String]) throws -> Set<String> {
         guard !storageRefs.isEmpty else { return [] }
+        var candidatesByFilename: [String: [String]] = [:]
+        for storageRef in storageRefs {
+            candidatesByFilename[(storageRef as NSString).lastPathComponent, default: []].append(storageRef)
+        }
         var unreferenced = Set(storageRefs)
-        let batchSize = 900
-
-        for batchStart in stride(from: 0, to: storageRefs.count, by: batchSize) {
-            let batchEnd = min(batchStart + batchSize, storageRefs.count)
-            let batch = Array(storageRefs[batchStart..<batchEnd])
-            let placeholders = batch.map { _ in "?" }.joined(separator: ",")
-            let stmt = try prepare(
-                """
-                SELECT DISTINCT storage_ref
-                FROM clipboard_items
-                WHERE storage_ref IN (\(placeholders))
-                """
-            )
-            for (index, storageRef) in batch.enumerated() {
-                try stmt.bindText(storageRef, at: Int32(index + 1))
-            }
-            while try stmt.step() {
-                if let referenced = stmt.columnText(0) {
-                    unreferenced.remove(referenced)
-                }
-            }
+        let stmt = try prepare(
+            "SELECT storage_ref FROM clipboard_items WHERE storage_ref IS NOT NULL AND storage_ref <> ''"
+        )
+        while try stmt.step() {
+            guard let referenced = stmt.columnText(0),
+                  let owned = candidatesByFilename.removeValue(forKey: (referenced as NSString).lastPathComponent)
+            else { continue }
+            unreferenced.subtract(owned)
+            if candidatesByFilename.isEmpty { break }
         }
         return unreferenced
     }
@@ -846,7 +888,7 @@ actor SQLiteClipboardRepository {
         let selectSQL = """
             SELECT id, type, content_hash, last_used_at, size_bytes, storage_ref
             FROM clipboard_items
-            WHERE is_pinned = 0
+            WHERE is_pinned = 0 AND deleted_at IS NULL
             ORDER BY last_used_at ASC, id ASC
             LIMIT ?
         """
@@ -873,7 +915,7 @@ actor SQLiteClipboardRepository {
         var selectSQL = """
             SELECT id, type, content_hash, last_used_at, size_bytes, storage_ref
             FROM clipboard_items
-            WHERE is_pinned = 0 AND created_at < ?
+            WHERE is_pinned = 0 AND deleted_at IS NULL AND created_at < ?
         """
         if typeFilter != nil {
             selectSQL += " AND type = ?"
@@ -906,14 +948,14 @@ actor SQLiteClipboardRepository {
         var sql = """
             SELECT id, type, content_hash, last_used_at, size_bytes, storage_ref
             FROM clipboard_items
-            WHERE is_pinned = 0
+            WHERE is_pinned = 0 AND deleted_at IS NULL
         """
         if typeFilter != nil {
             sql += " AND type = ?"
         }
         sql += """
 
-            ORDER BY last_used_at ASC
+            ORDER BY last_used_at ASC, id ASC
         """
         let stmt = try prepare(sql)
         if let typeFilter {
@@ -926,7 +968,9 @@ actor SQLiteClipboardRepository {
         while try stmt.step() {
             guard let candidate = try parseDeleteCandidate(from: stmt) else { continue }
             candidates.append(candidate)
-            accumulatedSize += candidate.sizeBytes
+            // A corrupt negative size frees nothing; a sum past `Int.max` already covers any excess.
+            let (sum, overflow) = accumulatedSize.addingReportingOverflow(max(0, candidate.sizeBytes))
+            accumulatedSize = overflow ? Int.max : sum
 
             if accumulatedSize >= excessBytes {
                 break
@@ -949,7 +993,7 @@ actor SQLiteClipboardRepository {
             let sql = """
                 SELECT COALESCE(SUM(size_bytes), 0)
                 FROM clipboard_items
-                WHERE storage_ref IS NOT NULL AND storage_ref <> ''
+                WHERE storage_ref IS NOT NULL AND storage_ref <> '' AND deleted_at IS NULL
                   AND id IN (\(placeholders))
                 """
             let stmt = try prepare(sql)
@@ -979,7 +1023,7 @@ actor SQLiteClipboardRepository {
         var sql = """
             SELECT id, type, content_hash, last_used_at, size_bytes, storage_ref
             FROM clipboard_items
-            WHERE is_pinned = 0 AND storage_ref IS NOT NULL
+            WHERE is_pinned = 0 AND deleted_at IS NULL AND storage_ref IS NOT NULL
         """
         if typeFilter != nil {
             sql += " AND type = ?"
@@ -1018,7 +1062,7 @@ actor SQLiteClipboardRepository {
         let sql = """
             SELECT id, type, content_hash, last_used_at, size_bytes, storage_ref
             FROM clipboard_items
-            WHERE is_pinned = 0 AND type = ?
+            WHERE is_pinned = 0 AND deleted_at IS NULL AND type = ?
             ORDER BY last_used_at ASC, id ASC
             LIMIT ?
         """
@@ -1221,11 +1265,29 @@ actor SQLiteClipboardRepository {
         _ = try stmt.step()
     }
 
-    private func incrementUsageRow(_ id: UUID, lastUsedAt: Date) throws -> ClipboardStoredItem {
+    /// The recopy mutation inside the caller's write transaction. A soft-deleted owner of the
+    /// hash becomes live again and is reported as `.inserted`, since no reader shows it.
+    private func recordRecopyRow(
+        contentHash: String,
+        lastUsedAt: Date
+    ) throws -> (item: ClipboardStoredItem, kind: HistoryItemChangeKind)? {
+        let owner = try prepare(
+            """
+            SELECT id, deleted_at IS NOT NULL FROM clipboard_items
+            WHERE content_hash = ? ORDER BY deleted_at IS NOT NULL LIMIT 1
+            """
+        )
+        try owner.bindText(contentHash, at: 1)
+        guard try owner.step(), let idString = owner.columnText(0), let id = UUID(uuidString: idString) else {
+            return nil
+        }
+        let revived = owner.columnInt(1) != 0
+        owner.reset()
+
         let stmt = try prepare(
             """
             UPDATE clipboard_items
-            SET last_used_at = MAX(last_used_at, ?), use_count = use_count + 1
+            SET last_used_at = MAX(last_used_at, ?), use_count = use_count + 1, deleted_at = NULL
             WHERE id = ?
             """
         )
@@ -1233,9 +1295,9 @@ actor SQLiteClipboardRepository {
         try stmt.bindText(id.uuidString, at: 2)
         _ = try stmt.step()
         guard let updated = try fetchItemByID(id) else {
-            throw RepositoryError.queryFailed("Ingest dedup row disappeared inside write transaction")
+            throw RepositoryError.queryFailed("Recopied row disappeared inside write transaction")
         }
-        return updated
+        return (updated, revived ? .inserted : .usage)
     }
 
     private func updateMetadataAndReturnCurrent(
@@ -1350,7 +1412,7 @@ actor SQLiteClipboardRepository {
             """
             SELECT id, type, content_hash, last_used_at, size_bytes, storage_ref
             FROM clipboard_items
-            WHERE is_pinned = 0 AND id IN (\(placeholders))
+            WHERE is_pinned = 0 AND deleted_at IS NULL AND id IN (\(placeholders))
             """
         )
         for (index, id) in ids.enumerated() {

@@ -60,7 +60,7 @@ Markdown fixtures with an empty storage root. No global clipboard is changed.
 python3 scripts/perf-scroll/compare_export.py \
   --baseline /path/to/v0.85.0/Scopy.app --candidate /path/to/candidate/Scopy.app \
   --candidate-commit COMMIT \
-  --fixture ScopyUITests/Fixtures/user_markdown_stress.md \
+  --fixture ScopyTests/Fixtures/Markdown/user_markdown_stress.md \
   --output /tmp/scopy-export-comparison
 ```
 

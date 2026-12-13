@@ -177,9 +177,8 @@ final class StorageCommitJournalTests: XCTestCase {
         _ = try await repository.updateItemNoteReturningItem(id: item.id, note: nil)
         _ = try await repository.updateItemNoteReturningItem(id: UUID(), note: "missing")
         _ = try await repository.incrementUsageReturningCurrent(id: UUID(), lastUsedAt: Date())
-        let missing = try await repository.deleteItem(id: UUID(), expectedUseCount: 1)
-        XCTAssertNil(missing.item)
-        XCTAssertNil(missing.storageRef)
+        let missing = try await repository.softDeleteItem(id: UUID(), deletedAt: Date())
+        XCTAssertFalse(missing.deleted)
         XCTAssertEqual(missing.mutationSeq, 1)
         _ = try await repository.commitDeletePlan(.empty)
         let unchangedPayload = try await repository.compareAndSwapItemPayload(

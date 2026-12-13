@@ -41,7 +41,7 @@ def drop_db(dbdir):
 def run_once(index):
     if os.path.exists(profile_json): os.remove(profile_json)
     dbdir=make_db()
-    env=dict(os.environ, USE_MOCK_SERVICE='0', SCOPY_SERVICE_DB_PATH=os.path.join(dbdir,'clipboard.db'), SCOPY_SERVICE_MONITOR_PASTEBOARD='ScopyProfile.'+str(os.getpid()),
+    env=dict(os.environ, SCOPY_SERVICE_DB_PATH=os.path.join(dbdir,'clipboard.db'), SCOPY_SERVICE_MONITOR_PASTEBOARD='ScopyProfile.'+str(os.getpid()),
              SCOPY_PROFILE_OPEN_PANEL='1', SCOPY_SCROLL_PROFILE=('0' if a.no_app_profile else '1'), SCOPY_PROFILE_MIN_SAMPLES='10', SCOPY_PROFILE_MAX_SAMPLES='131072', SCOPY_PROFILE_OUTPUT=profile_json)
     if a.mode=='fixed':
         env.update(SCOPY_PROFILE_FIXED_COMMAND_COUNT=str(a.commands), SCOPY_PROFILE_AUTO_SCROLL_STEP_PX=str(a.delta), SCOPY_PROFILE_WARM_ROUNDS=str(a.warm), SCOPY_PROFILE_DURATION_SEC='120')

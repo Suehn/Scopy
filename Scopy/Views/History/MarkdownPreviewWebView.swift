@@ -1,6 +1,7 @@
 import Foundation
 import SwiftUI
 import AppKit
+import UniformTypeIdentifiers
 import WebKit
 import ScopyKit
 import ScopyUISupport
@@ -193,7 +194,11 @@ enum MarkdownPreviewNavigationPolicy {
                 decisionHandler(.allow)
             }
         case .openExternally(let url):
-            _ = NSWorkspace.shared.open(url)
+            if url.isFileURL {
+                MarkdownPreviewLocalFileOpener.perform(MarkdownPreviewLocalFileOpener.action(for: url))
+            } else {
+                _ = NSWorkspace.shared.open(url)
+            }
             decisionHandler(.cancel)
         case .cancel:
             decisionHandler(.cancel)
@@ -273,6 +278,11 @@ enum MarkdownPreviewNavigationPolicy {
 
         var path = strippingTextPosition(from: components.path)
         guard path.hasPrefix("/"), !path.hasPrefix("//") else { return nil }
+        // `components.path` is already percent-decoded, so `%2E%2E` is caught here too. Rejecting dot segments
+        // before `~` expansion and standardization keeps the opened path exactly the one the link displays.
+        guard !path.split(separator: "/", omittingEmptySubsequences: false)
+            .contains(where: { $0 == ".." || $0 == "." })
+        else { return nil }
 
         if path == "/~" {
             path = FileManager.default.homeDirectoryForCurrentUser.path
@@ -297,6 +307,83 @@ enum MarkdownPreviewNavigationPolicy {
 
     private static func containsControlCharacters(_ string: String) -> Bool {
         string.unicodeScalars.contains { CharacterSet.controlCharacters.contains($0) }
+    }
+}
+
+/// Decides what an explicit click on a validated local file link may do. Ordinary documents open in their default
+/// application; anything that could execute or install code when opened (applications, packages, scripts, disk
+/// images, executables, location files) is only revealed in Finder, and a missing target does nothing.
+enum MarkdownPreviewLocalFileOpener {
+    enum Action: Equatable {
+        case open(URL)
+        case reveal(URL)
+        case reject
+    }
+
+    /// Extensions whose default handler runs, installs, mounts, or redirects to other content.
+    static let revealOnlyExtensions: Set<String> = [
+        "app", "pkg", "mpkg", "dmg", "workflow", "action", "prefpane", "xpc", "kext", "appex", "bundle", "plugin",
+        "framework", "saver", "qlgenerator", "mdimporter", "osax", "service", "shortcut", "mobileconfig",
+        "command", "sh", "zsh", "bash", "csh", "tcsh", "ksh", "fish", "py", "rb", "pl", "php",
+        "scpt", "scptd", "applescript", "osascript", "jar", "run", "bin", "tool", "terminal",
+        "fileloc", "webloc", "inetloc", "url", "dylib", "so"
+    ]
+
+    static func action(for fileURL: URL, fileManager: FileManager = .default) -> Action {
+        guard fileURL.isFileURL else { return .reject }
+        let resolvedURL = fileURL.resolvingSymlinksInPath()
+        var isDirectory: ObjCBool = false
+        guard fileManager.fileExists(atPath: resolvedURL.path, isDirectory: &isDirectory) else { return .reject }
+        // Opening a folder runs any attached Folder Actions and a package launches its handler, so both are revealed.
+        if isDirectory.boolValue { return .reveal(resolvedURL) }
+        let linkExtension = fileURL.pathExtension.lowercased()
+        let targetExtension = resolvedURL.pathExtension.lowercased()
+        if revealOnlyExtensions.contains(linkExtension) || revealOnlyExtensions.contains(targetExtension) {
+            return .reveal(resolvedURL)
+        }
+        // LaunchServices opens a recognized document type with its viewer regardless of the execute bit (common on
+        // FAT/exFAT volumes). Anything else that is executable, or is a Mach-O or `#!` file, would run in Terminal.
+        if !isInertDocumentType(extension: targetExtension),
+           fileManager.isExecutableFile(atPath: resolvedURL.path) || startsWithExecutableMagic(resolvedURL) {
+            return .reveal(resolvedURL)
+        }
+        return .open(resolvedURL)
+    }
+
+    private static func isInertDocumentType(extension pathExtension: String) -> Bool {
+        guard !pathExtension.isEmpty,
+              let type = UTType(filenameExtension: pathExtension),
+              !type.isDynamic
+        else {
+            return false
+        }
+        let activeTypes: [UTType] = [.executable, .script, .package, .bundle, .application]
+        guard !activeTypes.contains(where: { type.conforms(to: $0) }) else { return false }
+        return type.conforms(to: .content)
+    }
+
+    @MainActor
+    static func perform(_ action: Action) {
+        switch action {
+        case .open(let url):
+            _ = NSWorkspace.shared.open(url)
+        case .reveal(let url):
+            NSWorkspace.shared.activateFileViewerSelecting([url])
+        case .reject:
+            break
+        }
+    }
+
+    /// Mach-O (thin or universal) binaries and `#!` scripts run when opened even without an execute bit.
+    private static func startsWithExecutableMagic(_ url: URL) -> Bool {
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return false }
+        defer { try? handle.close() }
+        guard let header = try? handle.read(upToCount: 4), header.count >= 2 else { return false }
+        if header.starts(with: [0x23, 0x21]) { return true }
+        guard header.count == 4 else { return false }
+        let magic = header.withUnsafeBytes { $0.loadUnaligned(as: UInt32.self) }
+        let machOMagics: Set<UInt32> = [0xfeedface, 0xfeedfacf, 0xcefaedfe, 0xcffaedfe, 0xcafebabe, 0xbebafeca]
+        return machOMagics.contains(magic)
     }
 }
 

@@ -37,9 +37,14 @@ public protocol ClipboardServiceProtocol: AnyObject {
     /// Updates an item's note (used for file items).
     func updateNote(itemID: UUID, note: String?) async throws
 
-    /// Deletes only the usage the user selected. A newer copy retains the row; the returned
-    /// snapshot records that decision and its exact requested identity in the same transaction.
-    func delete(itemID: UUID, expectedUseCount: Int) async throws -> HistoryItemsSnapshot
+    /// Commits the deletion at once as a soft delete; the row stays restorable through
+    /// `undoDelete` until the backend purges it. Returns the mutation sequence at which the item
+    /// is absent.
+    func delete(itemID: UUID) async throws -> Int64
+
+    /// Restores a soft-deleted item unchanged and publishes it as a committed insert. The snapshot
+    /// misses the item when a recopy already revived it or the purge removed it.
+    func undoDelete(itemID: UUID) async throws -> HistoryItemsSnapshot
 
     /// Clears the history. Publishes the committed clear before returning; view state follows it.
     func clearAll() async throws

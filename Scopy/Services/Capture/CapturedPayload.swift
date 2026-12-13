@@ -75,10 +75,9 @@ public struct CapturedPayload: Sendable {
         }
 
         deinit {
-            // A single unlink cannot recurse into a directory substituted for our file. The
-            // temporary sibling may remain if the atomic write failed before its rename.
+            // A single unlink cannot recurse into a directory substituted for our file. A failed
+            // atomic write removes its own temporary sibling.
             _ = url.path.withCString { Darwin.unlink($0) }
-            _ = (url.path + ".tmp").withCString { Darwin.unlink($0) }
         }
     }
 

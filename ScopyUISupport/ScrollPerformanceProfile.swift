@@ -177,59 +177,6 @@ struct ScrollProfileStructuralMetrics {
     }
 }
 
-/// Stable JSON-facing description of the actual ordered rows used by a fixed profile workload.
-public struct ScrollProfileDatasetMetadata: Equatable, Sendable {
-    public let schema: String
-    public let datasetID: String
-    public let fingerprint: String
-    public let itemCount: Int
-    public let textItemCount: Int
-    public let imageItemCount: Int
-    public let pinnedItemCount: Int
-    public let uniqueItemIDCount: Int
-    public let minimumTextUTF8Bytes: Int
-    public let maximumTextUTF8Bytes: Int
-
-    public init(
-        schema: String,
-        datasetID: String,
-        fingerprint: String,
-        itemCount: Int,
-        textItemCount: Int,
-        imageItemCount: Int,
-        pinnedItemCount: Int,
-        uniqueItemIDCount: Int,
-        minimumTextUTF8Bytes: Int,
-        maximumTextUTF8Bytes: Int
-    ) {
-        self.schema = schema
-        self.datasetID = datasetID
-        self.fingerprint = fingerprint
-        self.itemCount = itemCount
-        self.textItemCount = textItemCount
-        self.imageItemCount = imageItemCount
-        self.pinnedItemCount = pinnedItemCount
-        self.uniqueItemIDCount = uniqueItemIDCount
-        self.minimumTextUTF8Bytes = minimumTextUTF8Bytes
-        self.maximumTextUTF8Bytes = maximumTextUTF8Bytes
-    }
-
-    var jsonPayload: [String: Any] {
-        [
-            "schema": schema,
-            "id": datasetID,
-            "fingerprint": fingerprint,
-            "item_count": itemCount,
-            "text_item_count": textItemCount,
-            "image_item_count": imageItemCount,
-            "pinned_item_count": pinnedItemCount,
-            "unique_item_id_count": uniqueItemIDCount,
-            "text_utf8_bytes_min": minimumTextUTF8Bytes,
-            "text_utf8_bytes_max": maximumTextUTF8Bytes
-        ]
-    }
-}
-
 enum ScrollProfileIngressOverflowDisposition: Sendable {
     case coalesced
     case dropped
@@ -420,12 +367,12 @@ public final class ScrollPerformanceProfile {
         let durationSeconds: TimeInterval
         let minSamples: Int
         let outputPath: String
-        let animationCallbackThresholdMultiplier: Double
-        let expectedAnimationCallbackIntervalMs: Double?
+        /// A callback interval longer than this multiple of the measured median counts as long.
+        let animationCallbackThresholdMultiplier: Double = 1.5
         let maxSamples: Int
         let autoScrollEnabled: Bool
         let autoScrollStepPx: Double
-        let autoScrollIntervalSeconds: TimeInterval
+        let autoScrollIntervalSeconds: TimeInterval = 1.0 / 60.0
         let fixedCommandCount: Int?
         let warmRoundCount: Int
         let startNotificationName: String?
@@ -435,18 +382,12 @@ public final class ScrollPerformanceProfile {
             let durationSeconds = parseDouble(env["SCOPY_PROFILE_DURATION_SEC"]) ?? 6.0
             let minSamples = max(30, parseInt(env["SCOPY_PROFILE_MIN_SAMPLES"]) ?? 180)
             let outputPath = env["SCOPY_PROFILE_OUTPUT"] ?? "/tmp/scopy_scroll_profile.json"
-            let animationCallbackThresholdMultiplier =
-                parseDouble(env["SCOPY_PROFILE_CALLBACK_THRESHOLD_MULTIPLIER"])
-                ?? 1.5
-            let expectedAnimationCallbackIntervalMs =
-                parseDouble(env["SCOPY_PROFILE_EXPECTED_CALLBACK_INTERVAL_MS"])
             let maxSamples = max(500, parseInt(env["SCOPY_PROFILE_MAX_SAMPLES"]) ?? 2000)
             let fixedCommandCount = parseInt(env["SCOPY_PROFILE_FIXED_COMMAND_COUNT"])
                 .flatMap { $0 > 0 ? $0 : nil }
             let autoScrollEnabled = fixedCommandCount != nil ||
                 (parseBool(env["SCOPY_PROFILE_AUTO_SCROLL"]) ?? false)
             let autoScrollStepPx = parseDouble(env["SCOPY_PROFILE_AUTO_SCROLL_STEP_PX"]) ?? 36.0
-            let autoScrollIntervalSeconds = parseDouble(env["SCOPY_PROFILE_AUTO_SCROLL_INTERVAL_SEC"]) ?? (1.0 / 60.0)
             let warmRoundCount = max(0, parseInt(env["SCOPY_PROFILE_WARM_ROUNDS"]) ?? 2)
             let startNotificationName = normalized(env["SCOPY_PROFILE_START_NOTIFICATION"])
 
@@ -455,12 +396,9 @@ public final class ScrollPerformanceProfile {
                 durationSeconds: durationSeconds,
                 minSamples: minSamples,
                 outputPath: outputPath,
-                animationCallbackThresholdMultiplier: animationCallbackThresholdMultiplier,
-                expectedAnimationCallbackIntervalMs: expectedAnimationCallbackIntervalMs,
                 maxSamples: maxSamples,
                 autoScrollEnabled: autoScrollEnabled,
                 autoScrollStepPx: autoScrollStepPx,
-                autoScrollIntervalSeconds: autoScrollIntervalSeconds,
                 fixedCommandCount: fixedCommandCount,
                 warmRoundCount: warmRoundCount,
                 startNotificationName: startNotificationName
@@ -842,11 +780,6 @@ public final class ScrollPerformanceProfile {
     private var workloadLoadedCount = 0
     private var workloadTotalCount = 0
     private var workloadCanLoadMore = false
-    private var workloadSearchEvidenceCount = 0
-    private var workloadSearchQuery = ""
-    private var workloadSearchMode = ""
-    private var workloadSearchReady = false
-    private var workloadDatasetMetadata: ScrollProfileDatasetMetadata?
     private var latestActiveSlotCount = 0
     private var latestSuppressedCandidateCount = 0
     private var isStartNotificationObserverInstalled = false
@@ -877,7 +810,6 @@ public final class ScrollPerformanceProfile {
 
     private init(config: Config = .load()) {
         self.config = config
-        self.expectedAnimationCallbackIntervalMs = config.expectedAnimationCallbackIntervalMs
         self.animationCallbackIntervalsMs = BoundedRingBuffer(capacity: config.maxSamples)
         self.scrollSpeedSamples = BoundedRingBuffer(capacity: config.maxSamples)
         self.timingEvents = BoundedRingBuffer(capacity: config.maxSamples)
@@ -911,28 +843,16 @@ public final class ScrollPerformanceProfile {
     public func setListWorkloadMetadata(
         loadedCount: Int,
         totalCount: Int,
-        canLoadMore: Bool,
-        searchEvidenceCount: Int = 0,
-        searchQuery: String = "",
-        searchMode: String = "",
-        searchReady: Bool = false,
-        dataset: ScrollProfileDatasetMetadata? = nil
+        canLoadMore: Bool
     ) {
         guard config.enabled else { return }
         workloadLoadedCount = max(0, loadedCount)
         workloadTotalCount = max(0, totalCount)
         workloadCanLoadMore = canLoadMore
-        workloadSearchEvidenceCount = max(0, searchEvidenceCount)
-        workloadSearchQuery = searchQuery
-        workloadSearchMode = searchMode
-        workloadSearchReady = searchReady
-        workloadDatasetMetadata = dataset
     }
 
-    /// Releases a configured start barrier only after the owning view has verified that its
-    /// asynchronous setup is complete. This is intentionally separate from attachment so a
-    /// profile cannot sample the unfiltered list while an active-search workload is still loading.
-    public func beginAutoScrollAfterReadiness() {
+    /// Releases the configured start barrier when its distributed notification arrives.
+    private func beginAutoScrollAfterReadiness() {
         guard config.enabled,
               config.startNotificationName != nil,
               !didReceiveStartNotification else { return }
@@ -1350,16 +1270,9 @@ public final class ScrollPerformanceProfile {
             "live_scroll_animation_callback_count": liveScrollCallbackCount
         ]
         let configPayload: [String: Any] = [
-            "mock_dataset_id": env["SCOPY_MOCK_DATASET_ID"] ?? "",
-            "mock_item_count": env["SCOPY_MOCK_ITEM_COUNT"] ?? "",
-            "mock_image_count": env["SCOPY_MOCK_IMAGE_COUNT"] ?? "",
-            "mock_text_length": env["SCOPY_MOCK_TEXT_LENGTH"] ?? "",
-            "mock_show_thumbnails": env["SCOPY_MOCK_SHOW_THUMBNAILS"] ?? "",
             "profile_accessibility": env["SCOPY_PROFILE_ACCESSIBILITY"] ?? "",
             "profile_auto_scroll": env["SCOPY_PROFILE_AUTO_SCROLL"] ?? "",
-            "source_fingerprint": env["SCOPY_PROFILE_SOURCE_FINGERPRINT"] ?? "",
             "executable_fingerprint": Self.currentExecutableFingerprint(),
-            "runner_executable_fingerprint": env["SCOPY_PROFILE_EXECUTABLE_FINGERPRINT"] ?? "",
             "build_configuration": Self.buildConfiguration,
             "fixed_command_count": config.fixedCommandCount ?? 0,
             "max_samples": config.maxSamples,
@@ -1369,7 +1282,7 @@ public final class ScrollPerformanceProfile {
             "auto_scroll_step_px": config.autoScrollStepPx,
             "warm_round_count": config.warmRoundCount
         ]
-        var fixedWorkloadPayload: [String: Any] = [
+        let fixedWorkloadPayload: [String: Any] = [
             "enabled": config.fixedCommandCount != nil,
             "command_target": config.fixedCommandCount ?? 0,
             "command_count": fixedWorkloadCommandCount,
@@ -1387,19 +1300,11 @@ public final class ScrollPerformanceProfile {
             "completed": fixedWorkloadCompleted,
             "loaded_count": workloadLoadedCount,
             "total_count": workloadTotalCount,
-            "can_load_more": workloadCanLoadMore,
-            "search_evidence_count": workloadSearchEvidenceCount,
-            "search_query": workloadSearchQuery,
-            "search_mode": workloadSearchMode,
-            "search_ready": workloadSearchReady
+            "can_load_more": workloadCanLoadMore
         ]
-        if let workloadDatasetMetadata {
-            fixedWorkloadPayload["dataset"] = workloadDatasetMetadata.jsonPayload
-        }
 
         var payload = callbackMetrics
         payload["timestamp"] = ISO8601DateFormatter().string(from: Date())
-        payload["profile_scenario"] = env["SCOPY_PROFILE_SCENARIO"] ?? ""
         payload["duration_seconds"] = elapsedSeconds
         payload["scroll_speed_px_per_sec"] = speedPayload
         payload["timing_buckets_ms"] = bucketStats
@@ -1783,7 +1688,7 @@ public final class ScrollPerformanceProfile {
         startTimestamp = nil
         lastAnimationCallbackTimestamp = nil
         lastScrollOffset = scrollView?.contentView.bounds.origin.y
-        expectedAnimationCallbackIntervalMs = config.expectedAnimationCallbackIntervalMs
+        expectedAnimationCallbackIntervalMs = nil
         animationCallbackIntervalsMs = BoundedRingBuffer(capacity: config.maxSamples)
         animationCallbackIntervalTotalMs = 0
         scrollSpeedSamples = BoundedRingBuffer(capacity: config.maxSamples)

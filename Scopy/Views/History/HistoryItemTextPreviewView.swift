@@ -601,7 +601,7 @@ struct HistoryItemTextPreviewView: View {
             case .failure(let error):
                 model.exportFailed = true
                 model.exportErrorMessage = error.localizedDescription
-                ScopyLog.ui.error("Export failed: \(error.localizedDescription, privacy: .public)")
+                ScopyLog.ui.error("Export failed: \(error.localizedDescription, privacy: .private)")
                 model.exportFeedbackTask?.cancel()
                 model.exportFeedbackTask = Task { @MainActor in
                     try? await Task.sleep(nanoseconds: 1_500_000_000)

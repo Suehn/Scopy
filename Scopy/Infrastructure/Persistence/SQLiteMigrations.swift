@@ -1,7 +1,7 @@
 import Foundation
 
 enum SQLiteMigrations {
-    static let currentUserVersion: Int32 = 9
+    static let currentUserVersion: Int32 = 10
 
     static func migrateIfNeeded(_ connection: SQLiteConnection) throws {
         let userVersion = try readUserVersion(connection)
@@ -34,8 +34,10 @@ enum SQLiteMigrations {
         if userVersion < 8 {
             try setupIngestReceipts(connection)
         }
-        if userVersion < 9 {
-            try setupPlainTextBytesIndex(connection)
+        // Version 9 added `idx_plain_text_bytes`; version 10 rebuilds it as a live-row partial
+        // index together with the soft-delete column, so a v8 database skips the v9 build.
+        if userVersion < 10 {
+            try setupSoftDelete(connection)
         }
 
         try connection.execute("PRAGMA user_version = \(currentUserVersion)")
@@ -64,18 +66,133 @@ enum SQLiteMigrations {
                 storage_ref TEXT,
                 raw_data BLOB,
                 note TEXT,
-                file_size_bytes INTEGER
+                file_size_bytes INTEGER,
+                deleted_at REAL
             )
             """
         )
     }
 
-    private static func setupPlainTextBytesIndex(_ connection: SQLiteConnection) throws {
-        // Expression index so corpus-metrics aggregates (COUNT/AVG/MAX over plain-text byte
-        // length) run as an index-only scan instead of reading every row's text payload.
-        // The expression must stay byte-identical to the one in SearchReadStore.corpusMetrics.
+    /// Soft delete: `deleted_at` is NULL for a live row and the deletion time (epoch seconds) for a
+    /// row that stays in the table until its undo window ends and a purge removes it. Live reads
+    /// filter `deleted_at IS NULL`; the FTS tables keep every row, so their external-content
+    /// integrity holds and the physical purge removes the FTS entries through the delete triggers.
+    private static func setupSoftDelete(_ connection: SQLiteConnection) throws {
+        try addColumnIfNeeded(connection, table: "clipboard_items", column: "deleted_at", type: "REAL")
         try connection.execute(
-            "CREATE INDEX IF NOT EXISTS idx_plain_text_bytes ON clipboard_items(LENGTH(CAST(plain_text AS BLOB)))"
+            "CREATE INDEX IF NOT EXISTS idx_deleted_at ON clipboard_items(deleted_at) WHERE deleted_at IS NOT NULL"
+        )
+        // Live-row partial indexes stay index-only for the recency scans and corpus metrics: the
+        // queries repeat the `deleted_at IS NULL` predicate, which the index already guarantees.
+        // The expression must stay byte-identical to the one in SearchReadStore.corpusMetrics.
+        try connection.execute("DROP INDEX IF EXISTS idx_recent_order")
+        try connection.execute(
+            """
+            CREATE INDEX idx_recent_order ON clipboard_items(is_pinned DESC, last_used_at DESC, id ASC)
+            WHERE deleted_at IS NULL
+            """
+        )
+        try connection.execute("DROP INDEX IF EXISTS idx_plain_text_bytes")
+        try connection.execute(
+            """
+            CREATE INDEX idx_plain_text_bytes ON clipboard_items(LENGTH(CAST(plain_text AS BLOB)))
+            WHERE deleted_at IS NULL
+            """
+        )
+        try setupLiveCounterTriggers(connection)
+    }
+
+    /// The `scopy_meta` counters describe live rows only. One trigger per statement kind removes
+    /// the old row's live contribution and adds the new row's, so soft delete, restore, recopy
+    /// revival, pin, and size changes, alone or together, keep every counter exact. A purge of a
+    /// soft-deleted row contributes nothing. Triggers must NOT touch mutation_seq (bumped exactly
+    /// once per commit in code).
+    private static func setupLiveCounterTriggers(_ connection: SQLiteConnection) throws {
+        for legacy in [
+            "scopy_meta_clipboard_ai", "scopy_meta_clipboard_ad",
+            "scopy_meta_clipboard_au_size", "scopy_meta_clipboard_au_pinned",
+            "scopy_meta_clipboard_ai_external", "scopy_meta_clipboard_ad_external",
+            "scopy_meta_clipboard_au_external", "scopy_meta_clipboard_au",
+        ] {
+            try connection.execute("DROP TRIGGER IF EXISTS \(legacy)")
+        }
+
+        let external = { (row: String) in
+            "CASE WHEN \(row).storage_ref IS NOT NULL AND \(row).storage_ref <> '' THEN \(row).size_bytes ELSE 0 END"
+        }
+        try connection.execute(
+            """
+            CREATE TRIGGER scopy_meta_clipboard_ai
+            AFTER INSERT ON clipboard_items
+            WHEN NEW.deleted_at IS NULL
+            BEGIN
+                UPDATE scopy_meta
+                SET item_count = item_count + 1,
+                    unpinned_count = unpinned_count + CASE WHEN NEW.is_pinned = 0 THEN 1 ELSE 0 END,
+                    total_size_bytes = total_size_bytes + NEW.size_bytes,
+                    external_size_bytes = external_size_bytes + \(external("NEW"))
+                WHERE id = 1;
+            END
+            """
+        )
+        try connection.execute(
+            """
+            CREATE TRIGGER scopy_meta_clipboard_ad
+            AFTER DELETE ON clipboard_items
+            WHEN OLD.deleted_at IS NULL
+            BEGIN
+                UPDATE scopy_meta
+                SET item_count = item_count - 1,
+                    unpinned_count = unpinned_count - CASE WHEN OLD.is_pinned = 0 THEN 1 ELSE 0 END,
+                    total_size_bytes = total_size_bytes - OLD.size_bytes,
+                    external_size_bytes = external_size_bytes - \(external("OLD"))
+                WHERE id = 1;
+            END
+            """
+        )
+        try connection.execute(
+            """
+            CREATE TRIGGER scopy_meta_clipboard_au
+            AFTER UPDATE OF deleted_at, is_pinned, size_bytes, storage_ref ON clipboard_items
+            BEGIN
+                UPDATE scopy_meta
+                SET item_count = item_count
+                        - CASE WHEN OLD.deleted_at IS NULL THEN 1 ELSE 0 END
+                        + CASE WHEN NEW.deleted_at IS NULL THEN 1 ELSE 0 END,
+                    unpinned_count = unpinned_count
+                        - CASE WHEN OLD.deleted_at IS NULL AND OLD.is_pinned = 0 THEN 1 ELSE 0 END
+                        + CASE WHEN NEW.deleted_at IS NULL AND NEW.is_pinned = 0 THEN 1 ELSE 0 END,
+                    total_size_bytes = total_size_bytes
+                        - CASE WHEN OLD.deleted_at IS NULL THEN OLD.size_bytes ELSE 0 END
+                        + CASE WHEN NEW.deleted_at IS NULL THEN NEW.size_bytes ELSE 0 END,
+                    external_size_bytes = external_size_bytes
+                        - CASE WHEN OLD.deleted_at IS NULL THEN \(external("OLD")) ELSE 0 END
+                        + CASE WHEN NEW.deleted_at IS NULL THEN \(external("NEW")) ELSE 0 END
+                WHERE id = 1;
+            END
+            """
+        )
+
+        // Recount once (O(n)) so an upgraded database starts from exact live totals.
+        try connection.execute(
+            """
+            UPDATE scopy_meta
+            SET item_count = (SELECT COUNT(*) FROM clipboard_items WHERE deleted_at IS NULL),
+                unpinned_count = (
+                    SELECT COUNT(*) FROM clipboard_items WHERE deleted_at IS NULL AND is_pinned = 0
+                ),
+                total_size_bytes = COALESCE(
+                    (SELECT SUM(size_bytes) FROM clipboard_items WHERE deleted_at IS NULL), 0
+                ),
+                external_size_bytes = COALESCE(
+                    (
+                        SELECT SUM(size_bytes) FROM clipboard_items
+                        WHERE deleted_at IS NULL AND storage_ref IS NOT NULL AND storage_ref <> ''
+                    ),
+                    0
+                )
+            WHERE id = 1
+            """
         )
     }
 
@@ -106,157 +223,22 @@ enum SQLiteMigrations {
         try connection.execute("INSERT OR IGNORE INTO scopy_meta (id, mutation_seq) VALUES (1, 0)")
     }
 
+    /// Counter columns only; `setupLiveCounterTriggers` (version 10) installs their triggers and
+    /// recounts them, and runs for every database that predates these columns.
     private static func setupMetaCounters(_ connection: SQLiteConnection) throws {
         try addColumnIfNeeded(connection, table: "scopy_meta", column: "item_count", type: "INTEGER NOT NULL DEFAULT 0")
         try addColumnIfNeeded(connection, table: "scopy_meta", column: "unpinned_count", type: "INTEGER NOT NULL DEFAULT 0")
         try addColumnIfNeeded(connection, table: "scopy_meta", column: "total_size_bytes", type: "INTEGER NOT NULL DEFAULT 0")
-
-        // Backfill counters (one-time O(n)).
-        try connection.execute(
-            """
-            UPDATE scopy_meta
-            SET item_count = (SELECT COUNT(*) FROM clipboard_items),
-                unpinned_count = (SELECT COUNT(*) FROM clipboard_items WHERE is_pinned = 0),
-                total_size_bytes = COALESCE((SELECT SUM(size_bytes) FROM clipboard_items), 0)
-            WHERE id = 1
-            """
-        )
-
-        // Triggers keep counters exact. Must NOT touch mutation_seq (bumped exactly once per commit in code).
-        try connection.execute(
-            """
-            CREATE TRIGGER IF NOT EXISTS scopy_meta_clipboard_ai
-            AFTER INSERT ON clipboard_items
-            BEGIN
-                UPDATE scopy_meta
-                SET item_count = item_count + 1,
-                    unpinned_count = unpinned_count + CASE WHEN NEW.is_pinned = 0 THEN 1 ELSE 0 END,
-                    total_size_bytes = total_size_bytes + NEW.size_bytes
-                WHERE id = 1;
-            END
-            """
-        )
-
-        try connection.execute(
-            """
-            CREATE TRIGGER IF NOT EXISTS scopy_meta_clipboard_ad
-            AFTER DELETE ON clipboard_items
-            BEGIN
-                UPDATE scopy_meta
-                SET item_count = item_count - 1,
-                    unpinned_count = unpinned_count - CASE WHEN OLD.is_pinned = 0 THEN 1 ELSE 0 END,
-                    total_size_bytes = total_size_bytes - OLD.size_bytes
-                WHERE id = 1;
-            END
-            """
-        )
-
-        try connection.execute(
-            """
-            CREATE TRIGGER IF NOT EXISTS scopy_meta_clipboard_au_size
-            AFTER UPDATE OF size_bytes ON clipboard_items
-            WHEN OLD.size_bytes IS NOT NEW.size_bytes
-            BEGIN
-                UPDATE scopy_meta
-                SET total_size_bytes = total_size_bytes + (NEW.size_bytes - OLD.size_bytes)
-                WHERE id = 1;
-            END
-            """
-        )
-
-        try connection.execute(
-            """
-            CREATE TRIGGER IF NOT EXISTS scopy_meta_clipboard_au_pinned
-            AFTER UPDATE OF is_pinned ON clipboard_items
-            WHEN OLD.is_pinned IS NOT NEW.is_pinned
-            BEGIN
-                UPDATE scopy_meta
-                SET unpinned_count = unpinned_count
-                    + (CASE WHEN NEW.is_pinned = 0 THEN 1 ELSE 0 END)
-                    - (CASE WHEN OLD.is_pinned = 0 THEN 1 ELSE 0 END)
-                WHERE id = 1;
-            END
-            """
-        )
     }
 
     private static func setupMetaExternalSizeCounter(_ connection: SQLiteConnection) throws {
         try addColumnIfNeeded(connection, table: "scopy_meta", column: "external_size_bytes", type: "INTEGER NOT NULL DEFAULT 0")
-
-        try connection.execute(
-            """
-            UPDATE scopy_meta
-            SET external_size_bytes = COALESCE(
-                (
-                    SELECT SUM(size_bytes)
-                    FROM clipboard_items
-                    WHERE storage_ref IS NOT NULL AND storage_ref <> ''
-                ),
-                0
-            )
-            WHERE id = 1
-            """
-        )
-
-        try connection.execute(
-            """
-            CREATE TRIGGER IF NOT EXISTS scopy_meta_clipboard_ai_external
-            AFTER INSERT ON clipboard_items
-            BEGIN
-                UPDATE scopy_meta
-                SET external_size_bytes = external_size_bytes
-                    + CASE
-                        WHEN NEW.storage_ref IS NOT NULL AND NEW.storage_ref <> '' THEN NEW.size_bytes
-                        ELSE 0
-                    END
-                WHERE id = 1;
-            END
-            """
-        )
-
-        try connection.execute(
-            """
-            CREATE TRIGGER IF NOT EXISTS scopy_meta_clipboard_ad_external
-            AFTER DELETE ON clipboard_items
-            BEGIN
-                UPDATE scopy_meta
-                SET external_size_bytes = external_size_bytes
-                    - CASE
-                        WHEN OLD.storage_ref IS NOT NULL AND OLD.storage_ref <> '' THEN OLD.size_bytes
-                        ELSE 0
-                    END
-                WHERE id = 1;
-            END
-            """
-        )
-
-        try connection.execute(
-            """
-            CREATE TRIGGER IF NOT EXISTS scopy_meta_clipboard_au_external
-            AFTER UPDATE OF size_bytes, storage_ref ON clipboard_items
-            WHEN OLD.size_bytes IS NOT NEW.size_bytes OR OLD.storage_ref IS NOT NEW.storage_ref
-            BEGIN
-                UPDATE scopy_meta
-                SET external_size_bytes = external_size_bytes
-                    - CASE
-                        WHEN OLD.storage_ref IS NOT NULL AND OLD.storage_ref <> '' THEN OLD.size_bytes
-                        ELSE 0
-                    END
-                    + CASE
-                        WHEN NEW.storage_ref IS NOT NULL AND NEW.storage_ref <> '' THEN NEW.size_bytes
-                        ELSE 0
-                    END
-                WHERE id = 1;
-            END
-            """
-        )
     }
 
     private static func createIndexes(_ connection: SQLiteConnection) throws {
         try connection.execute("CREATE INDEX IF NOT EXISTS idx_created_at ON clipboard_items(created_at DESC)")
         try connection.execute("CREATE INDEX IF NOT EXISTS idx_last_used_at ON clipboard_items(last_used_at DESC)")
         try connection.execute("CREATE INDEX IF NOT EXISTS idx_pinned ON clipboard_items(is_pinned DESC, last_used_at DESC)")
-        try connection.execute("CREATE INDEX IF NOT EXISTS idx_recent_order ON clipboard_items(is_pinned DESC, last_used_at DESC, id ASC)")
         try connection.execute("CREATE INDEX IF NOT EXISTS idx_content_hash ON clipboard_items(content_hash)")
         try connection.execute("CREATE INDEX IF NOT EXISTS idx_type ON clipboard_items(type)")
         try connection.execute("CREATE INDEX IF NOT EXISTS idx_app ON clipboard_items(app_bundle_id)")

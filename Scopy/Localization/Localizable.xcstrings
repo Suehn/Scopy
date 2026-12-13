@@ -1002,9 +1002,6 @@
         }
       }
     },
-    "Export Harness": {
-      "shouldTranslate": false
-    },
     "Export PNG": {
       "localizations": {
         "zh-Hans": {
@@ -1209,9 +1206,6 @@
         }
       }
     },
-    "History Item Harness": {
-      "shouldTranslate": false
-    },
     "History item limit": {
       "localizations": {
         "zh-Hans": {
@@ -1371,9 +1365,6 @@
           }
         }
       }
-    },
-    "List Live Scroll Observer Harness": {
-      "shouldTranslate": false
     },
     "Loading history failed": {
       "localizations": {
@@ -2500,13 +2491,7 @@
         }
       }
     },
-    "airDrop=%lld": {
-      "shouldTranslate": false
-    },
     "changeCount jumps": {
-      "shouldTranslate": false
-    },
-    "codexPaste=%lld": {
       "shouldTranslate": false
     },
     "exporting": {
@@ -2518,25 +2503,10 @@
     "idle": {
       "shouldTranslate": false
     },
-    "noteUpdates=%lld": {
-      "shouldTranslate": false
-    },
     "off": {
       "shouldTranslate": false
     },
     "on": {
-      "shouldTranslate": false
-    },
-    "openFolder=%lld": {
-      "shouldTranslate": false
-    },
-    "optimize=%lld": {
-      "shouldTranslate": false
-    },
-    "pin=%lld": {
-      "shouldTranslate": false
-    },
-    "pinPreview=%@": {
       "shouldTranslate": false
     },
     "pngquant is bundled with Scopy. Click the optimize button on an image row to compress that image in place, or compress new images automatically before they are saved to history. Both use the same parameters.": {
@@ -2558,15 +2528,6 @@
           }
         }
       }
-    },
-    "popover=%@": {
-      "shouldTranslate": false
-    },
-    "popoverRequest=%@": {
-      "shouldTranslate": false
-    },
-    "select=%lld": {
-      "shouldTranslate": false
     },
     "selected": {
       "shouldTranslate": false

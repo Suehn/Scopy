@@ -279,11 +279,13 @@ final class SearchReadStore {
     }
 
     func corpusMetrics() throws -> CorpusMetrics {
-        // Served as an index-only scan by idx_plain_text_bytes (see SQLiteMigrations); the
-        // aggregate expression must stay byte-identical to that index's expression.
+        // Served as an index-only scan by the live-row partial idx_plain_text_bytes (see
+        // SQLiteMigrations); the aggregate expression must stay byte-identical to that index's
+        // expression, and the predicate must imply its `deleted_at IS NULL`.
         let sql = """
             SELECT COUNT(*), AVG(LENGTH(CAST(plain_text AS BLOB))), MAX(LENGTH(CAST(plain_text AS BLOB)))
             FROM clipboard_items
+            WHERE deleted_at IS NULL
         """
         let stmt = try prepare(sql)
         defer { stmt.reset() }
@@ -305,6 +307,7 @@ final class SearchReadStore {
         let sql = """
             SELECT \(ClipboardItemRow.summaryColumns)
             FROM clipboard_items
+            WHERE deleted_at IS NULL
             ORDER BY is_pinned DESC, last_used_at DESC, id ASC
             LIMIT ? OFFSET ?
         """
@@ -337,6 +340,7 @@ final class SearchReadStore {
             SELECT \(ClipboardItemRow.qualifiedSummaryColumns)
             FROM ids
             JOIN clipboard_items ON clipboard_items.id = ids.id
+            WHERE clipboard_items.deleted_at IS NULL
             ORDER BY ids.ord
         """
         let stmt = try prepare(sql)
@@ -357,7 +361,7 @@ final class SearchReadStore {
         var sql = """
             SELECT \(ClipboardItemRow.summaryColumns)
             FROM clipboard_items
-            WHERE 1 = 1
+            WHERE deleted_at IS NULL
         """
         var params: [String] = []
         filters.append(to: &sql, params: &params)
@@ -374,7 +378,7 @@ final class SearchReadStore {
             SELECT \(ClipboardItemRow.qualifiedSummaryColumns)
             FROM clipboard_fts
             JOIN clipboard_items ON clipboard_items.rowid = clipboard_fts.rowid
-            WHERE clipboard_fts MATCH ?
+            WHERE clipboard_fts MATCH ? AND clipboard_items.deleted_at IS NULL
         """
         var params: [String] = [ftsQuery]
         filters.append(to: &sql, params: &params, column: "clipboard_items.")
@@ -396,7 +400,7 @@ final class SearchReadStore {
             SELECT clipboard_items.id
             FROM clipboard_fts
             JOIN clipboard_items ON clipboard_items.rowid = clipboard_fts.rowid
-            WHERE clipboard_fts MATCH ?
+            WHERE clipboard_fts MATCH ? AND clipboard_items.deleted_at IS NULL
             ORDER BY clipboard_items.is_pinned DESC, clipboard_items.last_used_at DESC
             LIMIT ?
         """
@@ -442,7 +446,7 @@ final class SearchReadStore {
             sql = """
                 SELECT \(ClipboardItemRow.summaryColumns)
                 FROM clipboard_items INDEXED BY idx_pinned
-                WHERE 1 = 1
+                WHERE deleted_at IS NULL
             """
             filters.append(to: &sql, params: &params)
             appendTokenFilter(primary)
@@ -459,7 +463,7 @@ final class SearchReadStore {
                            instr(plain_text, ?) AS plainPos,
                            instr(coalesce(note, ''), ?) AS notePos
                     FROM clipboard_items INDEXED BY idx_pinned
-                    WHERE 1 = 1
+                    WHERE deleted_at IS NULL
             """
             params.append(primary)
             params.append(primary)
@@ -487,7 +491,7 @@ final class SearchReadStore {
                    clipboard_items.plain_text, clipboard_items.note
             FROM clipboard_fts_trigram
             JOIN clipboard_items ON clipboard_items.rowid = clipboard_fts_trigram.rowid
-            WHERE clipboard_fts_trigram MATCH ?
+            WHERE clipboard_fts_trigram MATCH ? AND clipboard_items.deleted_at IS NULL
         """
         var params = [Self.trigramFTSQuery(tokens: tokens)]
         filters.append(to: &sql, params: &params)
@@ -584,7 +588,11 @@ final class SearchReadStore {
         keyset: String = "",
         params: inout [String]
     ) -> String {
-        var sql = "SELECT rowid, id, is_pinned, last_used_at FROM clipboard_items INDEXED BY idx_recent_order WHERE 1 = 1"
+        // The predicate must imply the partial index's own, or SQLite cannot use it.
+        var sql = """
+            SELECT rowid, id, is_pinned, last_used_at FROM clipboard_items INDEXED BY idx_recent_order
+            WHERE deleted_at IS NULL
+            """
         sql += keyset
         if let candidateIDStrings {
             sql += " AND id IN (SELECT value FROM json_each(?))"
@@ -954,7 +962,9 @@ final class SearchReadStore {
         do {
             return try withReadSnapshot(connection: conn) { mutationSeq in
                 var index = ShortQueryIndex(reserveSlots: reserveSlots)
-                let stmt = try conn.prepare("SELECT id, type, content_hash, plain_text, note FROM clipboard_items")
+                let stmt = try conn.prepare(
+                    "SELECT id, type, content_hash, plain_text, note FROM clipboard_items WHERE deleted_at IS NULL"
+                )
                 defer { stmt.reset() }
                 var row = 0
                 while try stmt.step() {
@@ -1010,7 +1020,9 @@ final class SearchReadStore {
 
     private static func buildFullIndex(connection: SQLiteConnection, reserveSlots: Int) throws -> FullFuzzyIndex {
         var index = FullFuzzyIndex(reserveSlots: reserveSlots)
-        let stmt = try connection.prepare("SELECT \(ClipboardItemRow.summaryColumns) FROM clipboard_items")
+        let stmt = try connection.prepare(
+            "SELECT \(ClipboardItemRow.summaryColumns) FROM clipboard_items WHERE deleted_at IS NULL"
+        )
         defer { stmt.reset() }
         var row = 0
         while try stmt.step() {
@@ -1056,18 +1068,75 @@ final class SearchReadStore {
         !tokens.isEmpty && tokens.allSatisfy { $0.count >= 3 }
     }
 
-    /// Each non-empty token as a quoted phrase, joined with `AND`.
+    /// Each token's lookup, joined with `AND`. A token is looked up in its composed and decomposed
+    /// forms; one with ";" or "`" also with their canonical singletons U+037E and U+1FEF, which the
+    /// tokenizer keeps apart; and one with "i\u{307}" also with U+0130 ("İ"), whose lowercase is
+    /// those two scalars while the tokenizer keeps U+0130 as one.
     private static func trigramFTSQuery(tokens: [String]) -> String {
         tokens.map { token in
-            var forms = [token]
-            for form in [token.precomposedStringWithCanonicalMapping, token.decomposedStringWithCanonicalMapping]
-            where !forms.contains(where: { $0.unicodeScalars.elementsEqual(form.unicodeScalars) }) {
-                forms.append(form)
+            var forms: [String] = []
+            func add(_ form: String) {
+                if !forms.contains(where: { $0.unicodeScalars.elementsEqual(form.unicodeScalars) }) {
+                    forms.append(form)
+                }
             }
-            let phrases = forms.map { "\"" + $0.replacingOccurrences(of: "\"", with: "\"\"") + "\"" }
-            return phrases.count == 1 ? phrases[0] : "(" + phrases.joined(separator: " OR ") + ")"
+            add(token)
+            add(token.precomposedStringWithCanonicalMapping)
+            add(token.decomposedStringWithCanonicalMapping)
+            if token.contains(";") || token.contains("`") {
+                for form in forms {
+                    add(form.replacingOccurrences(of: ";", with: "\u{37E}").replacingOccurrences(of: "`", with: "\u{1FEF}"))
+                }
+            }
+            if token.contains("i\u{307}") {
+                for form in forms {
+                    add(form.replacingOccurrences(of: "i\u{307}", with: "\u{130}"))
+                }
+            }
+            let lookups = forms.map(trigramLookup)
+            return lookups.count == 1 ? lookups[0] : "(" + lookups.joined(separator: " OR ") + ")"
         }
         .joined(separator: " AND ")
+    }
+
+    /// One form as a quoted phrase. The tokenizer folds case with Unicode 6.1 tables, so a capital
+    /// whose case pair arrived in Unicode 7.0 or later (Cherokee, Georgian Mtavruli, Adlam, Osage
+    /// and others) stays apart from the lowercase letter a query carries. A form with such a letter
+    /// is looked up instead as its trigrams, every third one and the last, each with the capital
+    /// alternatives: a superset of the phrase's rows that the substring check then narrows.
+    private static func trigramLookup(_ form: String) -> String {
+        let scalars = Array(form.unicodeScalars)
+        let capitals = scalars.map(unfoldedCapital)
+        guard scalars.count >= 3, capitals.contains(where: { $0 != nil }) else { return ftsPhrase(form) }
+        // Cap the FTS5 expression size on very long queries; fewer AND terms remain a sound superset.
+        var starts = Array(stride(from: 0, to: scalars.count - 2, by: 3).prefix(32))
+        if let last = starts.last, last + 3 < scalars.count {
+            starts.append(scalars.count - 3)
+        }
+        let trigrams = starts.map { start in
+            var variants = [""]
+            for index in start..<(start + 3) {
+                let options = [scalars[index]] + (capitals[index].map { [$0] } ?? [])
+                variants = variants.flatMap { prefix in options.map { prefix + String($0) } }
+            }
+            return variants.count == 1 ? ftsPhrase(variants[0]) : "(" + variants.map(ftsPhrase).joined(separator: " OR ") + ")"
+        }
+        return trigrams.count == 1 ? trigrams[0] : "(" + trigrams.joined(separator: " AND ") + ")"
+    }
+
+    /// The capital that lowercases to `scalar` when the tokenizer's case folding does not know the pair.
+    private static func unfoldedCapital(of scalar: Unicode.Scalar) -> Unicode.Scalar? {
+        let upper = scalar.properties.uppercaseMapping.unicodeScalars
+        guard upper.count == 1, let capital = upper.first, capital != scalar,
+              capital.properties.lowercaseMapping == String(scalar),
+              (scalar.properties.age?.major ?? 0) >= 7 || (capital.properties.age?.major ?? 0) >= 7 else {
+            return nil
+        }
+        return capital
+    }
+
+    private static func ftsPhrase(_ text: String) -> String {
+        "\"" + text.replacingOccurrences(of: "\"", with: "\"\"") + "\""
     }
 
     private static func jsonArray(_ strings: [String]) -> String {

@@ -10,12 +10,14 @@ import ScopyKit
 final class HistoryListHoverWebViewTests: XCTestCase {
     /// Every parent body run builds a new `HistoryListView` value. The list keeps one hover
     /// WebView across those rebuilds instead of building another one each time and dropping it.
-    func testRebuildingTheListViewBuildsNoFurtherHoverWebView() async {
-        let service = TestMockClipboardService()
-        service.setItemCount(3)
-        let appState = AppState.forTesting(service: service)
+    func testRebuildingTheListViewBuildsNoFurtherHoverWebView() async throws {
+        let stack = try await RealStack.service(start: false)
+        addTeardownBlock { await stack.tearDown() }
+        try await stack.insertItems(3)
+        try await stack.start()
+        let appState = AppState.forTesting(service: stack.client)
         addTeardownBlock { await appState.stop() }
-        await appState.historyViewModel.load()
+        await appState.start()
 
         let parent = ListParentState()
         let createdBeforeList = MarkdownPreviewWebViewController.createdCountForTesting

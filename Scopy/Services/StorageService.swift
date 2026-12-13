@@ -108,7 +108,7 @@ private let sharedExternalFileReservations = ExternalFileReservationRegistry()
 /// An actor so storage work and its file-system calls stay off the main thread. Pure forwards
 /// to the repository are `nonisolated`, so they cost a single hop; the external-payload
 /// protection state and test interlocks stay isolated to this actor.
-public actor StorageService {
+actor StorageService {
     // MARK: - Types
 
     enum StorageError: Error, LocalizedError {
@@ -191,16 +191,16 @@ public actor StorageService {
     /// Large cleanup batches can temporarily raise this via `fileDeletionConcurrency(for:)`.
     nonisolated static let maxConcurrentFileDeletions = 8
 
-    public typealias FileRemover = @Sendable (URL) throws -> Void
+    typealias FileRemover = @Sendable (URL) throws -> Void
 
-    public struct StorageFileOps: Sendable {
-        public let removeFile: FileRemover
+    struct StorageFileOps: Sendable {
+        let removeFile: FileRemover
 
-        public init(removeFile: @escaping FileRemover) {
+        init(removeFile: @escaping FileRemover) {
             self.removeFile = removeFile
         }
 
-        public static let live = StorageFileOps(removeFile: { url in
+        static let live = StorageFileOps(removeFile: { url in
             try StorageService.fastRemoveFile(url)
         })
     }
@@ -217,15 +217,15 @@ public actor StorageService {
         var maxAgeDays: Int?
     }
 
-    public struct CleanupResult: Sendable, Equatable {
-        public let plannedItemCount: Int
-        public let deletedItemIDs: [UUID]
-        public let skippedItemCount: Int
-        public let fileDeletionCandidateCount: Int
-        public let fileDeletionAttemptCount: Int
-        public let fileCleanupFailureCount: Int
+    struct CleanupResult: Sendable, Equatable {
+        let plannedItemCount: Int
+        let deletedItemIDs: [UUID]
+        let skippedItemCount: Int
+        let fileDeletionCandidateCount: Int
+        let fileDeletionAttemptCount: Int
+        let fileCleanupFailureCount: Int
 
-        public static let empty = CleanupResult(
+        static let empty = CleanupResult(
             plannedItemCount: 0,
             deletedItemIDs: [],
             skippedItemCount: 0,
@@ -284,14 +284,14 @@ public actor StorageService {
     private var cleanupInterlock: (@Sendable (CleanupInterlockPoint) async -> Void)?
 
     /// The database file path, shown in Settings.
-    public nonisolated var databaseFilePath: String { dbPath }
+    nonisolated var databaseFilePath: String { dbPath }
 
     /// Every committed write, with independent readers for search and presentation.
     nonisolated var commitJournal: StorageCommitJournal { repository.commitJournal }
 
     // MARK: - Initialization
 
-    public init(
+    init(
         databasePath: String? = nil,
         storageRootURL: URL? = nil,
         fileOps: StorageFileOps = .live
@@ -319,6 +319,7 @@ public actor StorageService {
         self.repository = SQLiteClipboardRepository(dbPath: self.dbPath)
     }
 
+    #if DEBUG
     func setExternalSizeSyncInterlockForTesting(
         _ interlock: (@Sendable (ExternalSizeSyncInterlockPoint) async -> Void)?
     ) {
@@ -342,6 +343,7 @@ public actor StorageService {
     ) {
         cleanupInterlock = interlock
     }
+    #endif
 
     nonisolated static func resolveRootDirectory(databasePath: String?, storageRootURL: URL?) -> URL {
         if let storageRootURL { return storageRootURL }
@@ -423,18 +425,20 @@ public actor StorageService {
 
     // MARK: - Database Lifecycle
 
-    public nonisolated func open() async throws {
+    nonisolated func open() async throws {
         try await repository.open()
     }
 
     /// Checkpoints the WAL before closing.
-    public nonisolated func close() async {
+    nonisolated func close() async {
         await repository.close()
     }
 
     // MARK: - CRUD Operations
 
     func upsertItemWithOutcome(_ content: ClipboardMonitor.ClipboardContent) async throws -> UpsertOutcome {
+        // A replayed capture keeps its own time; usage updates never move `last_used_at` back.
+        let now = content.capturedAt ?? Date()
         if let ingestID = content.payload.ingest?.id {
             if try await repository.mightResolveIngestWithoutFileWork(
                 ingestID: ingestID,
@@ -443,7 +447,7 @@ public actor StorageService {
                 switch try await repository.commitExistingIngestIfPossible(
                     ingestID: ingestID,
                     contentHash: content.contentHash,
-                    lastUsedAt: Date()
+                    lastUsedAt: now
                 ) {
                 case .needsInsert:
                     break
@@ -453,19 +457,16 @@ public actor StorageService {
                     return .alreadyApplied(item)
                 }
             }
-        } else if let existing = try await repository.fetchItemByHash(content.contentHash) {
-            // Update lastUsedAt and useCount instead of creating new. If deletion won after the
-            // hash lookup, keep the ingest payload and continue through the insert path.
-            if let updated = try await repository.incrementUsageReturningCurrent(
-                id: existing.id,
-                lastUsedAt: Date()
-            ) {
-                return .updated(updated)
-            }
+        } else if let updated = try await repository.recordRecopy(
+            contentHash: content.contentHash,
+            lastUsedAt: now
+        ) {
+            // A row already owns the content (a soft-deleted one becomes live again): record
+            // one more use instead of inserting another row.
+            return .updated(updated)
         }
 
         let id = UUID()
-        let now = Date()
         var storageRef: String? = nil
         var inlineData: Data? = nil
         var externalReservation: ExternalFileReservationRegistry.Reservation?
@@ -648,16 +649,16 @@ public actor StorageService {
         try await repository.removeIngestReceipt(ingestID)
     }
 
-    public nonisolated func findByID(_ id: UUID) async throws -> ClipboardStoredItem? {
+    nonisolated func findByID(_ id: UUID) async throws -> ClipboardStoredItem? {
         try await repository.fetchItemByID(id)
     }
 
     /// Fetch recent items with pagination.
-    public nonisolated func fetchRecent(limit: Int, offset: Int) async throws -> [ClipboardStoredItem] {
+    nonisolated func fetchRecent(limit: Int, offset: Int) async throws -> [ClipboardStoredItem] {
         try await repository.fetchRecent(limit: limit, offset: offset)
     }
 
-    public nonisolated func fetchPinned() async throws -> [ClipboardStoredItem] {
+    nonisolated func fetchPinned() async throws -> [ClipboardStoredItem] {
         try await repository.fetchPinned()
     }
 
@@ -951,45 +952,55 @@ public actor StorageService {
         return .failed
     }
 
-    public func deleteItem(_ id: UUID, expectedUseCount: Int) async throws -> (
-        item: ClipboardStoredItem?, mutationSeq: Int64
+    /// Commits the deletion at once: live reads, counters, and search stop seeing the row, and
+    /// the commit journal publishes `.deleted`. The row and its external file stay until
+    /// `purgeSoftDeletedItems` runs, so `restoreSoftDeletedItem` can undo it.
+    nonisolated func softDeleteItem(_ id: UUID, at deletedAt: Date = Date()) async throws -> (
+        deleted: Bool, mutationSeq: Int64
     ) {
-        // DB-first: only delete external file after DB deletion succeeds.
-        let result = try await repository.deleteItem(id: id, expectedUseCount: expectedUseCount)
-        let snapshot = (item: result.item, mutationSeq: result.mutationSeq)
-
-        guard let storageRef = result.storageRef else { return snapshot }
-        let externalRoot = externalStorageDirectoryPath
-        guard StorageService.validateStorageRef(storageRef, externalStoragePath: externalRoot) else {
-            ScopyLog.storage.warning("Refusing to delete invalid storageRef '\(storageRef, privacy: .private)'")
-            return snapshot
-        }
-
-        let fileURL = URL(fileURLWithPath: storageRef)
-        let remover = fileOps.removeFile
-        await Task.detached(priority: .utility) {
-            guard FileManager.default.fileExists(atPath: fileURL.path) else { return }
-            do {
-                try remover(fileURL)
-            } catch let error as NSError {
-                // Ignore "file not found" (may be deleted concurrently).
-                if error.domain == NSCocoaErrorDomain && error.code == NSFileNoSuchFileError {
-                    return
-                }
-                ScopyLog.storage.warning(
-                    "Failed to delete external file '\(fileURL.path, privacy: .private)': \(error.localizedDescription, privacy: .private)"
-                )
-            } catch {
-                ScopyLog.storage.warning(
-                    "Failed to delete external file '\(fileURL.path, privacy: .private)': \(error.localizedDescription, privacy: .private)"
-                )
-            }
-        }.value
-        return snapshot
+        try await repository.softDeleteItem(id: id, deletedAt: deletedAt)
     }
 
-    public func deleteAllExceptPinned() async throws {
+    /// Undoes a soft delete. The item is nil when the row is live again already or was purged;
+    /// `mutationSeq` is the restore's own commit, or the current one when nothing changed.
+    nonisolated func restoreSoftDeletedItem(_ id: UUID) async throws -> (
+        item: ClipboardStoredItem?, mutationSeq: Int64
+    ) {
+        try await repository.restoreSoftDeletedItem(id: id)
+    }
+
+    /// Physically removes soft-deleted rows deleted at or before `cutoff` (all of them when nil),
+    /// then unlinks only the external files no row references any more, under the process-wide
+    /// path reservations orphan cleanup uses. Returns the purged row IDs.
+    @discardableResult
+    func purgeSoftDeletedItems(deletedAtOrBefore cutoff: Date?) async throws -> [UUID] {
+        let purged = try await repository.purgeSoftDeletedItems(deletedAtOrBefore: cutoff)
+        let fileURLs = validatedExternalFileURLs(from: purged.storageRefs, logContext: "purgeSoftDeleted")
+        guard !fileURLs.isEmpty else { return purged.purgedIDs }
+        let remover = fileOps.removeFile
+        let repository = repository
+        let reservations = sharedExternalFileReservations
+        let summary = await Task.detached(priority: .utility) {
+            await Self.deleteCleanupFilesBounded(
+                fileURLs,
+                maxConcurrent: Self.fileDeletionConcurrency(for: fileURLs.count),
+                repository: repository,
+                reservations: reservations,
+                logContext: "purgeSoftDeleted",
+                removeFile: remover
+            )
+        }.value
+        if summary.cleanupFailureCount > 0 {
+            ScopyLog.storage.warning(
+                "[purgeSoftDeleted] purged=\(purged.purgedIDs.count, privacy: .public) fileCleanupFailures=\(summary.cleanupFailureCount, privacy: .public)"
+            )
+        }
+        return purged.purgedIDs
+    }
+
+    func deleteAllExceptPinned() async throws {
         // DB-first: capture refs + delete rows in one transaction to avoid racey ref snapshots.
+        // Soft-deleted rows are purged in the same transaction, pinned or not.
         // Keep this path separate from DeletePlan execution because the repository must atomically
         // capture every unpinned ref and delete without materializing every id in StorageService.
         let refs = try await repository.deleteAllExceptPinnedReturningStorageRefs()
@@ -1035,17 +1046,17 @@ public actor StorageService {
         return urls
     }
 
-    public nonisolated func setPin(_ id: UUID, pinned: Bool) async throws {
+    nonisolated func setPin(_ id: UUID, pinned: Bool) async throws {
         try await repository.updatePin(id: id, pinned: pinned)
     }
 
     // MARK: - Statistics
 
-    public nonisolated func getItemCount() async throws -> Int {
+    nonisolated func getItemCount() async throws -> Int {
         try await repository.getItemCount()
     }
 
-    public nonisolated func getTotalSize() async throws -> Int {
+    nonisolated func getTotalSize() async throws -> Int {
         try await repository.getTotalSize()
     }
 
@@ -1098,7 +1109,7 @@ public actor StorageService {
     }
 
     /// External payload bytes as maintained by triggers in `scopy_meta` (O(1)).
-    public nonisolated func getExternalStorageSize() async throws -> Int {
+    nonisolated func getExternalStorageSize() async throws -> Int {
         try await repository.getExternalSize()
     }
 
@@ -1180,13 +1191,13 @@ public actor StorageService {
     }
 
     /// Recently used source apps, for the app filter.
-    public nonisolated func getRecentApps(limit: Int) async throws -> [String] {
+    nonisolated func getRecentApps(limit: Int) async throws -> [String] {
         try await repository.fetchRecentApps(limit: limit)
     }
 
     // MARK: - Cleanup
 
-    public enum CleanupMode: Sendable {
+    enum CleanupMode: Sendable {
         case light   // Hot path: skips vacuum and the orphan scan.
         case full    // Infrequent: complete cleanup.
     }
@@ -1383,7 +1394,7 @@ public actor StorageService {
     /// Files that exist on disk but have no corresponding database record
     /// This fixes the storage leak where files accumulate without being tracked
     /// Deletes files off the actor's thread.
-    public func cleanupOrphanedFiles() async throws {
+    func cleanupOrphanedFiles() async throws {
         if Self.isRunningUnderTests(), isAppSupportContentDirectory(externalStoragePath) {
             ScopyLog.storage.error("Refusing to cleanup orphaned files under Application Support during tests")
             return
@@ -1403,7 +1414,7 @@ public actor StorageService {
             Self.findOrphanedExternalFiles(validRefs: validRefs, externalStoragePath: contentPath)
         }.value
         let staleOptimizationStages = await Task.detached(priority: .utility) {
-            Self.staleImageOptimizationStageFiles(
+            Self.staleTransientContentFiles(
                 externalStoragePath: contentPath,
                 now: Date(),
                 maximumAge: 24 * 60 * 60
@@ -1474,6 +1485,8 @@ public actor StorageService {
         var orphanedFiles: [URL] = []
         for case let fileURL as URL in enumerator {
             let filename = fileURL.lastPathComponent
+            // A temporary file may belong to a write in progress; the stale sweep reclaims it.
+            guard !filename.hasSuffix(".tmp") else { continue }
             if !validRefs.contains(filename) {
                 orphanedFiles.append(fileURL)
             }
@@ -1481,10 +1494,20 @@ public actor StorageService {
         return orphanedFiles
     }
 
-    /// Hidden optimization and retained-source ingest stages are deliberately invisible to
-    /// ordinary orphan enumeration so live work cannot be deleted. Reclaim only narrow filename
-    /// patterns after a 24-hour crash-recovery horizon.
-    nonisolated static func staleImageOptimizationStageFiles(
+    /// A temporary file of a managed content file: an atomic-write sibling, or a visible
+    /// `<UUID>.<ext>...tmp` from an earlier writer or a transform.
+    nonisolated private static func isManagedTemporaryName(_ name: String) -> Bool {
+        guard name.hasSuffix(".tmp") else { return false }
+        let fileName = atomicWriteTarget(ofTemporaryName: name) ?? name
+        guard let stem = fileName.split(separator: ".", maxSplits: 1).first else { return false }
+        return UUID(uuidString: String(stem)) != nil
+    }
+
+    /// Hidden optimization and retained-source ingest stages, atomic-write siblings, and other
+    /// managed temporary files are deliberately invisible to ordinary orphan enumeration so live
+    /// work cannot be deleted. Reclaim only these narrow filename patterns after a 24-hour
+    /// crash-recovery horizon.
+    nonisolated static func staleTransientContentFiles(
         externalStoragePath: String,
         now: Date,
         maximumAge: TimeInterval
@@ -1499,9 +1522,9 @@ public actor StorageService {
         let cutoff = now.addingTimeInterval(-max(1, maximumAge))
         return files.filter { url in
             let name = url.lastPathComponent
-            let isOwnedStage = name.hasPrefix(".scopy-optimize-") ||
-                name.hasPrefix(".scopy-ingest-")
-            guard isOwnedStage, name.hasSuffix(".stage") else {
+            let isOwnedStage = (name.hasPrefix(".scopy-optimize-") || name.hasPrefix(".scopy-ingest-"))
+                && name.hasSuffix(".stage")
+            guard isOwnedStage || isManagedTemporaryName(name) else {
                 return false
             }
             guard let values = try? url.resourceValues(
@@ -1857,30 +1880,41 @@ public actor StorageService {
             uniquingKeysWith: { first, _ in first }
         ).values.sorted { $0.path < $1.path }
         let workerCount = min(max(1, maxConcurrent), uniqueURLs.count)
-        let chunkSize = max(1, (uniqueURLs.count + workerCount - 1) / workerCount)
+        let sliceSize = max(1, (uniqueURLs.count + workerCount - 1) / workerCount)
+        // Ownership is checked per batch, with every file of the batch reserved meanwhile.
+        let batchSize = 256
 
         await withTaskGroup(of: Void.self) { group in
-            for start in stride(from: 0, to: uniqueURLs.count, by: chunkSize) {
-                let end = min(start + chunkSize, uniqueURLs.count)
-                let chunk = Array(uniqueURLs[start..<end])
+            for start in stride(from: 0, to: uniqueURLs.count, by: sliceSize) {
+                let end = min(start + sliceSize, uniqueURLs.count)
+                let slice = Array(uniqueURLs[start..<end])
                 group.addTask {
-                    for fileURL in chunk {
-                        let reservationKey = externalReservationKey(forPath: fileURL.path)
-                        guard let reservation = await reservations.acquireIfAvailable(
-                            resourceKey: reservationKey
-                        ) else {
-                            continue
+                    for batchStart in stride(from: 0, to: slice.count, by: batchSize) {
+                        guard !Task.isCancelled else { return }
+                        let batch = slice[batchStart..<min(batchStart + batchSize, slice.count)]
+                        var reserved: [(url: URL, reservation: ExternalFileReservationRegistry.Reservation)] = []
+                        for fileURL in batch {
+                            if let reservation = await reservations.acquireIfAvailable(
+                                resourceKey: externalReservationKey(forPath: fileURL.path)
+                            ) {
+                                reserved.append((fileURL, reservation))
+                            }
                         }
-                        guard !Task.isCancelled else {
-                            await reservations.release(reservation)
-                            continue
-                        }
+                        guard !reserved.isEmpty else { continue }
 
-                        do {
-                            if try await !repository.isStorageRefReferenced(fileURL.path) {
-                                await beforeRemove?(
-                                    .afterOwnershipValidationBeforeRemove(path: fileURL.path)
+                        var unreferenced: Set<String> = []
+                        if !Task.isCancelled {
+                            do {
+                                unreferenced = try await repository.unreferencedStorageRefs(reserved.map(\.url.path))
+                            } catch {
+                                ScopyLog.storage.warning(
+                                    "[orphanCleanup] Failed to verify file ownership: \(error.localizedDescription, privacy: .private)"
                                 )
+                            }
+                        }
+                        for (fileURL, reservation) in reserved {
+                            if unreferenced.contains(fileURL.path) {
+                                await beforeRemove?(.afterOwnershipValidationBeforeRemove(path: fileURL.path))
                                 do {
                                     try removeFile(fileURL)
                                 } catch let error as NSError {
@@ -1896,12 +1930,8 @@ public actor StorageService {
                                     )
                                 }
                             }
-                        } catch {
-                            ScopyLog.storage.warning(
-                                "[orphanCleanup] Failed to verify file ownership: \(error.localizedDescription, privacy: .private)"
-                            )
+                            await reservations.release(reservation)
                         }
-                        await reservations.release(reservation)
                     }
                 }
             }
@@ -1967,19 +1997,31 @@ public actor StorageService {
 
     // MARK: - External Storage
 
-    /// Writes through a temporary file and a rename, so a crash never leaves a partial file.
+    /// Writes a unique hidden sibling and renames it over `path`, so a crash never leaves a
+    /// partial file, an existing file is replaced without a window in which it is missing, and
+    /// concurrent writers never share a temporary file. The sibling is removed on failure; one
+    /// a crash leaves behind matches `atomicWriteTarget(ofTemporaryName:)` for the stale sweeps.
     nonisolated static func writeAtomically(_ data: Data, to path: String) throws {
-        let tempPath = path + ".tmp"
-        let tempURL = URL(fileURLWithPath: tempPath)
         let finalURL = URL(fileURLWithPath: path)
-
-        try data.write(to: tempURL)
-
-        if FileManager.default.fileExists(atPath: path) {
-            try FileManager.default.removeItem(at: finalURL)
+        let tempURL = finalURL.deletingLastPathComponent()
+            .appendingPathComponent(".\(finalURL.lastPathComponent).\(UUID().uuidString).tmp")
+        do {
+            try data.write(to: tempURL, options: [.withoutOverwriting])
+            try replaceFileAtomically(from: tempURL, to: finalURL)
+        } catch {
+            _ = tempURL.path.withCString { Darwin.unlink($0) }
+            throw error
         }
+    }
 
-        try FileManager.default.moveItem(at: tempURL, to: finalURL)
+    /// The file name a `writeAtomically` temporary sibling was writing, or nil for another name.
+    nonisolated static func atomicWriteTarget(ofTemporaryName name: String) -> String? {
+        guard name.hasPrefix("."), name.hasSuffix(".tmp") else { return nil }
+        let core = name.dropFirst().dropLast(".tmp".count)
+        guard let dot = core.lastIndex(of: "."),
+              UUID(uuidString: String(core[core.index(after: dot)...])) != nil else { return nil }
+        let target = core[..<dot]
+        return target.isEmpty ? nil : String(target)
     }
 
     /// Atomically moves a fully prepared file to its unique managed destination on the same

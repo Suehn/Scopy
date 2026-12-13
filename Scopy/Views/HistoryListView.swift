@@ -126,17 +126,11 @@ struct HistoryListView: View {
                         interactionCoordinator.beginScrolling()
                         relativeTimeClock.scrollDidStart()
                         historyViewModel.scrollDidStart()
-                        if HistoryListUITestRuntime.isEnabled {
-                            HistoryListUITestProbe.shared.recordProductionScrollStart()
-                        }
                     },
                     onScrollEnd: {
                         interactionCoordinator.endScrolling()
                         relativeTimeClock.scrollDidEnd()
                         historyViewModel.scrollDidEnd()
-                        if HistoryListUITestRuntime.isEnabled {
-                            HistoryListUITestProbe.shared.recordProductionScrollEnd()
-                        }
                     },
                     onScrollViewAttach: scrollViewAttachHandler,
                     programmaticScrollGate: programmaticScrollGate
@@ -192,7 +186,6 @@ struct HistoryListView: View {
             // every row, depend on `isLoading` and the other per-search flags.
             HistoryListStateObservers(
                 onWorkloadChange: updateProfileWorkloadMetadata,
-                onItemsRevisionChange: recordHistoryListIntegrationModelNoteIfNeeded,
                 onContentRevisionReconciliation: reconcileRetainedPreviewState
             )
         )
@@ -201,15 +194,7 @@ struct HistoryListView: View {
             interactionCoordinator.tearDownPassivePath()
         }
         .task {
-            await historyViewModel.applyScrollProfileSearchIfNeeded()
             updateProfileWorkloadMetadata()
-        }
-        .overlay(alignment: .topLeading) {
-            if HistoryListUITestRuntime.isEnabled {
-                HistoryListUITestProbeAccessibilityView(
-                    probe: HistoryListUITestProbe.shared
-                )
-            }
         }
     }
 
@@ -230,58 +215,11 @@ struct HistoryListView: View {
     private func updateProfileWorkloadMetadata() {
         guard ScrollPerformanceProfile.isEnabled else { return }
         let profile = ScrollPerformanceProfile.shared
-        let environment = ProcessInfo.processInfo.environment
-        let expectedSearchQuery = environment["SCOPY_PROFILE_SEARCH_QUERY"] ?? ""
-        let expectedSearchMode = environment["SCOPY_PROFILE_SEARCH_MODE"] ?? ""
-        let isSearchProfile = !expectedSearchQuery.isEmpty
-        let searchReady = isSearchProfile
-            && historyViewModel.searchQuery == expectedSearchQuery
-            && historyViewModel.searchMode.rawValue == expectedSearchMode
-            && !historyViewModel.isLoading
-            && !historyViewModel.items.isEmpty
-            && historyViewModel.searchMatchContexts.count == historyViewModel.items.count
-            && historyViewModel.items.allSatisfy {
-                historyViewModel.searchMatchContext(for: $0.id) != nil
-            }
-        let datasetMetadata: ScrollProfileDatasetMetadata? = {
-            guard profile.usesFixedDriverAnimationSampler,
-                  let datasetID = environment["SCOPY_MOCK_DATASET_ID"]?.trimmingCharacters(
-                    in: .whitespacesAndNewlines
-                  ),
-                  !datasetID.isEmpty
-            else { return nil }
-
-            let orderedItems = historyViewModel.pinnedItems + historyViewModel.unpinnedItems
-            let metadata = HistoryProfileDatasetFingerprint.make(
-                datasetID: datasetID,
-                items: orderedItems
-            )
-            return ScrollProfileDatasetMetadata(
-                schema: metadata.schema,
-                datasetID: metadata.datasetID,
-                fingerprint: metadata.fingerprint,
-                itemCount: metadata.itemCount,
-                textItemCount: metadata.textItemCount,
-                imageItemCount: metadata.imageItemCount,
-                pinnedItemCount: metadata.pinnedItemCount,
-                uniqueItemIDCount: metadata.uniqueItemIDCount,
-                minimumTextUTF8Bytes: metadata.minimumTextUTF8Bytes,
-                maximumTextUTF8Bytes: metadata.maximumTextUTF8Bytes
-            )
-        }()
         profile.setListWorkloadMetadata(
             loadedCount: historyViewModel.loadedCount,
             totalCount: historyViewModel.totalCount,
-            canLoadMore: historyViewModel.canLoadMore,
-            searchEvidenceCount: historyViewModel.searchMatchContexts.count,
-            searchQuery: isSearchProfile ? historyViewModel.searchQuery : "",
-            searchMode: isSearchProfile ? historyViewModel.searchMode.rawValue : "",
-            searchReady: searchReady,
-            dataset: datasetMetadata
+            canLoadMore: historyViewModel.canLoadMore
         )
-        if searchReady {
-            profile.beginAutoScrollAfterReadiness()
-        }
         let snapshot = interactionCoordinator.passivePathSnapshot
         profile.recordPassivePathSnapshot(
             activeSlotCount: snapshot.activeRowCount,
@@ -290,25 +228,10 @@ struct HistoryListView: View {
     }
 
     private var scrollViewAttachHandler: ((NSScrollView) -> Void)? {
-        guard ScrollPerformanceProfile.isEnabled || HistoryListUITestRuntime.isEnabled else {
-            return nil
-        }
+        guard ScrollPerformanceProfile.isEnabled else { return nil }
         return { scrollView in
-            if ScrollPerformanceProfile.isEnabled {
-                ScrollPerformanceProfile.shared.attachScrollView(scrollView)
-            }
-            if HistoryListUITestRuntime.isEnabled {
-                HistoryListUITestProbe.shared.attach(scrollView: scrollView)
-            }
+            ScrollPerformanceProfile.shared.attachScrollView(scrollView)
         }
-    }
-
-    private func recordHistoryListIntegrationModelNoteIfNeeded() {
-        guard HistoryListUITestRuntime.isEnabled,
-              let note = historyViewModel.items.first(where: {
-                  $0.id == HistoryListUITestRuntime.fileTargetID
-              })?.note else { return }
-        HistoryListUITestProbe.shared.recordModelPersistedNote(note)
     }
 
     /// Both off-list holders of preview state apply the same snapshot: a retained row session and
@@ -702,7 +625,6 @@ private struct HistoryListStateObservers: View {
     @Environment(HistoryViewModel.self) private var historyViewModel
 
     let onWorkloadChange: () -> Void
-    let onItemsRevisionChange: () -> Void
     let onContentRevisionReconciliation: () -> Void
 
     var body: some View {
@@ -710,10 +632,7 @@ private struct HistoryListStateObservers: View {
             .onChange(of: historyViewModel.loadedCount) { _, _ in onWorkloadChange() }
             .onChange(of: historyViewModel.totalCount) { _, _ in onWorkloadChange() }
             .onChange(of: historyViewModel.canLoadMore) { _, _ in onWorkloadChange() }
-            .onChange(of: historyViewModel.projectionGeneration) { _, _ in
-                onWorkloadChange()
-                onItemsRevisionChange()
-            }
+            .onChange(of: historyViewModel.projectionGeneration) { _, _ in onWorkloadChange() }
             .onChange(of: historyViewModel.searchMatchContexts.count) { _, _ in onWorkloadChange() }
             .onChange(of: historyViewModel.isLoading) { _, _ in onWorkloadChange() }
             .onChange(of: historyViewModel.contentRevisionReconciliationToken) { _, _ in

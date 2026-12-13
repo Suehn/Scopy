@@ -46,24 +46,6 @@ public struct RecentHistoryPage: Sendable {
         self.total = total
         self.nextCursor = nextCursor
     }
-
-    /// The page after `cursor` cut from an in-memory history in any order, as storage reads it.
-    public init(slicing rows: [ClipboardItemDTO], limit: Int, after cursor: RecentHistoryCursor?, mutationSeq: Int64) {
-        let inRecentOrder: (ClipboardItemDTO, ClipboardItemDTO) -> Bool = {
-            RecentHistoryCursor($0).precedes($1)
-        }
-        let following = rows
-            .filter { !$0.isPinned && cursor?.precedes($0) ?? true }
-            .sorted(by: inRecentOrder)
-        let page = Array(following.prefix(max(1, limit)))
-        self.init(
-            pinnedItems: cursor == nil ? rows.filter(\.isPinned).sorted(by: inRecentOrder) : [],
-            items: page,
-            total: rows.count,
-            nextCursor: following.count > page.count ? page.last.map(RecentHistoryCursor.init) : nil,
-            mutationSeq: mutationSeq
-        )
-    }
 }
 
 /// One clipboard history item as the UI sees it.

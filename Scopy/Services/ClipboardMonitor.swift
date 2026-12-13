@@ -41,6 +41,8 @@ public final class ClipboardMonitor {
         public let contentHash: String
         public let sizeBytes: Int
         public let fileSizeBytes: Int?
+        /// When a replayed envelope was captured; nil means now.
+        public let capturedAt: Date?
 
         public init(
             type: ClipboardItemType,
@@ -50,7 +52,8 @@ public final class ClipboardMonitor {
             appBundleID: String?,
             contentHash: String,
             sizeBytes: Int,
-            fileSizeBytes: Int? = nil
+            fileSizeBytes: Int? = nil,
+            capturedAt: Date? = nil
         ) {
             self.type = type
             self.plainText = plainText
@@ -60,6 +63,7 @@ public final class ClipboardMonitor {
             self.contentHash = contentHash
             self.sizeBytes = sizeBytes
             self.fileSizeBytes = fileSizeBytes
+            self.capturedAt = capturedAt
         }
 
         public var rawData: Data? {
@@ -161,6 +165,10 @@ public final class ClipboardMonitor {
 
     private var pendingPersistRetry: PendingPersistRetry?
 
+    /// The changeCount whose last read found no types. A second empty read at the same count
+    /// settles it, so a pasteboard left cleared is not reread on every poll.
+    private var noTypesChangeCount: Int?
+
     /// Serial, bounded FIFO shared by small and large captures, so history order follows
     /// capture order and a full queue applies backpressure to polling.
     private let ingestJobs: AsyncBoundedQueue<IngestJob>
@@ -181,13 +189,14 @@ public final class ClipboardMonitor {
     #if DEBUG
     var beforeDurablePersistenceForTesting: (@Sendable () async -> Void)?
     var isShuttingDownForTesting: Bool { shutdownTask != nil }
+    var handledChangeCountForTesting: Int { handledChangeCount }
     #endif
 
     private let contentQueue: AsyncBoundedQueue<ClipboardContent>
 
     public let contentStream: AsyncStream<ClipboardContent>
 
-    private let ingestSpoolDirectory: URL
+    nonisolated private let ingestSpoolDirectory: URL
 
     public private(set) var pollingInterval: TimeInterval = 0.5
 
@@ -323,6 +332,9 @@ public final class ClipboardMonitor {
         guard isMonitoring else { return }
         isMonitoring = false
         monitoringSessionID &+= 1
+        // A retry belongs to the stopped session; the next session starts from the current
+        // changeCount and must not store a capture taken before the stop.
+        pendingPersistRetry = nil
 
         if let timer = timerBox.take() {
             timer.invalidate()
@@ -406,6 +418,13 @@ public final class ClipboardMonitor {
         let rawData: RawClipboardData
         switch await PasteboardReadSession(pasteboard: pasteboard, changeCount: currentChangeCount).read() {
         case .changedDuringRead:
+            return
+        case .noTypes:
+            guard noTypesChangeCount == currentChangeCount else {
+                noTypesChangeCount = currentChangeCount
+                return
+            }
+            settle(currentChangeCount, ownWriteGeneration: generation, sessionID: sessionID)
             return
         case .nothing:
             // Empty or unsupported content is evaluated once instead of being reread every poll.
@@ -661,7 +680,8 @@ public final class ClipboardMonitor {
         return .terminal(acknowledgement)
     }
 
-    public func pendingTerminalIngestAcknowledgements(
+    /// Reads the spool directory; callable off the main actor so startup recovery never blocks it.
+    nonisolated public func pendingTerminalIngestAcknowledgements(
         limit: Int = 256,
         excluding excludedIDs: Set<UUID> = []
     ) -> [TerminalIngestAcknowledgement] {
@@ -673,7 +693,7 @@ public final class ClipboardMonitor {
     }
 
     @discardableResult
-    public func completeTerminalIngestAcknowledgement(
+    nonisolated public func completeTerminalIngestAcknowledgement(
         _ acknowledgement: TerminalIngestAcknowledgement
     ) -> Bool {
         guard IngestSpool.validateTerminalAcknowledgement(

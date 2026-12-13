@@ -17,7 +17,7 @@ class ProjectGenerationTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory(prefix="scopy-tooling-")
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
-        for directory in ("Scopy", "ScopyTests", "ScopyUITests", "ScopyTestHost", "bin"):
+        for directory in ("Scopy", "ScopyTests", "ScopyTestHost", "bin"):
             (self.root / directory).mkdir()
         for name in ("project.yml", "Package.swift", "Scopy/main.swift"):
             (self.root / name).write_text("initial\n")
@@ -32,7 +32,9 @@ fi
 echo generated >> calls
 if [ "${FAIL_GENERATION:-0}" = "1" ]; then exit 1; fi
 mkdir -p Scopy.xcodeproj
-touch Scopy.xcodeproj/project.pbxproj
+dir="$(basename "$PWD")"
+printf '%s\n' "A /* $dir */ = {isa = PBXFileReference; name = \"$dir\"; path = .; };" "B /* $dir */," \
+    > Scopy.xcodeproj/project.pbxproj
 ''')
         fake.chmod(0o755)
         self.env = dict(os.environ, PATH=str(self.root / "bin") + os.pathsep + os.environ["PATH"])
@@ -75,6 +77,12 @@ touch Scopy.xcodeproj/project.pbxproj
         (self.root / "Package.swift").write_text("changed package\n")
         self.assert_generations(3)
         self.assert_generations(4, GENERATOR_VERSION="2")
+
+    def test_checkout_directory_name_does_not_reach_the_project(self):
+        self.assert_generations(1)
+        project = (self.root / "Scopy.xcodeproj/project.pbxproj").read_text()
+        self.assertNotIn(self.root.name, project)
+        self.assertEqual(project, "A /* Scopy */ = {isa = PBXFileReference; name = Scopy; path = .; };\nB /* Scopy */,\n")
 
     def test_missing_project_and_forced_generation(self):
         self.assert_generations(1)

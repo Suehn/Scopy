@@ -12,11 +12,10 @@ public final class SourceIconSchemeHandler: NSObject, WKURLSchemeHandler {
     public override init() {
         self.load = { @Sendable origin in
             let settings = await SettingsStore.shared.load()
-            let environment = ProcessInfo.processInfo.environment
+            // Test hosts and `--uitesting` launches never fetch favicons from the network.
             let testing = ProcessInfo.processInfo.arguments.contains("--uitesting")
                 || NSClassFromString("XCTestCase") != nil
-            let allowNetwork = settings.siteIconsEnabled
-                && (!testing || environment["SCOPY_SITE_ICONS_NETWORK"] == "1")
+            let allowNetwork = settings.siteIconsEnabled && !testing
             return await SourceIconService.shared.icon(origin: origin, allowNetwork: allowNetwork)
         }
         super.init()

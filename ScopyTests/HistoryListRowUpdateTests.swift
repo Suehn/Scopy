@@ -10,13 +10,15 @@ final class HistoryListRowUpdateTests: XCTestCase {
     /// A List update must not rebuild the rows whose inputs did not change (it used to rebuild every
     /// loaded row), and a change to what one row draws must still rebuild that row, a settings
     /// change every shown row.
-    func testAListUpdateRebuildsOnlyTheRowsWhoseInputsChanged() async {
-        let service = TestMockClipboardService()
-        service.setItemCount(400)
-        let appState = AppState.forTesting(service: service)
+    func testAListUpdateRebuildsOnlyTheRowsWhoseInputsChanged() async throws {
+        let stack = try await RealStack.service(start: false)
+        addTeardownBlock { await stack.tearDown() }
+        try await stack.insertItems(400)
+        try await stack.start()
+        let appState = AppState.forTesting(service: stack.client)
         addTeardownBlock { await appState.stop() }
+        await appState.start()
         let viewModel = appState.historyViewModel
-        await viewModel.load()
         await viewModel.loadMore()
         let loadedCount = viewModel.loadedCount
         XCTAssertEqual(loadedCount, HistoryViewModel.initialPageSize + HistoryViewModel.loadMorePageSize)
@@ -34,30 +36,19 @@ final class HistoryListRowUpdateTests: XCTestCase {
         let shown = await rowsBuilt(in: host) {}
         XCTAssertGreaterThan(shown, 0)
 
-        let first = viewModel.items[0]
-        let captured = ClipboardItemDTO(
-            id: UUID(), type: .text, contentHash: "captured", plainText: "Captured",
-            appBundleID: "com.test.app", createdAt: Date(), lastUsedAt: first.lastUsedAt.addingTimeInterval(1),
-            isPinned: false, sizeBytes: 8, thumbnailPath: nil, storageRef: nil,
-            useCount: 1
-        )
+        var captured: ClipboardItemDTO?
         let afterCapture = await rowsBuilt(in: host) {
-            await viewModel.handleEvent(service.historyEvent(.itemsChanged([captured], kind: .inserted)))
+            captured = try? await stack.capture("Captured")
+            await waitUntil { viewModel.items.first?.plainText == "Captured" }
         }
-        XCTAssertEqual(viewModel.items.first?.id, captured.id)
+        XCTAssertEqual(viewModel.items.first?.id, try XCTUnwrap(captured).id)
         XCTAssertGreaterThanOrEqual(afterCapture, 1, "The captured row is built")
         XCTAssertLessThanOrEqual(afterCapture, 2, "A capture rebuilt \(afterCapture) of \(loadedCount + 1) rows")
 
         let target = viewModel.items[10]
-        let noted = ClipboardItemDTO(
-            id: target.id, type: target.type, contentHash: target.contentHash, plainText: target.plainText,
-            note: "noted", appBundleID: target.appBundleID, createdAt: target.createdAt,
-            lastUsedAt: target.lastUsedAt, isPinned: target.isPinned, sizeBytes: target.sizeBytes,
-            thumbnailPath: target.thumbnailPath, storageRef: target.storageRef,
-            useCount: target.useCount
-        )
         let afterNote = await rowsBuilt(in: host) {
-            await viewModel.handleEvent(service.historyEvent(.itemsChanged([noted], kind: .usage)))
+            try? await stack.client.updateNote(itemID: target.id, note: "noted")
+            await waitUntil { viewModel.items[10].note == "noted" }
         }
         XCTAssertEqual(viewModel.items[10].note, "noted")
         XCTAssertGreaterThanOrEqual(afterNote, 1, "The row whose note changed is rebuilt")
@@ -67,6 +58,13 @@ final class HistoryListRowUpdateTests: XCTestCase {
             appState.settingsViewModel.settings.thumbnailHeight += 8
         }
         XCTAssertGreaterThanOrEqual(afterSettings, shown / 2, "A settings change rebuilds every shown row")
+    }
+
+    private func waitUntil(_ condition: () -> Bool) async {
+        let deadline = Date().addingTimeInterval(5)
+        while !condition(), Date() < deadline {
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
     }
 
     /// Rows built while `change` runs and the list renders the result.

@@ -97,7 +97,6 @@ related_versions:
   - `make test-snapshot-perf-release`
   - `make perf-search-warm-load`
   - `make perf-scroll-wheel`, `make perf-search-type`, or `make perf-capture` as an interleaved A/B under the development guide's performance evidence protocol when the release claims an interaction-latency change
-  - `make perf-frontend-profile-full` before release only where XCUITest can run; otherwise record it as environment-blocked
 
 ## Homebrew Acceptance
 

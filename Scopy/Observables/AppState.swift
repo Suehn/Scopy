@@ -85,9 +85,6 @@ final class AppState {
         }
 
         private static func resolvePollingInterval(env: [String: String]) -> TimeInterval? {
-            if let seconds = parseDouble(env["SCOPY_SERVICE_MONITOR_INTERVAL_SEC"]) {
-                return max(0.01, seconds)
-            }
             if let millis = parseDouble(env["SCOPY_SERVICE_MONITOR_INTERVAL_MS"]) {
                 return max(0.01, millis / 1000.0)
             }
@@ -108,33 +105,6 @@ final class AppState {
         }
     }
 
-    private static let useMockService: Bool = {
-        #if DEBUG
-        let isDebugBuild = true
-        #else
-        let isDebugBuild = false
-        #endif
-        return shouldUseMockService(
-            arguments: ProcessInfo.processInfo.arguments,
-            environment: ProcessInfo.processInfo.environment,
-            isDebugBuild: isDebugBuild
-        )
-    }()
-
-    /// The mock exists only in Debug builds. Debug UI-test launches use it unless `USE_MOCK_SERVICE=0`;
-    /// ordinary Debug launches use the real service unless `USE_MOCK_SERVICE=1`. Release never uses it.
-    static func shouldUseMockService(
-        arguments: [String],
-        environment: [String: String],
-        isDebugBuild: Bool
-    ) -> Bool {
-        guard isDebugBuild else { return false }
-        if arguments.contains("--uitesting") {
-            return environment["USE_MOCK_SERVICE"] != "0"
-        }
-        return isDebugBuild && environment["USE_MOCK_SERVICE"] == "1"
-    }
-
     private init(service: ClipboardServiceProtocol? = nil) {
         let resolvedService: ClipboardServiceProtocol
         let envOptions = ServiceEnvironmentOptions.load()
@@ -142,13 +112,6 @@ final class AppState {
         if let service {
             resolvedService = service
             ScopyLog.app.info("Using injected Clipboard Service")
-        } else if Self.useMockService {
-            #if DEBUG
-            resolvedService = MockClipboardService()
-            ScopyLog.app.info("Using Mock Clipboard Service")
-            #else
-            fatalError("The mock clipboard service is compiled only into Debug builds")
-            #endif
         } else {
             resolvedService = ClipboardServiceFactory.create(
                 databasePath: envOptions.databasePath,
@@ -241,12 +204,6 @@ final class AppState {
         }
         stopTask = task
         await task.value
-    }
-
-    func stopForTermination() async -> Bool {
-        guard await historyViewModel.prepareForTermination() else { return false }
-        await stop()
-        return true
     }
 
     // MARK: - Events

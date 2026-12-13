@@ -1,9 +1,10 @@
 import Foundation
-import XCTest
 import ScopyKit
-
+import XCTest
 @testable import Scopy
+@testable import ScopyUISupport
 
+/// What a history row shows: the row descriptor and the app name and icon lookups behind it.
 @MainActor
 final class HistoryItemRowDescriptorTests: XCTestCase {
     override func tearDown() {
@@ -426,5 +427,31 @@ final class HistoryItemRowDescriptorTests: XCTestCase {
             storageRef: storageRef,
             useCount: 1
         )
+    }
+
+    // MARK: - Icon Service
+
+    func testMissingApplicationSharesNegativeLookupAcrossNameAndIcon() {
+        let service = IconService.makeForTesting()
+        let bundleID = "scopy.tests.missing.\(UUID().uuidString)"
+        XCTAssertNil(service.icon(bundleID: bundleID))
+        XCTAssertEqual(service.appName(bundleID: bundleID), bundleID)
+        XCTAssertNil(service.icon(bundleID: bundleID))
+        XCTAssertEqual(service.lookupCountForTesting, 1)
+
+        service.clearAll()
+        XCTAssertEqual(service.appName(bundleID: bundleID), bundleID)
+        XCTAssertEqual(service.lookupCountForTesting, 2)
+    }
+
+    func testNameLookupKeepsIconLazyAndSharesTheApplicationResolution() {
+        let service = IconService.makeForTesting()
+        let bundleID = "com.apple.finder"
+        XCTAssertNotEqual(service.appName(bundleID: bundleID), bundleID)
+        XCTAssertNil(service.cachedIcon(bundleID: bundleID))
+        let icon = service.icon(bundleID: bundleID)
+        XCTAssertNotNil(icon)
+        XCTAssertTrue(icon === service.cachedIcon(bundleID: bundleID))
+        XCTAssertEqual(service.lookupCountForTesting, 1)
     }
 }

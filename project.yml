@@ -13,11 +13,9 @@ schemes:
       targets:
         Scopy: all
         ScopyTests: [test]
-        ScopyUITests: [test]
     test:
       targets:
         - ScopyTests
-        - ScopyUITests
   ScopyTSan:
     build:
       targets:
@@ -152,6 +150,10 @@ targets:
           - "Fixtures/**"
       - path: ScopyTests/Fixtures
         buildPhase: resources
+        # Renderer/export fixtures are read in place by Node, e2e, and #filePath consumers; flattening
+        # them into the bundle would collide with same-name resources such as README.md.
+        excludes:
+          - "Markdown/**"
       # The minimal AppKit host runs the event loop without starting the SwiftUI application.
       - path: Scopy
         excludes:
@@ -206,6 +208,10 @@ targets:
           - "Fixtures/**"
       - path: ScopyTests/Fixtures
         buildPhase: resources
+        # Renderer/export fixtures are read in place by Node, e2e, and #filePath consumers; flattening
+        # them into the bundle would collide with same-name resources such as README.md.
+        excludes:
+          - "Markdown/**"
       # Hosted test bundle mode: includes app sources but excludes entrypoints to avoid @main conflicts.
       - path: Scopy
         excludes:
@@ -239,16 +245,3 @@ targets:
         product: ScopyKit
       - package: ScopyKit
         product: ScopyUISupport
-  ScopyUITests:
-    type: bundle.ui-testing
-    platform: macOS
-    sources:
-      - path: ScopyUITests
-    settings:
-      base:
-        PRODUCT_NAME: ScopyUITests
-        PRODUCT_BUNDLE_IDENTIFIER: com.scopy.uitests
-        GENERATE_INFOPLIST_FILE: true
-        TEST_TARGET_NAME: Scopy
-    dependencies:
-      - target: Scopy

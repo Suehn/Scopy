@@ -261,7 +261,7 @@ final class WebViewLifecycleTests: XCTestCase {
     func testImagesAndSourceIconsSettleWithFallbackAndInlineGeometry() throws {
         let png = try Data(contentsOf: URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent().deletingLastPathComponent()
-            .appendingPathComponent("ScopyUITests/Fixtures/Assets/chatgpt-rich/favicon-hsbc-hk-32.png"))
+            .appendingPathComponent("ScopyTests/Fixtures/Markdown/Assets/chatgpt-rich/favicon-hsbc-hk-32.png"))
         let handler = SourceIconSchemeHandler(load: { _ in
             // Longer than the font deadline: image loading must settle before that deadline starts.
             try? await Task.sleep(nanoseconds: 3_200_000_000)

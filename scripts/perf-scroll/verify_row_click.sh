@@ -12,7 +12,7 @@ DB=${SCOPY_VERIFY_DB:-$REPO/logs/perf-scroll/db-warm}
 [[ -f $DB/clipboard.db ]] || { echo "FAIL: no database at $DB/clipboard.db"; exit 1; }
 PB="ScopyVerify.$$"
 "$S/build/warp" 1400 40 >/dev/null
-env USE_MOCK_SERVICE=0 SCOPY_SERVICE_DB_PATH="$DB/clipboard.db" SCOPY_SERVICE_MONITOR_PASTEBOARD="$PB" \
+env SCOPY_SERVICE_DB_PATH="$DB/clipboard.db" SCOPY_SERVICE_MONITOR_PASTEBOARD="$PB" \
     SCOPY_PROFILE_OPEN_PANEL=1 "$APP/Contents/MacOS/Scopy" >/dev/null 2>&1 &
 PID=$!
 sleep 7

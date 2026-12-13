@@ -9,7 +9,7 @@ S=${0:a:h}
 REPO=${S:h:h}
 DB=$REPO/logs/perf-scroll/db-warm
 "$S/build/warp" 1400 40 >/dev/null
-env USE_MOCK_SERVICE=0 SCOPY_SERVICE_DB_PATH="$DB/clipboard.db" SCOPY_SERVICE_MONITOR_PASTEBOARD="ScopyHover.$$" \
+env SCOPY_SERVICE_DB_PATH="$DB/clipboard.db" SCOPY_SERVICE_MONITOR_PASTEBOARD="ScopyHover.$$" \
     SCOPY_PROFILE_OPEN_PANEL=1 SCOPY_SCROLL_PROFILE=1 SCOPY_PROFILE_ACCESSIBILITY=1 \
     SCOPY_PROFILE_DURATION_SEC=180 "$APP/Contents/MacOS/Scopy" >/dev/null 2>&1 &
 PID=$!

@@ -27,7 +27,7 @@ final class SearchBackendConsistencyTests: XCTestCase {
             SearchRequest(query: "cmd", mode: .fuzzy, forceFullFuzzy: true, limit: 10, offset: 0),
             SearchRequest(query: "command beta", mode: .fuzzyPlus, forceFullFuzzy: true, limit: 10, offset: 0),
             SearchRequest(query: #"needle"#, mode: .regex, limit: 10, offset: 0),
-            SearchRequest(query: "foo_bar", mode: .exact, limit: 10, offset: 0),
+            SearchRequest(query: "AGAIN; FOO", mode: .exact, limit: 10, offset: 0),
             SearchRequest(query: "remarktoken", mode: .exact, limit: 10, offset: 0)
         ]
 

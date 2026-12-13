@@ -45,7 +45,7 @@ def make_db():
 
 dbdir = make_db()
 pbname = 'ScopyPanel.' + str(os.getpid())
-env = dict(os.environ, USE_MOCK_SERVICE='0',
+env = dict(os.environ,
            SCOPY_SERVICE_DB_PATH=os.path.join(dbdir, 'clipboard.db'),
            SCOPY_SERVICE_MONITOR_PASTEBOARD=pbname,
            SCOPY_PROFILE_ACCESSIBILITY='1')

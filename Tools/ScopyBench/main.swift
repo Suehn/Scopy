@@ -254,12 +254,12 @@ enum ScopyBench {
                         if let resetQuery = options.resetQuery {
                             _ = try await engine.search(request: request(resetQuery))
                         }
-                        let start = CFAbsoluteTimeGetCurrent()
+                        let start = DispatchTime.now().uptimeNanoseconds
                         var result = try await engine.search(request: request(options.query))
                         for page in 1..<options.pages {
                             result = try await engine.search(request: request(options.query, page: page))
                         }
-                        return ((CFAbsoluteTimeGetCurrent() - start) * 1000, result.perf)
+                        return (Double(DispatchTime.now().uptimeNanoseconds - start) / 1_000_000.0, result.perf)
                     }
 
                     if options.warmup > 0 {
@@ -371,8 +371,8 @@ enum ScopyBench {
                 guard !options.prepareShortIndex else {
                     throw BenchError.invalidArgument("--prepare-short-index requires --layer engine")
                 }
-                guard options.resetQuery == nil, options.pages == 1 else {
-                    throw BenchError.invalidArgument("--reset-query and --pages require --layer engine")
+                guard options.pages == 1 else {
+                    throw BenchError.invalidArgument("--pages requires --layer engine")
                 }
                 try await runClipboardServiceBench(options: options)
             }
@@ -416,7 +416,19 @@ enum ScopyBench {
         _ = try await service.fetchRecent(limit: min(options.limit, 50), offset: 0)
 
         func runOnce() async throws -> (elapsedMs: Double, result: SearchResultPage) {
-            let start = CFAbsoluteTimeGetCurrent()
+            if let resetQuery = options.resetQuery {
+                _ = try await service.search(
+                    query: SearchRequest(
+                        query: resetQuery,
+                        mode: options.mode,
+                        sortMode: options.sortMode,
+                        forceFullFuzzy: options.forceFullFuzzy,
+                        limit: options.limit,
+                        offset: options.offset
+                    )
+                )
+            }
+            let start = DispatchTime.now().uptimeNanoseconds
             let result = try await service.search(
                 query: SearchRequest(
                     query: options.query,
@@ -427,7 +439,7 @@ enum ScopyBench {
                     offset: options.offset
                 )
             )
-            return ((CFAbsoluteTimeGetCurrent() - start) * 1000, result)
+            return (Double(DispatchTime.now().uptimeNanoseconds - start) / 1_000_000.0, result)
         }
 
         if options.warmup > 0 {

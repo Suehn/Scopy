@@ -122,24 +122,53 @@ enum SearchIndexDiskCache {
 
     /// Deletes cache files written by other (older) cache versions next to the database.
     static func removeStaleCacheFiles(dbPath: String) {
-        let dbURL = URL(fileURLWithPath: dbPath)
-        let directory = dbURL.deletingLastPathComponent()
-        let dbName = dbURL.lastPathComponent
         let full = fullPaths(dbPath: dbPath)
         let short = shortPaths(dbPath: dbPath)
         let currentPrefixes = [full.cachePath, short.cachePath].map { URL(fileURLWithPath: $0).lastPathComponent }
-        let stalePrefixes = ["\(dbName).fullindex.", "\(dbName).shortindex."]
+        removeCacheFiles(dbPath: dbPath) { name in
+            !currentPrefixes.contains(where: { name.hasPrefix($0) })
+        }
+    }
+
+    /// Deletes every full- and short-index cache file next to the database, of any version:
+    /// they hold normalized history text that a deletion must not leave behind.
+    static func removeAllCacheFiles(dbPath: String) {
+        removeCacheFiles(dbPath: dbPath) { _ in true }
+    }
+
+    private static func removeCacheFiles(dbPath: String, where shouldRemove: (String) -> Bool) {
+        let dbURL = URL(fileURLWithPath: dbPath)
+        let directory = dbURL.deletingLastPathComponent()
+        let dbName = dbURL.lastPathComponent
+        let cachePrefixes = ["\(dbName).fullindex.", "\(dbName).shortindex."]
 
         guard let names = try? FileManager.default.contentsOfDirectory(atPath: directory.path) else { return }
         for name in names {
-            guard stalePrefixes.contains(where: { name.hasPrefix($0) }) else { continue }
-            guard !currentPrefixes.contains(where: { name.hasPrefix($0) }) else { continue }
+            guard cachePrefixes.contains(where: { name.hasPrefix($0) }), shouldRemove(name) else { continue }
             try? FileManager.default.removeItem(at: directory.appendingPathComponent(name))
         }
     }
 
-    static func loadShortSnapshot(dbPath: String) -> ShortQueryIndexSnapshot? {
-        guard let stamp = dbContentStamp(dbPath: dbPath) else { return nil }
+    /// The stamp an older cache must carry to catch up to `stamp` through the commit journal: the
+    /// journal must hold the cache's own commit and every commit after it through `stamp`, so the
+    /// engine can replay them in order. The cache's own commit supplies the live count it must
+    /// hold. Nil when the journal cannot bridge the gap; the cache is then rebuilt.
+    private static func catchUpStamp(
+        cacheMutationSeq: Int64,
+        to stamp: DBContentStamp,
+        journal: StorageCommitJournal?
+    ) -> DBContentStamp? {
+        guard let journal, cacheMutationSeq > 0, cacheMutationSeq < stamp.mutationSeq else { return nil }
+        guard case .changes(let entries, _) = journal.read(after: cacheMutationSeq - 1, through: stamp.mutationSeq),
+              let own = entries.first, own.mutationSeq == cacheMutationSeq,
+              entries.last?.totalCount == stamp.itemCount else { return nil }
+        return DBContentStamp(mutationSeq: cacheMutationSeq, itemCount: own.totalCount)
+    }
+
+    /// The cached short index at the database's stamp, or at an older stamp the journal can
+    /// replay from; the snapshot carries the cache's own position.
+    static func loadShortSnapshot(dbPath: String, journal: StorageCommitJournal?) -> ShortQueryIndexSnapshot? {
+        guard let databaseStamp = dbContentStamp(dbPath: dbPath) else { return nil }
         let paths = shortPaths(dbPath: dbPath)
         guard FileManager.default.fileExists(atPath: paths.cachePath) else { return nil }
 
@@ -151,12 +180,19 @@ enum SearchIndexDiskCache {
             return nil
         }
 
-        // A stale cache (every commit bumps mutation_seq) is rejected from its header before the
-        // checksum and decode touch the payload.
+        // A stale cache (every commit bumps mutation_seq) that the journal cannot bridge is
+        // rejected from its header before the checksum and decode touch the payload.
         guard let header = SearchIndexBinaryCodec.header(of: data),
               header.format == SearchIndexBinaryCodec.shortFormat,
-              header.version == shortQueryIndexDiskCacheVersion,
-              header.mutationSeq == stamp.mutationSeq else { return nil }
+              header.version == shortQueryIndexDiskCacheVersion else { return nil }
+        let stamp: DBContentStamp
+        if header.mutationSeq == databaseStamp.mutationSeq {
+            stamp = databaseStamp
+        } else if let catchUp = catchUpStamp(cacheMutationSeq: header.mutationSeq, to: databaseStamp, journal: journal) {
+            stamp = catchUp
+        } else {
+            return nil
+        }
 
         guard checksumHex(data) == checksum else { return nil }
 
@@ -184,12 +220,15 @@ enum SearchIndexDiskCache {
         return ShortQueryIndexSnapshot(index: index, source: .diskCache, mutationSeq: cache.mutationSeq)
     }
 
+    /// The cached full index at the database's stamp, or at an older stamp the journal can
+    /// replay from; the snapshot carries the cache's own position.
     static func loadFullSnapshot(
         dbPath: String,
+        journal: StorageCommitJournal?,
         metrics: inout SearchWarmLoadMetrics
     ) -> FullIndexSnapshot? {
         let preflight = metrics.measure("full_index_disk_cache_preflight") {
-            preflightFullIndex(dbPath: dbPath)
+            preflightFullIndex(dbPath: dbPath, journal: journal)
         }
 
         switch preflight {
@@ -202,6 +241,9 @@ enum SearchIndexDiskCache {
                 metrics.addReason(preflightReason)
             }
             recordFullIndexDiskCacheMetadataCounters(candidate.metadata, metrics: &metrics)
+            if candidate.catchUpCommits > 0 {
+                metrics.addCounter("full_index_disk_cache_catch_up_commits", value: candidate.catchUpCommits)
+            }
             let outcome = metrics.measure("full_index_disk_cache_load") {
                 loadFullSnapshot(from: candidate)
             }
@@ -213,13 +255,13 @@ enum SearchIndexDiskCache {
         }
     }
 
-    static func preflightFullIndex(dbPath: String) -> FullIndexDiskCachePreflightResult {
+    static func preflightFullIndex(dbPath: String, journal: StorageCommitJournal?) -> FullIndexDiskCachePreflightResult {
         let paths = fullPaths(dbPath: dbPath)
         guard FileManager.default.fileExists(atPath: paths.cachePath) else {
             return .skip(reason: .metadataMissing, metadata: nil)
         }
 
-        guard let stamp = dbContentStamp(dbPath: dbPath) else {
+        guard let databaseStamp = dbContentStamp(dbPath: dbPath) else {
             return .skip(reason: .fingerprintMismatch, metadata: nil)
         }
 
@@ -230,7 +272,8 @@ enum SearchIndexDiskCache {
             }
             return .candidate(
                 FullIndexDiskCacheLoadCandidate(
-                    stamp: stamp,
+                    stamp: databaseStamp,
+                    catchUpCommits: 0,
                     metadata: nil,
                     cachePath: paths.cachePath,
                     checksumPath: paths.checksumPath,
@@ -248,7 +291,8 @@ enum SearchIndexDiskCache {
             }
             return .candidate(
                 FullIndexDiskCacheLoadCandidate(
-                    stamp: stamp,
+                    stamp: databaseStamp,
+                    catchUpCommits: 0,
                     metadata: nil,
                     cachePath: paths.cachePath,
                     checksumPath: paths.checksumPath,
@@ -258,7 +302,17 @@ enum SearchIndexDiskCache {
             )
         }
 
-        guard metadata.mutationSeq == stamp.mutationSeq else {
+        // An older cache loads at its own stamp when the journal can replay the commits since.
+        let stamp: DBContentStamp
+        if metadata.mutationSeq == databaseStamp.mutationSeq {
+            stamp = databaseStamp
+        } else if let catchUp = catchUpStamp(
+            cacheMutationSeq: metadata.mutationSeq,
+            to: databaseStamp,
+            journal: journal
+        ) {
+            stamp = catchUp
+        } else {
             return .skip(reason: .fingerprintMismatch, metadata: metadata)
         }
 
@@ -283,6 +337,7 @@ enum SearchIndexDiskCache {
         return .candidate(
             FullIndexDiskCacheLoadCandidate(
                 stamp: stamp,
+                catchUpCommits: Int(databaseStamp.mutationSeq - stamp.mutationSeq),
                 metadata: metadata,
                 cachePath: paths.cachePath,
                 checksumPath: paths.checksumPath,

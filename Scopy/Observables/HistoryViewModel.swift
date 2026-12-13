@@ -12,7 +12,7 @@ final class HistoryViewModel {
         var refineShortQueryDelayNs: UInt64
         var refineLongQueryDelayNs: UInt64
         var recentAppsRefreshDelayNs: UInt64
-        /// How long a deleted row stays undoable before the backend delete is sent.
+        /// How long the footer and ⌘Z offer Undo after a delete.
         var undoDeletionWindowNs: UInt64
 
         static let production = Timing(
@@ -33,19 +33,12 @@ final class HistoryViewModel {
         )
     }
 
-    private struct PendingDeletion {
-        var item: ClipboardItemDTO
-        var mutationSeq: Int64?
-        let useCountAtDeletion: Int
+    /// The last deletion while Undo is offered. The row is already soft-deleted in SQLite; the
+    /// slot only remembers which row Undo restores and ends the offer when the window closes.
+    private struct UndoSlot {
+        let itemID: UUID
         let token: UUID
-        /// Which projection the row left and its neighbours there, so undo can put it straight
-        /// back even after newer rows were inserted in front.
-        let projection: UUID
-        let index: Int
-        let predecessorID: UUID?
-        let successorID: UUID?
-        var evidence: SearchMatchContext?
-        let commit: Task<Void, Never>
+        let expiry: Task<Void, Never>
     }
 
     // MARK: - Properties
@@ -65,17 +58,10 @@ final class HistoryViewModel {
     @ObservationIgnored private var actionErrorClearTask: Task<Void, Never>?
     static let actionErrorVisibleSeconds: Double = 4
 
-    /// The row removed by the last delete while its backend delete is still deferred. The footer
-    /// offers Undo and ⌘Z restores the row only while this is set.
-    var undoableDeletionID: UUID? { pendingDeletion?.item.id }
-    private var pendingDeletion: PendingDeletion?
-    @ObservationIgnored private var suppressedItemIDs: Set<UUID> = []
-    @ObservationIgnored private var inFlightDeletions: [UUID: Task<Bool, Never>] = [:]
-    @ObservationIgnored private var isTerminating = false
-    @ObservationIgnored private var deletionFailureGeneration: UInt64 = 0
-    /// Changes when the user requests another projection or clears it. History events supersede
-    /// request work, but Undo still belongs to the same query and loaded rows.
-    @ObservationIgnored private var projectionIdentity = UUID()
+    /// The row removed by the last delete while Undo is offered. The footer offers Undo and ⌘Z
+    /// restores the row only while this is set.
+    var undoableDeletionID: UUID? { undoSlot?.itemID }
+    private var undoSlot: UndoSlot?
     @ObservationIgnored private var quickSlotHintsVisible = false
 
     /// Why the last search, history load or page fetch failed. The rows on screen are kept; the
@@ -103,7 +89,7 @@ final class HistoryViewModel {
         let snapshot = contentRevisionRegistry.snapshot
         return HistoryContentRevisionReconciliationSnapshot(
             knownRevisionsByItemID: snapshot.knownRevisionsByItemID,
-            deletedItemIDs: snapshot.deletedItemIDs.union(suppressedItemIDs)
+            deletedItemIDs: snapshot.deletedItemIDs
         )
     }
 
@@ -111,7 +97,7 @@ final class HistoryViewModel {
         itemID: UUID,
         revision: ClipboardItemContentRevision
     ) -> Bool {
-        guard !suppressedItemIDs.contains(itemID), !contentRevisionRegistry.isDeleted(itemID: itemID) else { return false }
+        guard !contentRevisionRegistry.isDeleted(itemID: itemID) else { return false }
         if let knownRevision = contentRevisionRegistry.revision(for: itemID) {
             return knownRevision == revision
         }
@@ -308,7 +294,6 @@ final class HistoryViewModel {
     @ObservationIgnored private var persistedDefaultSearchMode: SearchMode = SettingsDTO.default.defaultSearchMode
     @ObservationIgnored private var followsPersistedDefaultSearchMode: Bool = true
     @ObservationIgnored private var isApplyingPersistedDefaultSearchMode: Bool = false
-    @ObservationIgnored private var didApplyScrollProfileSearch = false
 
     @ObservationIgnored private var lastLoadedAt: Date = .distantPast
     @ObservationIgnored private let ftsSortModeDefaultsKey = "Scopy.FTSSortMode"
@@ -332,23 +317,6 @@ final class HistoryViewModel {
         self.timing = timing
     }
 
-    func applyScrollProfileSearchIfNeeded() async {
-        let environment = ProcessInfo.processInfo.environment
-        guard !didApplyScrollProfileSearch,
-              environment["SCOPY_SCROLL_PROFILE"] == "1",
-              let query = environment["SCOPY_PROFILE_SEARCH_QUERY"],
-              !query.isEmpty else { return }
-
-        didApplyScrollProfileSearch = true
-        if let rawMode = environment["SCOPY_PROFILE_SEARCH_MODE"],
-           let mode = SearchMode(rawValue: rawMode) {
-            searchMode = mode
-        }
-        searchQuery = query
-        search()
-        await requests.waitForPrimary()
-    }
-
     func stop() {
         requests.cancel()
         captureReadBlocked = false
@@ -365,7 +333,11 @@ final class HistoryViewModel {
             for read in activeHistoryReads.values { read.record(commit) }
             latestHistoryMutationSeq = max(latestHistoryMutationSeq, commit.mutationSeq)
             protectRetainedContent()
-            reconcilePendingDeletion(with: commit)
+            // A recopy revived the row the slot would restore: there is nothing left to undo.
+            if let slotID = undoSlot?.itemID, case .itemsChanged(let items, _) = commit.change,
+               items.contains(where: { $0.id == slotID }) {
+                dismissUndoDeletion()
+            }
 
             switch commit.change {
             case .itemsChanged(let items, let kind):
@@ -428,7 +400,6 @@ final class HistoryViewModel {
         }
 
         for item in changed {
-            guard !suppressedItemIDs.contains(item.id) else { continue }
             guard listState.acceptsHistoryChange(itemID: item.id, mutationSeq: mutationSeq) else { continue }
             if hasSemanticSearchQuery {
                 guard let index = indexOfItem(withID: item.id) else { continue }
@@ -456,7 +427,6 @@ final class HistoryViewModel {
         })
         guard !accepted.isEmpty else { return false }
         _ = invalidateKnownContentRevisions(itemIDs: accepted, mutationSeq: mutationSeq)
-        suppressedItemIDs.subtract(accepted)
         // Only a complete, settled projection identifies every matching row. A partial page or
         // pending query cannot turn the global deletion set into an exact filtered total.
         let completeFilteredCount: Int? = hasActiveFilters && searchCoverage == .complete &&
@@ -479,12 +449,12 @@ final class HistoryViewModel {
     }
 
     /// Old rows remain actionable while the gap snapshot is in flight. Cover every identity
-    /// they can hand to a new resource owner, as well as existing off-list owners and Undo.
+    /// they can hand to a new resource owner, as well as existing off-list owners.
     private func resnapshotHistory() async {
         requests.cancel()
         let version = requests.version
         let retainedIDs = Set(listState.items.map(\.id))
-            .union(retainedContentItemIDs?() ?? []).union(suppressedItemIDs)
+            .union(retainedContentItemIDs?() ?? [])
         let readID = UUID()
         activeHistoryReads[readID] = HistoryReadChanges(protecting: retainedIDs)
         defer { activeHistoryReads.removeValue(forKey: readID) }
@@ -496,15 +466,6 @@ final class HistoryViewModel {
                     itemIDs: snapshot.missingItemIDs, mutationSeq: snapshot.mutationSeq
                 )
                 mergeKnownContentRevisions(snapshot.items, mutationSeq: snapshot.mutationSeq)
-                if let pending = pendingDeletion,
-                   snapshot.mutationSeq >= (pending.mutationSeq ?? -1) {
-                    if let item = snapshot.items.first(where: { $0.id == pending.item.id }) {
-                        reconcilePendingDeletion(with: item, mutationSeq: snapshot.mutationSeq)
-                    } else if snapshot.missingItemIDs.contains(pending.item.id),
-                              contentRevisionRegistry.isDeleted(itemID: pending.item.id) {
-                        discardPendingDeletion()
-                    }
-                }
             }
             guard requests.isCurrent(version) else { return }
             if isUnfilteredList {
@@ -627,7 +588,7 @@ final class HistoryViewModel {
             guard shouldApplyLoadResult(version: currentVersion) else { return }
             let fetchedItems = acceptedSnapshotItems(snapshot.pinnedItems + snapshot.items, mutationSeq: snapshot.mutationSeq)
             mergeKnownContentRevisions(snapshot.pinnedItems + snapshot.items, mutationSeq: snapshot.mutationSeq)
-            let acceptedIDs = Set(read.changedItemIDs.filter { !suppressedItemIDs.contains($0) && contentRevisionRegistry.acceptsProjection(itemID: $0) })
+            let acceptedIDs = Set(read.changedItemIDs.filter { contentRevisionRegistry.acceptsProjection(itemID: $0) })
             searchMatchContexts.removeAll(keepingCapacity: true)
             mutateProjection {
                 $0.replaceRecentPage(items: fetchedItems, total: snapshot.total,
@@ -795,7 +756,7 @@ final class HistoryViewModel {
                         // mixes two result orders and forces a large replacement on the next page.
                         forceFullFuzzy: searchMode == .fuzzy || searchMode == .fuzzyPlus,
                         limit: Self.loadMorePageSize,
-                        offset: pagingOffset(loadedCount, countsPinned: true)
+                        offset: loadedCount
                     )
                     ScrollPerformanceProfile.shared.incrementCounter(
                         name: "list.pagination_request"
@@ -833,7 +794,7 @@ final class HistoryViewModel {
                         let accepted = acceptedSnapshotItems(Array(chunk), mutationSeq: page.mutationSeq)
                         mergeKnownContentRevisions(Array(chunk), mutationSeq: page.mutationSeq)
                         let acceptedIDs = Set(read.changedItemIDs.filter {
-                            !suppressedItemIDs.contains($0) && contentRevisionRegistry.acceptsProjection(itemID: $0)
+                            contentRevisionRegistry.acceptsProjection(itemID: $0)
                         })
                         mutateProjection {
                             $0.appendRecentPage(items: accepted, continuingAfter: continuation,
@@ -866,7 +827,6 @@ final class HistoryViewModel {
     /// failure never reads as "No results". A valid candidate without renderable evidence is not a
     /// failed search and keeps the row with its ordinary metadata.
     func search() {
-        projectionIdentity = UUID()
         startSearch()
     }
 
@@ -995,7 +955,7 @@ final class HistoryViewModel {
             typeFilters: typeFilters,
             // The loaded rows past the first page carry the calibrated ranking.
             forceFullFuzzy: searchMode == .fuzzy || searchMode == .fuzzyPlus,
-            limit: pagingOffset(loadedCount, countsPinned: true),
+            limit: loadedCount,
             offset: 0
         )
         let debounceNs = effectiveSearchDebounceNs(for: searchQuery.trimmingCharacters(in: .whitespacesAndNewlines))
@@ -1177,225 +1137,63 @@ final class HistoryViewModel {
         }
     }
 
-    /// Removes the row at once and sends the backend delete after `Timing.undoDeletionWindowNs`,
-    /// so the footer or ⌘Z can undo it. One deletion is pending at a time: the next delete, a
-    /// clear, or closing the panel commits the previous one first. Local suppression keeps events,
-    /// searches and loads from reviving the row meanwhile, and closes its pinned preview.
+    /// Removes the row at once and commits the deletion in SQLite as a soft delete; the footer and
+    /// ⌘Z offer Undo for `Timing.undoDeletionWindowNs`. One deletion is undoable at a time: the
+    /// next delete, a clear, or closing the panel ends the previous offer, and the backend purges
+    /// rows whose offer has ended. A failed delete puts the row back and reports the error.
     func delete(_ item: ClipboardItemDTO) async {
-        guard !isTerminating else { return }
-        // Take the undo slot over before any await: a delete that starts while the previous one
-        // is being sent must not be overwritten when this call resumes.
-        let previous = pendingDeletion
-        previous?.commit.cancel()
-        pendingDeletion = nil
-        suppressedItemIDs.insert(item.id)
-        contentRevisionReconciliationToken &+= 1
-        let index = indexOfItem(withID: item.id) ?? 0
-        let predecessorID = index > 0 ? listState.item(at: index - 1)?.id : nil
-        let successorID = listState.item(at: index + 1)?.id
-        let evidence = searchMatchContexts[item.id]
-        _ = removeItem(withID: item.id)
         let token = UUID()
         let window = timing.undoDeletionWindowNs
-        pendingDeletion = PendingDeletion(
-            item: item,
-            mutationSeq: contentRevisionRegistry.mutationSeq(for: item.id),
-            useCountAtDeletion: item.useCount,
-            token: token,
-            projection: projectionIdentity,
-            index: index,
-            predecessorID: predecessorID,
-            successorID: successorID,
-            evidence: evidence,
-            commit: Task { [weak self] in
-                try? await Task.sleep(nanoseconds: window)
-                guard !Task.isCancelled else { return }
-                await self?.commitPendingDeletion(token: token)
-            }
-        )
-        if let previous { await sendDeletion(previous) }
-    }
-
-    func undoPendingDeletion() async {
-        guard let pending = pendingDeletion else { return }
-        pending.commit.cancel()
-        pendingDeletion = nil
-        revive(pending)
-    }
-
-    /// Sends the pending backend delete now instead of at the end of the undo window.
-    func commitPendingDeletionNow() async {
-        guard let pending = pendingDeletion else { return }
-        pending.commit.cancel()
-        pendingDeletion = nil
-        await sendDeletion(pending)
-    }
-
-    /// Normal Quit waits for both the undo slot and deletes already sent by a timer or panel close.
-    /// A failed delete restores its row and keeps the app open so the user can retry.
-    func prepareForTermination() async -> Bool {
-        isTerminating = true
-        let failuresBeforeDrain = deletionFailureGeneration
-        repeat {
-            await commitPendingDeletionNow()
-            let tasks = Array(inFlightDeletions.values)
-            for task in tasks { _ = await task.value }
-        } while pendingDeletion != nil || !inFlightDeletions.isEmpty
-        let succeeded = deletionFailureGeneration == failuresBeforeDrain
-        if !succeeded { isTerminating = false }
-        return succeeded
-    }
-
-    private func commitPendingDeletion(token: UUID) async {
-        guard let pending = pendingDeletion, pending.token == token else { return }
-        pendingDeletion = nil
-        await sendDeletion(pending)
-    }
-
-    /// The backend delete of a row whose undo window is over; the slot has already moved on, so a
-    /// newer pending deletion is never touched here.
-    @discardableResult
-    private func sendDeletion(_ pending: PendingDeletion) async -> Bool {
-        if let existing = inFlightDeletions[pending.token] { return await existing.value }
-        let task = Task { @MainActor in
-            let readID = UUID()
-            let read = HistoryReadChanges(protecting: [pending.item.id])
-            activeHistoryReads[readID] = read
-            defer {
-                activeHistoryReads.removeValue(forKey: readID)
-                inFlightDeletions.removeValue(forKey: pending.token)
-            }
-            do {
-                let snapshot = try await service.delete(
-                    itemID: pending.item.id, expectedUseCount: pending.useCountAtDeletion
-                )
-                if snapshot.missingItemIDs.contains(pending.item.id) {
-                    let applied = applyCommittedRemovals([pending.item.id], mutationSeq: snapshot.mutationSeq)
-                    if !applied, hasActiveFilters { refreshSearchAfterHistoryChange() }
-                } else if snapshot.requestedItemIDs.contains(pending.item.id),
-                          let item = snapshot.items.first(where: { $0.id == pending.item.id }) {
-                    mergeKnownContentRevisions([item], mutationSeq: snapshot.mutationSeq)
-                    restoreAfterDeletionDecision(pending, item: item, mutationSeq: snapshot.mutationSeq, changes: read)
-                } else {
-                    throw DeletionSnapshotError.missingRequestedIdentity
-                }
-                return true
-            } catch {
-                deletionFailureGeneration &+= 1
-                ScopyLog.app.error("Delete failed: \(error.localizedDescription, privacy: .private)")
-                restoreAfterDeletionDecision(pending, item: pending.item, mutationSeq: pending.mutationSeq, changes: read)
-                reportActionFailure(error)
-                return false
-            }
-        }
-        inFlightDeletions[pending.token] = task
-        return await task.value
-    }
-
-    private enum DeletionSnapshotError: LocalizedError {
-        case missingRequestedIdentity
-
-        var errorDescription: String? {
-            String(localized: "The deletion result could not be verified.")
-        }
-    }
-
-    /// A newer copy can win the transaction after the Undo slot has moved on. Restore that
-    /// version without treating a declined deletion as a failure, and retain later facts.
-    private func restoreAfterDeletionDecision(
-        _ pending: PendingDeletion,
-        item: ClipboardItemDTO,
-        mutationSeq: Int64?,
-        changes: HistoryReadChanges
-    ) {
-        var restored = pending
-        restored.item = changes.item(withID: item.id, after: mutationSeq ?? -1) ?? item
-        restored.mutationSeq = [mutationSeq, changes.mutationSeq(for: item.id)].compactMap { $0 }.max()
-        if pending.item.plainText != restored.item.plainText || pending.item.note != restored.item.note {
-            restored.evidence = nil
-        }
-        revive(restored)
-        if !contentRevisionRegistry.isDeleted(itemID: item.id), !hasSemanticSearchQuery,
-           matchesCurrentFilters(restored.item) {
-            _ = upsertRecentItem(restored.item)
-        }
-        applyThumbnails(from: changes)
-        if hasActiveFilters { refreshSearchAfterHistoryChange() }
-    }
-
-    /// The backend deleted the pending row itself; there is nothing left to send or undo.
-    private func discardPendingDeletion() {
-        pendingDeletion?.commit.cancel()
-        if let pendingDeletion { suppressedItemIDs.remove(pendingDeletion.item.id) }
-        pendingDeletion = nil
-    }
-
-    /// A pending deletion is undone implicitly when the backend publishes the same row again
-    /// (identical content copied inside the window and deduplicated onto this row): committing
-    /// it would delete what the user just copied.
-    private func reconcilePendingDeletion(with commit: CommittedHistoryChange) {
-        guard let pending = pendingDeletion,
-              commit.mutationSeq > (pending.mutationSeq ?? -1) else { return }
-        switch commit.change {
-        case .itemsChanged(let items, _):
-            guard let item = items.first(where: { $0.id == pending.item.id }) else { return }
-            reconcilePendingDeletion(with: item, mutationSeq: commit.mutationSeq)
-        case .itemsRemoved(let ids), .itemsCleared(let ids):
-            if ids.contains(pending.item.id) { discardPendingDeletion() }
-        }
-    }
-
-    /// The counter survives a journal gap and still advances when MAX keeps lastUsedAt fixed.
-    /// Its deletion-time baseline never changes when metadata refreshes the retained row.
-    private func reconcilePendingDeletion(with item: ClipboardItemDTO, mutationSeq: Int64) {
-        guard var pending = pendingDeletion, pending.item.id == item.id,
-              mutationSeq >= (pending.mutationSeq ?? -1) else { return }
-        if pending.item.plainText != item.plainText || pending.item.note != item.note {
-            pending.evidence = nil
-        }
-        pending.item = item
-        pending.mutationSeq = mutationSeq
-        guard item.useCount > pending.useCountAtDeletion else {
-            pendingDeletion = pending
-            return
-        }
-        pending.commit.cancel()
-        pendingDeletion = nil
-        revive(pending)
-        if pending.projection == projectionIdentity, !hasSemanticSearchQuery, matchesCurrentFilters(item) {
-            _ = upsertRecentItem(item)
-        }
-    }
-
-    /// Lifts local suppression and restores the latest row retained by the undo slot.
-    /// A committed deletion remains authoritative even if an older delete attempt failed.
-    private func revive(_ pending: PendingDeletion) {
-        suppressedItemIDs.remove(pending.item.id)
+        // Take the slot over before any await, so a delete that resumes later cannot overwrite a
+        // newer one.
+        undoSlot?.expiry.cancel()
+        undoSlot = UndoSlot(itemID: item.id, token: token, expiry: Task { [weak self] in
+            try? await Task.sleep(nanoseconds: window)
+            guard !Task.isCancelled, let self, self.undoSlot?.token == token else { return }
+            self.undoSlot = nil
+        })
+        _ = removeItem(withID: item.id)
         contentRevisionReconciliationToken &+= 1
-        guard !contentRevisionRegistry.isDeleted(itemID: pending.item.id),
-              pending.projection == projectionIdentity else { return }
-        let index: Int
-        if let successorID = pending.successorID, let successor = indexOfItem(withID: successorID) {
-            index = successor
-        } else if let predecessorID = pending.predecessorID, let predecessor = indexOfItem(withID: predecessorID) {
-            index = predecessor + 1
-        } else {
-            index = pending.index
+        do {
+            let mutationSeq = try await service.delete(itemID: item.id)
+            applyCommittedRemovals([item.id], mutationSeq: mutationSeq)
+        } catch {
+            if undoSlot?.token == token { dismissUndoDeletion() }
+            ScopyLog.app.error("Delete failed: \(error.localizedDescription, privacy: .private)")
+            reportActionFailure(error)
+            if hasActiveFilters {
+                refreshSearchAfterHistoryChange()
+            } else if indexOfItem(withID: item.id) == nil, contentRevisionRegistry.acceptsProjection(itemID: item.id) {
+                _ = upsertRecentItem(item)
+            }
         }
-        mutateProjection { $0.insertItem(pending.item, at: index, mutationSeq: pending.mutationSeq) }
-        if let evidence = pending.evidence {
-            searchMatchContexts[pending.item.id] = evidence
-        }
-        lastSelectionSource = .programmatic
-        selectedID = pending.item.id
     }
 
-    /// A row whose backend delete is still deferred keeps its place in the backend's ordering, so
-    /// paging the projection it was removed from starts one row later.
-    private func pagingOffset(_ loaded: Int, countsPinned: Bool) -> Int {
-        guard let pending = pendingDeletion, pending.projection == projectionIdentity,
-              countsPinned || !pending.item.isPinned else { return loaded }
-        return loaded + 1
+    /// Restores the row of the last deletion in SQLite. The restore is published like an insert,
+    /// so the row returns wherever it belongs in the projection on screen now, even after the
+    /// query or filters changed since the delete.
+    func undoPendingDeletion() async {
+        guard let slot = undoSlot else { return }
+        dismissUndoDeletion()
+        do {
+            let snapshot = try await service.undoDelete(itemID: slot.itemID)
+            // Missing: a recopy already brought the row back, or the purge removed it.
+            guard let item = snapshot.items.first(where: { $0.id == slot.itemID }) else { return }
+            applyCommittedItems([item], kind: .inserted, mutationSeq: snapshot.mutationSeq)
+            if indexOfItem(withID: item.id) != nil {
+                lastSelectionSource = .programmatic
+                selectedID = item.id
+            }
+        } catch {
+            ScopyLog.app.error("Undo delete failed: \(error.localizedDescription, privacy: .private)")
+            reportActionFailure(error)
+        }
+    }
+
+    /// Ends the Undo offer; the deletion itself is already committed.
+    func dismissUndoDeletion() {
+        undoSlot?.expiry.cancel()
+        undoSlot = nil
     }
 
     func updateNote(_ item: ClipboardItemDTO, note: String?) async -> Bool {
@@ -1409,7 +1207,7 @@ final class HistoryViewModel {
     }
 
     func clearAll() async {
-        await commitPendingDeletionNow()
+        dismissUndoDeletion()
         do {
             try await service.clearAll()
             lastSelectionSource = .programmatic
@@ -1479,10 +1277,11 @@ final class HistoryViewModel {
             nextID = nil
         }
 
-        await delete(rows[index])
-
+        // Move the selection before the delete suspends: a ⌥⌫ pressed meanwhile acts on the next
+        // row, and nothing after the await may take back a newer selection.
         lastSelectionSource = .programmatic
         self.selectedID = nextID
+        await delete(rows[index])
     }
 
     func selectCurrent() async {
@@ -1530,7 +1329,7 @@ final class HistoryViewModel {
     private func excludingKnownDeletedItems(
         _ items: [ClipboardItemDTO]
     ) -> [ClipboardItemDTO] {
-        items.filter { !suppressedItemIDs.contains($0.id) && contentRevisionRegistry.acceptsProjection(itemID: $0.id) }
+        items.filter { contentRevisionRegistry.acceptsProjection(itemID: $0.id) }
     }
 
     private func mergeKnownContentRevisions(
@@ -1556,7 +1355,7 @@ final class HistoryViewModel {
     }
 
     private func protectRetainedContent() {
-        var protectedIDs = (retainedContentItemIDs?() ?? []).union(suppressedItemIDs)
+        var protectedIDs = retainedContentItemIDs?() ?? []
         for read in activeHistoryReads.values { protectedIDs.formUnion(read.protectedItemIDs) }
         contentRevisionRegistry.protect(itemIDs: protectedIDs)
         for id in protectedIDs {
@@ -1603,16 +1402,12 @@ final class HistoryViewModel {
     }
 
     private func acceptedSnapshotItems(_ items: [ClipboardItemDTO], mutationSeq: Int64) -> [ClipboardItemDTO] {
-        items.filter {
-            !suppressedItemIDs.contains($0.id) &&
-                contentRevisionRegistry.acceptsSnapshot(itemID: $0.id, mutationSeq: mutationSeq)
-        }
+        items.filter { contentRevisionRegistry.acceptsSnapshot(itemID: $0.id, mutationSeq: mutationSeq) }
     }
 
     private func acceptedSearchHits(_ hits: [SearchResultHit], mutationSeq: Int64) -> [SearchResultHit] {
         hits.compactMap { hit in
             let id = hit.item.id
-            guard !suppressedItemIDs.contains(id) else { return nil }
             if contentRevisionRegistry.acceptsSnapshot(itemID: id, mutationSeq: mutationSeq) { return hit }
             guard !contentRevisionRegistry.isDeleted(itemID: id) else { return nil }
             let latestRead = activeHistoryReads.values.max {

@@ -43,6 +43,7 @@ final class StorageCommitProtocolTests: XCTestCase {
         let precomputedHash: String?
         let imageDataWasTIFF: Bool
         let payloadFileName: String?
+        let capturedAt: Date?
     }
 
     private var temporaryDirectories: [URL] = []
@@ -115,8 +116,8 @@ final class StorageCommitProtocolTests: XCTestCase {
         let ingestID = UUID()
         let content = try makeInlineContent(text: "delete-before-replay", ingestID: ingestID)
         let inserted = try await storage.upsertItem(content)
-        let deletion = try await storage.deleteItem(inserted.id, expectedUseCount: inserted.useCount)
-        XCTAssertNil(deletion.item)
+        let deletion = try await storage.softDeleteItem(inserted.id)
+        XCTAssertTrue(deletion.deleted)
         let committedSequence = deletion.mutationSeq
 
         let replay = try await storage.upsertItemWithOutcome(content)
@@ -127,6 +128,152 @@ final class StorageCommitProtocolTests: XCTestCase {
         let count = try await storage.getItemCount()
         XCTAssertEqual(count, 0)
         XCTAssertEqual(storage.commitJournal.currentMutationSeq, committedSequence)
+    }
+
+    /// A soft delete commits at once: every live read, the counters, and the journal treat the
+    /// row as deleted, and a restore brings back the same row with an insert fact.
+    func testSoftDeleteHidesTheRowFromLiveReadsUntilRestored() async throws {
+        let storage = try await makeStorage(prefix: "scopy-soft-delete")
+        let kept = try await storage.upsertItem(try makeInlineContent(text: "kept row", ingestID: nil))
+        let target = try await storage.upsertItem(try makeInlineContent(text: "deleted row", ingestID: nil))
+        let before = storage.commitJournal.currentMutationSeq
+
+        let deletion = try await storage.softDeleteItem(target.id)
+        XCTAssertTrue(deletion.deleted)
+        XCTAssertEqual(deletion.mutationSeq, before + 1)
+        let missingByID = try await storage.findByID(target.id)
+        XCTAssertNil(missingByID)
+        let recent = try await storage.fetchRecent(limit: 10, offset: 0)
+        XCTAssertEqual(recent.map(\.id), [kept.id])
+        let page = try await storage.fetchHistoryPage(limit: 10, after: nil)
+        XCTAssertEqual(page.items.map(\.id), [kept.id])
+        XCTAssertEqual(page.total, 1)
+        let count = try await storage.getItemCount()
+        XCTAssertEqual(count, 1)
+        let snapshot = try await storage.fetchHistoryItems(itemIDs: [target.id])
+        XCTAssertTrue(snapshot.items.isEmpty)
+        guard case .changes(let deletedEntries, _) = storage.commitJournal.read(after: before),
+              case .deleted(let ids) = try XCTUnwrap(deletedEntries.first).change else {
+            return XCTFail("A soft delete publishes its deletion fact")
+        }
+        XCTAssertEqual(ids, [target.id])
+        let repeated = try await storage.softDeleteItem(target.id)
+        XCTAssertFalse(repeated.deleted)
+        XCTAssertEqual(storage.commitJournal.currentMutationSeq, deletion.mutationSeq)
+
+        let restored = try await storage.restoreSoftDeletedItem(target.id)
+        XCTAssertEqual(restored.item?.id, target.id)
+        XCTAssertEqual(restored.item?.useCount, target.useCount)
+        XCTAssertEqual(
+            try XCTUnwrap(restored.item).lastUsedAt.timeIntervalSince1970,
+            target.lastUsedAt.timeIntervalSince1970,
+            accuracy: 1e-6
+        )
+        guard case .changes(let restoredEntries, _) = storage.commitJournal.read(after: deletion.mutationSeq),
+              let restoreEntry = restoredEntries.first,
+              case .upserted(let item, .inserted) = restoreEntry.change else {
+            return XCTFail("A restore is published as an insert")
+        }
+        XCTAssertEqual(item.id, target.id)
+        XCTAssertEqual(restored.mutationSeq, restoreEntry.mutationSeq, "The restore reports its own commit")
+        let restoredCount = try await storage.getItemCount()
+        XCTAssertEqual(restoredCount, 2)
+        let restoredAgain = try await storage.restoreSoftDeletedItem(target.id)
+        XCTAssertNil(restoredAgain.item, "A live row has nothing to restore")
+        XCTAssertEqual(restoredAgain.mutationSeq, restored.mutationSeq)
+    }
+
+    /// Recopying the content of a soft-deleted row revives that row (one more use, newer
+    /// recency) instead of inserting a second row, through both capture paths.
+    func testRecopyRevivesTheSoftDeletedRow() async throws {
+        for usesIngestEnvelope in [false, true] {
+            let storage = try await makeStorage(prefix: "scopy-soft-delete-recopy")
+            let text = "recopied while undoable"
+            let original = try await storage.upsertItem(try makeInlineContent(text: text, ingestID: nil))
+            let deletion = try await storage.softDeleteItem(original.id)
+            XCTAssertTrue(deletion.deleted)
+
+            let recopy = try await storage.upsertItemWithOutcome(
+                try makeInlineContent(text: text, ingestID: usesIngestEnvelope ? UUID() : nil)
+            )
+            guard case .updated(let revived) = recopy else {
+                return XCTFail("A recopy updates the existing row")
+            }
+            XCTAssertEqual(revived.id, original.id)
+            XCTAssertEqual(revived.useCount, original.useCount + 1)
+            XCTAssertGreaterThanOrEqual(revived.lastUsedAt, original.lastUsedAt)
+            guard case .changes(let entries, _) = storage.commitJournal.read(after: deletion.mutationSeq),
+                  case .upserted(let item, .inserted) = try XCTUnwrap(entries.first).change else {
+                return XCTFail("A revived row is published as an insert, so search indexes take it back")
+            }
+            XCTAssertEqual(item.id, original.id)
+            let count = try await storage.getItemCount()
+            XCTAssertEqual(count, 1)
+            let recent = try await storage.fetchRecent(limit: 10, offset: 0)
+            XCTAssertEqual(recent.map(\.id), [original.id])
+            let restored = try await storage.restoreSoftDeletedItem(original.id)
+            XCTAssertNil(restored.item, "Undo after the recopy has nothing left to restore")
+        }
+    }
+
+    /// The external file of a soft-deleted row stays owned until the purge: orphan cleanup keeps
+    /// it, Undo reads it back, and only the purge (which publishes nothing) removes it.
+    func testSoftDeletedPayloadSurvivesOrphanCleanupUntilPurged() async throws {
+        let storage = try await makeStorage(prefix: "scopy-soft-delete-payload")
+        let bytes = Data(repeating: 0x5A, count: StorageService.externalStorageThreshold + 1)
+        let item = try await storage.upsertItem(ClipboardMonitor.ClipboardContent(
+            type: .image, plainText: "[Image]", payload: .data(bytes),
+            appBundleID: "com.test.storage-commit", contentHash: "soft-delete-payload", sizeBytes: bytes.count
+        ))
+        let payloadPath = try XCTUnwrap(item.storageRef)
+
+        _ = try await storage.softDeleteItem(item.id)
+        try await storage.cleanupOrphanedFiles()
+        XCTAssertTrue(FileManager.default.fileExists(atPath: payloadPath), "Orphan cleanup keeps an undoable payload")
+        let restoration = try await storage.restoreSoftDeletedItem(item.id)
+        let restored = try XCTUnwrap(restoration.item)
+        let restoredBytes = await storage.loadPayloadData(for: restored)
+        XCTAssertEqual(restoredBytes, bytes)
+
+        let deletion = try await storage.softDeleteItem(item.id)
+        let notYetExpired = try await storage.purgeSoftDeletedItems(
+            deletedAtOrBefore: Date().addingTimeInterval(-60)
+        )
+        XCTAssertTrue(notYetExpired.isEmpty, "A row inside its retention is not purged")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: payloadPath))
+        let purged = try await storage.purgeSoftDeletedItems(deletedAtOrBefore: nil)
+        XCTAssertEqual(purged, [item.id])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: payloadPath))
+        XCTAssertEqual(storage.commitJournal.currentMutationSeq, deletion.mutationSeq, "The purge publishes nothing")
+        let count = try await storage.getItemCount()
+        XCTAssertEqual(count, 0)
+        let totalSize = try await storage.getTotalSize()
+        XCTAssertEqual(totalSize, 0)
+        let afterPurge = try await storage.restoreSoftDeletedItem(item.id)
+        XCTAssertNil(afterPurge.item)
+    }
+
+    /// Clearing history also purges soft-deleted rows, pinned or not, but reports only the live
+    /// rows it cleared.
+    func testClearPurgesSoftDeletedRowsAndReportsOnlyLiveOnes() async throws {
+        let storage = try await makeStorage(prefix: "scopy-soft-delete-clear")
+        let pinned = try await storage.upsertItem(try makeInlineContent(text: "pinned deleted", ingestID: nil))
+        try await storage.setPin(pinned.id, pinned: true)
+        let live = try await storage.upsertItem(try makeInlineContent(text: "live", ingestID: nil))
+        _ = try await storage.softDeleteItem(pinned.id)
+        let before = storage.commitJournal.currentMutationSeq
+
+        try await storage.deleteAllExceptPinned()
+
+        guard case .changes(let entries, _) = storage.commitJournal.read(after: before),
+              case .clearedUnpinned(let ids) = try XCTUnwrap(entries.first).change else {
+            return XCTFail("Clear publishes its fact")
+        }
+        XCTAssertEqual(ids, [live.id])
+        let restored = try await storage.restoreSoftDeletedItem(pinned.id)
+        XCTAssertNil(restored.item, "The clear purged the soft-deleted pinned row")
+        let count = try await storage.getItemCount()
+        XCTAssertEqual(count, 0)
     }
 
     func testInsertFailureRetainsDurableSpoolSource() async throws {
@@ -371,6 +518,76 @@ final class StorageCommitProtocolTests: XCTestCase {
         )
     }
 
+    func testPendingEnvelopesReplayInCaptureOrderAndKeepTheirCaptureTime() async throws {
+        let spool = try makeTemporaryDirectory(prefix: "scopy-ingest-capture-order")
+        let now = Date()
+        // File creation order disagrees with capture order; the legacy envelope has no capture
+        // time and falls back to its creation date.
+        let late = try writeEnvelope(
+            id: UUID(), payload: Data(repeating: 0x01, count: 4_096), capturedAt: now.addingTimeInterval(-60), in: spool
+        )
+        let legacy = try writeEnvelope(id: UUID(), payload: Data(repeating: 0x02, count: 4_096), in: spool)
+        let early = try writeEnvelope(
+            id: UUID(), payload: Data(repeating: 0x03, count: 4_096), capturedAt: now.addingTimeInterval(-120), in: spool
+        )
+        for (url, created) in [(late, -30.0), (legacy, -90.0), (early, -10.0)] {
+            try FileManager.default.setAttributes(
+                [.creationDate: now.addingTimeInterval(created)], ofItemAtPath: url.path
+            )
+        }
+
+        XCTAssertEqual(
+            IngestSpool.discoverPendingEnvelopeURLs(in: spool).map(\.lastPathComponent),
+            [early, legacy, late].map(\.lastPathComponent)
+        )
+
+        let outcome = await IngestEnvelopeProcessor.buildContent(from: early, ingestDirectory: spool, delay: .zero)
+        guard case .content(let content) = outcome else { return XCTFail("A valid envelope must produce content") }
+        let storage = try await makeStorage(prefix: "scopy-ingest-capture-time")
+        let stored = try await storage.upsertItem(content)
+        let expected = now.addingTimeInterval(-120).timeIntervalSince1970
+        XCTAssertEqual(stored.createdAt.timeIntervalSince1970, expected, accuracy: 0.001)
+        XCTAssertEqual(stored.lastUsedAt.timeIntervalSince1970, expected, accuracy: 0.001)
+    }
+
+    func testAcknowledgingAPendingEnvelopeBesideItsTerminalMarkerRemovesThePendingCopy() throws {
+        let spool = try makeTemporaryDirectory(prefix: "scopy-ingest-terminal-duplicate")
+        let monitor = ClipboardMonitor(
+            pasteboard: NSPasteboard(name: NSPasteboard.Name("scopy-terminal-dup-\(UUID().uuidString)")),
+            ingestSpoolDirectory: spool
+        )
+        let id = UUID()
+        let pending = try writeEnvelope(id: id, payload: Data(repeating: 0x2A, count: 4_096), in: spool)
+        let marker = spool.appendingPathComponent("\(id.uuidString).envelope.acked")
+        try FileManager.default.copyItem(at: pending, to: marker)
+
+        guard case .terminal(let acknowledgement) = monitor.acknowledgeIngestEnvelope(at: pending) else {
+            return XCTFail("A pending copy of an acknowledged envelope must not block the FIFO")
+        }
+        XCTAssertEqual(acknowledgement.ingestID, id)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: pending.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: marker.path))
+        XCTAssertTrue(IngestSpool.discoverPendingEnvelopeURLs(in: spool).isEmpty)
+    }
+
+    func testStalePayloadOfAQuarantinedEnvelopeRemains() throws {
+        let spool = try makeTemporaryDirectory(prefix: "scopy-ingest-quarantine-authority")
+        let id = UUID()
+        let payload = spool.appendingPathComponent("\(id.uuidString).payload")
+        try Data("quarantined".utf8).write(to: payload)
+        // A second quarantine of the same envelope gets a unique infix.
+        try Data("{}".utf8).write(
+            to: spool.appendingPathComponent("\(id.uuidString).envelope.json.\(UUID().uuidString).quarantine")
+        )
+        try FileManager.default.setAttributes(
+            [.modificationDate: Date().addingTimeInterval(-(25 * 60 * 60))], ofItemAtPath: payload.path
+        )
+
+        ClipboardMonitor.prepareIngestSpoolDirectory(spool, legacyDirectory: nil)
+
+        XCTAssertEqual(try Data(contentsOf: payload), Data("quarantined".utf8))
+    }
+
     func testStaleStandalonePayloadIsReclaimedButEnvelopeOwnedPayloadRemains() throws {
         let spool = try makeTemporaryDirectory(prefix: "scopy-ingest-orphan-payload")
         let orphanID = UUID()
@@ -443,7 +660,8 @@ final class StorageCommitProtocolTests: XCTestCase {
             let envelope = IngestSpool.Envelope(
                 id: ingestID, typeRawValue: ClipboardItemType.text.rawValue, plainText: text,
                 appBundleID: "com.test.storage-commit", sizeBytes: text.utf8.count,
-                precomputedHash: hash, imageDataWasTIFF: false, payloadFileName: nil
+                precomputedHash: hash, imageDataWasTIFF: false, payloadFileName: nil,
+                capturedAt: nil
             )
             payload = .original(nil, envelope: envelope, ingestDirectory: directory)
         } else {
@@ -497,15 +715,16 @@ final class StorageCommitProtocolTests: XCTestCase {
     }
 
     @discardableResult
-    private func writeEnvelope(id: UUID, payload: Data, in directory: URL) throws -> URL {
+    private func writeEnvelope(id: UUID, payload: Data, capturedAt: Date? = nil, in directory: URL) throws -> URL {
         let payloadFileName = "\(id.uuidString).payload"
         try payload.write(to: directory.appendingPathComponent(payloadFileName))
-        return try writeEnvelope(id: id, payloadFileName: payloadFileName, in: directory)
+        return try writeEnvelope(id: id, payloadFileName: payloadFileName, capturedAt: capturedAt, in: directory)
     }
 
     private func writeEnvelope(
         id: UUID,
         payloadFileName: String?,
+        capturedAt: Date? = nil,
         in directory: URL
     ) throws -> URL {
         let fixture = EnvelopeFixture(
@@ -516,7 +735,8 @@ final class StorageCommitProtocolTests: XCTestCase {
             sizeBytes: 4_096,
             precomputedHash: nil,
             imageDataWasTIFF: false,
-            payloadFileName: payloadFileName
+            payloadFileName: payloadFileName,
+            capturedAt: capturedAt
         )
         let envelopeURL = directory.appendingPathComponent("\(id.uuidString).envelope.json")
         try JSONEncoder().encode(fixture).write(to: envelopeURL)

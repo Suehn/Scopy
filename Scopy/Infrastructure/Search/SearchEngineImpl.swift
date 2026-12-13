@@ -117,8 +117,16 @@ public actor SearchEngineImpl {
     init(dbPath: String, searchTimeout: TimeInterval, commitJournal: StorageCommitJournal? = nil) {
         self.dbPath = dbPath
         readStore = SearchReadStore(dbPath: dbPath)
-        fullIndexStore = FullIndexStore(dbPath: dbPath, warmupMinimumItemCount: Self.shortQueryCacheSize)
-        shortIndexStore = ShortIndexStore(dbPath: dbPath, minimumItemCount: Self.shortQueryCacheSize)
+        fullIndexStore = FullIndexStore(
+            dbPath: dbPath,
+            commitJournal: commitJournal,
+            warmupMinimumItemCount: Self.shortQueryCacheSize
+        )
+        shortIndexStore = ShortIndexStore(
+            dbPath: dbPath,
+            commitJournal: commitJournal,
+            minimumItemCount: Self.shortQueryCacheSize
+        )
         self.searchTimeout = searchTimeout
         self.commitJournal = commitJournal
         initialIndexBuildTimeout = 30.0
@@ -348,6 +356,19 @@ public actor SearchEngineImpl {
         fullIndexStore.finishPersist(mutationSeq: mutationSeq)
     }
 
+    /// Deletes both index disk caches after a user deletion committed at `mutationSeq`, so the
+    /// deleted text does not stay on disk until the next persist, quit, or never after a crash.
+    /// A persist already running finishes first; later persists write only an index that has
+    /// applied every commit through `mutationSeq`.
+    func discardDiskCaches(deletedThrough mutationSeq: Int64) async {
+        fullIndexStore.diskCacheDiscarded(deletedThrough: mutationSeq)
+        shortIndexStore.diskCacheDiscarded(deletedThrough: mutationSeq)
+        while let task = fullIndexStore.persistTask ?? shortIndexStore.persistTask {
+            await task.value
+        }
+        SearchIndexDiskCache.removeAllCacheFiles(dbPath: dbPath)
+    }
+
     // MARK: - Session Memory
 
     enum SessionMemoryTrim: Sendable {
@@ -517,6 +538,10 @@ public actor SearchEngineImpl {
         }
     }
 
+    /// Exact search is one case-insensitive literal substring of the trimmed query, whitespace
+    /// included, in the plain text or the note: `text.lowercased()` contains `query.lowercased()`
+    /// under `String.range(of:)`'s canonical equivalence. Queries of one or two characters scan
+    /// the recent cache; longer ones cover the whole history through the trigram index.
     private func searchExact(request: SearchRequest) throws -> QueryPage {
         let normalizedQuery = SearchQueryNormalization.normalizedExactQuery(request.query)
         if normalizedQuery.isEmpty {
@@ -524,36 +549,29 @@ public actor SearchEngineImpl {
         }
 
         if normalizedQuery.count <= 2 {
+            let needle = normalizedQuery.lowercased()
+            let matcher = LoweredTextMatcher(charactersOf: needle)
+            // Decide on the original UTF-8 in place; lowercase a row only when the fast path is undecided.
+            let matchesField: (String) -> Bool = { text in
+                switch matcher?.firstMatch(in: text) {
+                case .hit: return true
+                case .miss: return false
+                case .undecided, nil:
+                    return text.lowercased().range(of: needle) != nil
+                }
+            }
             return try searchInCache(request: request, coverage: .recentOnly(limit: Self.shortQueryCacheSize)) { item in
-                item.plainText.localizedCaseInsensitiveContains(normalizedQuery)
-                    || item.note?.localizedCaseInsensitiveContains(normalizedQuery) == true
+                matchesField(item.plainText) || item.note.map(matchesField) == true
             }
         }
 
-        guard let ftsQuery = FTSQueryBuilder.build(userQuery: normalizedQuery) else {
-            return QueryPage(
-                items: [],
-                total: 0,
-                hasMore: false,
-                coverage: .complete
-            )
-        }
-
-        let fts = try searchWithFTS(query: ftsQuery, request: request, coverage: .complete)
-        if fts.items.isEmpty,
-           !normalizedQuery.canBeConverted(to: .ascii) {
-            let tokens = substringSearchTokens(normalizedQuery)
-            if let page = try? readStore.searchSubstring(
-                tokens: tokens,
-                sortMode: request.sortMode,
-                filters: .init(request),
-                window: .init(request)
-            ), !page.items.isEmpty {
-                return QueryPage(items: page.items, total: page.total, hasMore: page.hasMore, coverage: .complete)
-            }
-        }
-
-        return fts
+        let page = try readStore.searchTrigram(
+            tokens: [normalizedQuery],
+            sortMode: request.sortMode,
+            filters: .init(request),
+            window: .init(request)
+        )
+        return makeQueryPage(page: page)
     }
 
     private func searchFuzzy(request: SearchRequest, perf: SearchPerfContext?) throws -> QueryPage? {
@@ -667,14 +685,14 @@ public actor SearchEngineImpl {
         for cached in recentItemsCache {
             try Task.checkCancellation()
             let item = cached.item
-            if try !filter(item) { continue }
-
+            // The metadata filters are cheap; the text filter may scan a long text or run a regex.
             if let appFilter = request.appFilter, item.appBundleID != appFilter { continue }
             if let typeFilters = request.typeFilters, !typeFilters.isEmpty {
                 if !typeFilters.contains(item.type) { continue }
             } else if let typeFilter = request.typeFilter {
                 if item.type != typeFilter { continue }
             }
+            if try !filter(item) { continue }
 
             filtered.append(item)
         }

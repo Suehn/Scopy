@@ -82,7 +82,7 @@ if os.path.exists(profile_json): os.remove(profile_json)
 dbdir=make_db()
 pb_name=f'ScopyDrv.{os.getpid()}'
 window=a.count*a.interval + POST_WAIT
-env=dict(os.environ, USE_MOCK_SERVICE='0', SCOPY_SERVICE_DB_PATH=os.path.join(dbdir,'clipboard.db'), SCOPY_SERVICE_MONITOR_PASTEBOARD=pb_name,
+env=dict(os.environ, SCOPY_SERVICE_DB_PATH=os.path.join(dbdir,'clipboard.db'), SCOPY_SERVICE_MONITOR_PASTEBOARD=pb_name,
          SCOPY_PROFILE_OPEN_PANEL='1', SCOPY_SCROLL_PROFILE='1', SCOPY_PROFILE_ACCESSIBILITY='1', SCOPY_PROFILE_MIN_SAMPLES='10',
          SCOPY_PROFILE_MAX_SAMPLES='131072', SCOPY_PROFILE_OUTPUT=profile_json, SCOPY_PROFILE_DURATION_SEC=str(int(a.settle + window + 6)))
 t_launch=time.time()

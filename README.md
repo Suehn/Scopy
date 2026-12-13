@@ -41,7 +41,7 @@ brew install --cask scopy && xattr -dr com.apple.quarantine /Applications/Scopy.
 | Search | Exact, Fuzzy, Fuzzy+, Regex, app filters, type filters, grouped rich-text filters, automatic paging | Fast recall without making the panel feel heavy |
 | Markdown preview | ChatGPT-style Markdown/LaTeX preview, 80%-200% scale, shared preview/export renderer, PNG export | Copy a long answer, inspect it locally, export the same rendered surface |
 | Renderer depth | Headings, lists, blockquotes, code, tables, footnotes, definition lists, task lists, safe HTML islands, inline/block math | Long Markdown stays readable and exportable |
-| Operability | `make build`, native tests with Swift warnings as errors, snapshot perf gates, frontend profiles, release metadata validation | Performance and release claims have repeatable evidence |
+| Operability | `make build`, native tests with Swift warnings as errors, snapshot perf gates, real-input perf profiles, release metadata validation | Performance and release claims have repeatable evidence |
 
 ## Markdown/LaTeX Is The Differentiator
 
@@ -150,7 +150,6 @@ Performance validation uses a realistic clipboard DB snapshot and writes evidenc
 ```bash
 make snapshot-perf-db
 make test-snapshot-perf-release
-make perf-frontend-profile
 ```
 
 ## Architecture

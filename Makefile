@@ -3,7 +3,6 @@
 .PHONY: all setup build release run clean xcode help stats format lint
 .PHONY: test-unit test-tsan test-snapshot-perf-release test-tooling
 .PHONY: snapshot-perf-db bench-snapshot-search perf-search-warm-load perf-scroll-tools perf-scroll-wheel perf-search-type perf-capture
-.PHONY: perf-frontend-profile perf-frontend-profile-smoke perf-frontend-profile-standard perf-frontend-profile-full
 .PHONY: tag-release push-release release-validate release-bump-patch test-release-policy docs-validate
 .PHONY: markdown-renderer-deps markdown-assets-sync markdown-assets-verify test-markdown-renderer-assets markdown-assets-gate
 
@@ -17,9 +16,6 @@ LOG_DIR := logs
 # Plain builds use Xcode's default, project-path-scoped DerivedData.
 CHECKOUT_ID := $(shell printf '%s' '$(CURDIR)' | shasum | cut -c1-12)
 DERIVED_DATA_BASE := $(HOME)/Library/Developer/Xcode/DerivedData/Scopy-$(CHECKOUT_ID)
-FRONTEND_PROFILE_SMOKE_ARGS := --skip-setup --repeats 1 --duration 3 --min-samples 50
-FRONTEND_PROFILE_STANDARD_ARGS := --skip-setup --repeats 1 --duration 6 --min-samples 120
-FRONTEND_PROFILE_FULL_ARGS := --repeats 3 --duration 10 --min-samples 260
 
 # 默认目标
 all: build
@@ -88,7 +84,7 @@ test-snapshot-perf-release: setup
 		{ \
 			echo "Snapshot release bench env: DB=$$DB_PATH cmdTarget=$$CMD_TARGET cmTarget=$$CM_TARGET"; \
 			swift build -c release --product ScopyBench > $(LOG_DIR)/scopybench.release.build.log 2>&1; \
-			./.build/release/ScopyBench --layer service --db "$$DB_PATH" --no-thumbnails --mode fuzzyPlus --sort relevance --query cmd --iters 30 --warmup 20 --json > $(LOG_DIR)/snapshot-release-cmd.jsonl; \
+			./.build/release/ScopyBench --layer service --db "$$DB_PATH" --no-thumbnails --mode fuzzyPlus --sort relevance --query cmd --reset-query md --iters 30 --warmup 20 --json > $(LOG_DIR)/snapshot-release-cmd.jsonl; \
 			./.build/release/ScopyBench --layer engine --db "$$DB_PATH" --mode fuzzyPlus --sort relevance --query cm --reset-query md --prepare-short-index --iters 30 --warmup 3 --json > $(LOG_DIR)/snapshot-release-cm.jsonl; \
 			./.build/release/ScopyBench --layer service --db "$$DB_PATH" --no-thumbnails --mode fuzzyPlus --sort relevance --query cm --iters 1 --warmup 0 --json > $(LOG_DIR)/snapshot-release-cm-cold.jsonl; \
 			CMD_P95=$$(python3 scripts/extract_p95.py $(LOG_DIR)/snapshot-release-cmd.jsonl) || (echo "Failed to parse cmd p95 from $(LOG_DIR)/snapshot-release-cmd.jsonl" && exit 1); \
@@ -136,6 +132,8 @@ test-tsan:
 
 test-tooling:
 	@python3 -m unittest discover -s scripts/tests -p 'test_*.py'
+	@python3 -m unittest discover -s scripts/e2e -p 'test_*.py'
+	@python3 scripts/lint/structure.py
 
 # MarkdownPreview 的 renderer、KaTeX CSS/fonts、sidecar 与 manifest 必须来自同一锁定资产集。
 # Reinstall the renderer's npm dependencies whenever the lockfile changed since the last install.
@@ -214,22 +212,6 @@ bench-snapshot-search:
 perf-search-warm-load:
 	@bash scripts/perf-search-warm-load.sh
 
-
-# 前端 scroll/profile 真实性能审计（默认开发用轻量 smoke）
-perf-frontend-profile: perf-frontend-profile-smoke
-
-# 轻量 smoke：日常开发默认（最快）
-perf-frontend-profile-smoke:
-	@bash scripts/perf-frontend-profile.sh $(FRONTEND_PROFILE_SMOKE_ARGS)
-
-# 标准档：提交前验证（统计更稳）
-perf-frontend-profile-standard:
-	@bash scripts/perf-frontend-profile.sh $(FRONTEND_PROFILE_STANDARD_ARGS)
-
-# 全量档：发布前基准（最慢，结果最稳定）
-perf-frontend-profile-full:
-	@bash scripts/perf-frontend-profile.sh $(FRONTEND_PROFILE_FULL_ARGS)
-
 perf-scroll-tools:
 	@bash scripts/perf-scroll/build-tools.sh
 
@@ -277,7 +259,6 @@ help:
 	@echo "  make bench-snapshot-search       - ScopyBench runs without thresholds"
 	@echo "  make perf-search-warm-load       - Full-index warm-load latency and peak RSS"
 	@echo "  make perf-scroll-wheel / perf-search-type / perf-capture - Real-input Release profiles"
-	@echo "  make perf-frontend-profile[-smoke|-standard|-full] - XCUITest callback-cadence profile (blocked on hosts without automation access)"
 	@echo ""
 	@echo "Release:"
 	@echo "  make tag-release  - Tag HEAD from doc/meta/release-current.yml"

@@ -10,8 +10,20 @@ enum LinkEnrichmentEligibility {
         guard isAssistantContent(markdown) else { return [] }
         var seen = Set<String>()
         var results: [String] = []
+        var openFence: (marker: Character, length: Int)?
         for line in markdown.split(separator: "\n", omittingEmptySubsequences: false) {
-            guard let link = bareLink(onLine: String(line)) else { continue }
+            if let fence = codeFence(onLine: line) {
+                if let current = openFence {
+                    if fence.marker == current.marker, fence.length >= current.length, fence.isBare {
+                        openFence = nil
+                    }
+                } else {
+                    openFence = (fence.marker, fence.length)
+                }
+                continue
+            }
+            // Links shown as code are examples, not sources to fetch.
+            guard openFence == nil, let link = bareLink(onLine: String(line)) else { continue }
             guard !isNonArticleHost(link.url), seen.insert(link.url).inserted else { continue }
             guard link.label.unicodeScalars.count <= 64 else { continue }
             results.append(link.url)
@@ -30,10 +42,33 @@ enum LinkEnrichmentEligibility {
         if sample.contains("](/Users/") || sample.contains("](/Volumes/") || sample.contains("](~/") {
             return true
         }
-        let hasReferenceDefinitions = sample.range(of: #"(?m)^\[[^\]]+\]:\s+https?://"#, options: .regularExpression) != nil
-        let hasCitationGroups = sample.range(of: #"\(\[[^\]]+\]\[[^\]]+\]"#, options: .regularExpression) != nil
+        // Labels are bounded, single-line and bracket-free (as CommonMark labels are), so an unclosed `[` cannot
+        // make every later match attempt rescan the rest of the sample (quadratic backtracking on an 80 KB input).
+        let hasReferenceDefinitions = sample.range(
+            of: #"(?m)^\[[^\[\]\n]{1,256}\]:\s+https?://"#,
+            options: .regularExpression
+        ) != nil
+        let hasCitationGroups = sample.range(
+            of: #"\(\[[^\[\]\n]{1,256}\]\[[^\[\]\n]{1,256}\]"#,
+            options: .regularExpression
+        ) != nil
         let hasHeadings = sample.range(of: #"(?m)^#{1,6}\s"#, options: .regularExpression) != nil
         return (hasReferenceDefinitions || hasCitationGroups) && hasHeadings
+    }
+
+    /// A CommonMark fence line: up to three spaces of indentation, then three or more backticks or tildes.
+    /// `isBare` is true when nothing but whitespace follows the run, which a closing fence requires.
+    private static func codeFence(onLine line: Substring) -> (marker: Character, length: Int, isBare: Bool)? {
+        let indentation = line.prefix(while: { $0 == " " })
+        guard indentation.count <= 3 else { return nil }
+        let rest = line.dropFirst(indentation.count)
+        guard let marker = rest.first, marker == "`" || marker == "~" else { return nil }
+        let run = rest.prefix(while: { $0 == marker })
+        guard run.count >= 3 else { return nil }
+        let info = rest.dropFirst(run.count)
+        // A backtick fence's info string may not contain backticks; otherwise the line is inline code.
+        if marker == "`", info.contains("`") { return nil }
+        return (marker, run.count, info.allSatisfy(\.isWhitespace))
     }
 
     /// A line that is exactly one markdown link (optionally as a `-`/`*` list item):

@@ -4,7 +4,7 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import { render } from "../src/render.js";
 
-const fixtureRoot = new URL("../../../ScopyUITests/Fixtures/", import.meta.url);
+const fixtureRoot = new URL("../../../ScopyTests/Fixtures/Markdown/", import.meta.url);
 
 test("renders the full user Markdown stress fixture without structural corruption", () => {
   const source = readFileSync(new URL("user_markdown_stress.md", fixtureRoot), "utf8");

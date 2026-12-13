@@ -68,8 +68,12 @@ final class RealClipboardService: ClipboardServiceProtocol {
         try await backend.updateNote(itemID: itemID, note: note)
     }
 
-    func delete(itemID: UUID, expectedUseCount: Int) async throws -> HistoryItemsSnapshot {
-        try await backend.delete(itemID: itemID, expectedUseCount: expectedUseCount)
+    func delete(itemID: UUID) async throws -> Int64 {
+        try await backend.delete(itemID: itemID)
+    }
+
+    func undoDelete(itemID: UUID) async throws -> HistoryItemsSnapshot {
+        try await backend.undoDelete(itemID: itemID)
     }
 
     func clearAll() async throws {

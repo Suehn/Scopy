@@ -10,6 +10,7 @@ actor ClipboardBackend {
     enum ClipboardBackendError: Error, LocalizedError {
         case notStarted
         case itemNotFoundOrSuperseded
+        case storageSizeUnrepresentable
 
         var errorDescription: String? {
             switch self {
@@ -17,6 +18,8 @@ actor ClipboardBackend {
                 return "ClipboardBackend is not started"
             case .itemNotFoundOrSuperseded:
                 return "Clipboard item no longer exists or was superseded"
+            case .storageSizeUnrepresentable:
+                return "The total storage size exceeds the representable byte count"
             }
         }
     }
@@ -159,6 +162,11 @@ actor ClipboardBackend {
     }
     #endif
     private var monitorTask: Task<Void, Never>?
+    /// Set while stopping: envelope captures stay on disk for the next start instead of being
+    /// prepared, while in-memory captures, which cannot replay, are still stored.
+    private var isStoppingCapture = false
+    /// The running capture preparation (image compression), which stop cancels.
+    private var capturePreparationTask: Task<ClipboardMonitor.ClipboardContent, Never>?
     private var storageRootLock: StorageRootLock?
     private var memoryPressureSources: [any DispatchSourceMemoryPressure] = []
     private enum Lifecycle {
@@ -192,6 +200,14 @@ actor ClipboardBackend {
     private let lightCleanupInterval: TimeInterval = 60
     private let fullCleanupInterval: TimeInterval = 3600
     private let cleanupDebounceDelay: Duration = .seconds(2)
+
+    // MARK: - Soft-Delete Purge
+
+    /// How long a soft-deleted row stays restorable before the purge removes it: twice the
+    /// panel's 5-second Undo window, so an Undo at the end of that window still finds the row.
+    static let softDeleteRetention: TimeInterval = 10
+    private var softDeletePurgeTask: Task<Void, Never>?
+    private var softDeletePurgeDeadline: ContinuousClock.Instant?
 
     // MARK: - File Size Computation
 
@@ -238,6 +254,7 @@ actor ClipboardBackend {
         monitorTask?.cancel()
         cleanupTask?.cancel()
         orphanCleanupTask?.cancel()
+        softDeletePurgeTask?.cancel()
         captureStatusTask?.cancel()
         if let thumbnailGenerationQueue {
             Task.detached {
@@ -337,26 +354,29 @@ actor ClipboardBackend {
 
         do {
             try await storage.open()
+            // Rows soft-deleted before a quit or crash are past their Undo; nothing can restore them.
+            do {
+                try await storage.purgeSoftDeletedItems(deletedAtOrBefore: nil)
+            } catch {
+                ScopyLog.app.warning(
+                    "Failed to purge soft-deleted items at start: \(error.localizedDescription, privacy: .private)"
+                )
+            }
             try await search.open()
             startHistoryPublication(storage: storage)
 
             var deferredTerminalIngestIDs = Set<UUID>()
             while true {
-                let excludedIDs = deferredTerminalIngestIDs
-                let terminalAcknowledgements = await MainActor.run {
-                    monitor.pendingTerminalIngestAcknowledgements(
-                        limit: 256,
-                        excluding: excludedIDs
-                    )
-                }
+                // Spool reads run on this actor, never on the main actor.
+                let terminalAcknowledgements = monitor.pendingTerminalIngestAcknowledgements(
+                    limit: 256,
+                    excluding: deferredTerminalIngestIDs
+                )
                 guard !terminalAcknowledgements.isEmpty else { break }
                 for acknowledgement in terminalAcknowledgements {
                     do {
                         try await storage.removeIngestReceipt(acknowledgement.ingestID)
-                        let completed = await MainActor.run {
-                            monitor.completeTerminalIngestAcknowledgement(acknowledgement)
-                        }
-                        if !completed {
+                        if !monitor.completeTerminalIngestAcknowledgement(acknowledgement) {
                             deferredTerminalIngestIDs.insert(acknowledgement.ingestID)
                         }
                     } catch {
@@ -457,16 +477,22 @@ actor ClipboardBackend {
 
         // Keep every resource and task owner until its work has returned. A cancelled task may
         // still own a spool write, a committed cleanup publication, or a managed-file unlink.
-        monitorTask?.cancel()
         cleanupTask?.cancel()
         orphanCleanupTask?.cancel()
+        softDeletePurgeTask?.cancel()
         thumbnailCacheIndexTask?.cancel()
         captureStatusTask?.cancel()
+        isStoppingCapture = true
+        capturePreparationTask?.cancel()
+        // Closing the monitor ends its content stream after the captures already queued in it.
+        // The consumer is not cancelled, so it still stores in-memory captures, which have no
+        // envelope to replay; envelope captures are skipped and replay on the next start.
         await monitor?.stopAndWait()
-        await stopBackgroundMediaQueues()
         await monitorTask?.value
+        await stopBackgroundMediaQueues()
         await cleanupTask?.value
         await orphanCleanupTask?.value
+        await softDeletePurgeTask?.value
         await thumbnailCacheIndexTask?.value
         await captureStatusTask?.value
 
@@ -488,8 +514,11 @@ actor ClipboardBackend {
         await storage?.close()
 
         monitorTask = nil
+        isStoppingCapture = false
         cleanupTask = nil
         orphanCleanupTask = nil
+        softDeletePurgeTask = nil
+        softDeletePurgeDeadline = nil
         thumbnailCacheIndexTask = nil
         captureStatusTask = nil
         thumbnailCacheIndex = nil
@@ -604,18 +633,32 @@ actor ClipboardBackend {
         }
     }
 
-    func delete(itemID: UUID, expectedUseCount: Int) async throws -> HistoryItemsSnapshot {
+    /// Soft-deletes the row: it leaves every live read and the search indexes at once, and the
+    /// purge removes it after `softDeleteRetention` (or at the next start). Returns the mutation
+    /// sequence at which the row is absent.
+    func delete(itemID: UUID) async throws -> Int64 {
         let storage = try beginStorageRequest()
         defer { endStorageRequest() }
-        let outcome = try await storage.deleteItem(itemID, expectedUseCount: expectedUseCount)
-        let items: [ClipboardItemDTO]
-        if let retained = outcome.item {
-            items = [await toDTO(retained, storage: storage)]
-        } else {
-            items = []
+        let outcome = try await storage.softDeleteItem(itemID)
+        if outcome.deleted {
+            await search?.discardDiskCaches(deletedThrough: outcome.mutationSeq)
+            scheduleSoftDeletePurge(storage: storage)
+        }
+        return outcome.mutationSeq
+    }
+
+    /// Restores a soft-deleted row unchanged. The snapshot misses the item when a recopy already
+    /// revived it or the purge removed it.
+    func undoDelete(itemID: UUID) async throws -> HistoryItemsSnapshot {
+        let storage = try beginStorageRequest()
+        defer { endStorageRequest() }
+        let restored = try await storage.restoreSoftDeletedItem(itemID)
+        var items: [ClipboardItemDTO] = []
+        if let restored = restored.item {
+            items.append(await toDTO(restored, storage: storage, thumbnailGenerationPriority: .userInitiated))
         }
         return HistoryItemsSnapshot(
-            requestedItemIDs: [itemID], items: items, mutationSeq: outcome.mutationSeq
+            requestedItemIDs: [itemID], items: items, mutationSeq: restored.mutationSeq
         )
     }
 
@@ -623,7 +666,9 @@ actor ClipboardBackend {
         let storage = try beginStorageRequest()
         defer { endStorageRequest() }
         try await storage.deleteAllExceptPinned()
-        await waitForHistoryPublication(through: storage.commitJournal.currentMutationSeq)
+        let clearedThrough = storage.commitJournal.currentMutationSeq
+        await search?.discardDiskCaches(deletedThrough: clearedThrough)
+        await waitForHistoryPublication(through: clearedThrough)
     }
 
     func copyToClipboard(itemID: UUID) async throws {
@@ -975,11 +1020,13 @@ actor ClipboardBackend {
         await settingsStore.load()
     }
 
+    #if DEBUG
     func setCleanupInterlockForTesting(
         _ interlock: (@Sendable (StorageService.CleanupInterlockPoint) async -> Void)?
     ) async {
         await storage?.setCleanupInterlockForTesting(interlock)
     }
+    #endif
 
     func getStorageStats() async throws -> (itemCount: Int, sizeBytes: Int) {
         let storage = try beginStorageRequest()
@@ -997,15 +1044,29 @@ actor ClipboardBackend {
         let externalSize = try await storage.getExternalStorageSizeForStats()
         let thumbnailSize = await storage.getThumbnailCacheSize()
         let dbPath = storage.databaseFilePath
+        guard let totalSize = Self.checkedSum([dbSize, externalSize, thumbnailSize]) else {
+            throw ClipboardBackendError.storageSizeUnrepresentable
+        }
 
         return StorageStatsDTO(
             itemCount: count,
             databaseSizeBytes: dbSize,
             externalStorageSizeBytes: externalSize,
             thumbnailSizeBytes: thumbnailSize,
-            totalSizeBytes: dbSize + externalSize + thumbnailSize,
+            totalSizeBytes: totalSize,
             databasePath: dbPath
         )
+    }
+
+    /// The exact sum, or nil when it is not representable: a byte total never wraps or saturates.
+    static func checkedSum(_ values: [Int]) -> Int? {
+        var total = 0
+        for value in values {
+            let (sum, overflow) = total.addingReportingOverflow(value)
+            guard !overflow else { return nil }
+            total = sum
+        }
+        return total
     }
 
     func syncExternalImageSizeBytesFromDisk() async throws -> Int {
@@ -1513,15 +1574,39 @@ actor ClipboardBackend {
             return
         }
 
-        let preparedContent = await prepareContentForStorage(content)
+        guard !(isStoppingCapture && content.payload.ingest != nil) else { return }
+        let preparation = Task { await self.prepareContentForStorage(content) }
+        capturePreparationTask = preparation
+        let preparedContent = await preparation.value
+        capturePreparationTask = nil
+        guard !(isStoppingCapture && preparedContent.payload.ingest != nil) else { return }
 
-        do {
-            _ = try await storage.upsertItemWithOutcome(preparedContent)
-            await acknowledgeIngestEnvelopeIfNeeded(preparedContent, storage: storage)
-            scheduleCleanup(storage: storage)
-        } catch {
-            ScopyLog.app.warning("Failed to store clipboard item: \(error.localizedDescription, privacy: .private)")
+        // An envelope stays on disk and replays after a failure; an in-memory capture would be
+        // lost, so it retries a busy or I/O-failing database a few times first.
+        var retryDelays = preparedContent.payload.ingest == nil ? Self.inMemoryCaptureRetryDelays : []
+        while true {
+            do {
+                _ = try await storage.upsertItemWithOutcome(preparedContent)
+                await acknowledgeIngestEnvelopeIfNeeded(preparedContent, storage: storage)
+                scheduleCleanup(storage: storage)
+                return
+            } catch {
+                if let delay = retryDelays.first, Self.isTransientStorageFailure(error) {
+                    retryDelays.removeFirst()
+                    try? await Task.sleep(for: delay)
+                    continue
+                }
+                ScopyLog.app.warning("Failed to store clipboard item: \(error.localizedDescription, privacy: .private)")
+                return
+            }
         }
+    }
+
+    private static let inMemoryCaptureRetryDelays: [Duration] = [.milliseconds(100), .milliseconds(400)]
+
+    private static func isTransientStorageFailure(_ error: Error) -> Bool {
+        guard let error = error as? SQLiteConnection.SQLiteConnectionError else { return false }
+        return error.category == .busy || error.category == .ioerr
     }
 
     private func prepareContentForStorage(
@@ -1672,6 +1757,37 @@ actor ClipboardBackend {
         let completed = historyPublicationWaiters.filter { $0.mutationSeq <= mutationSeq }
         historyPublicationWaiters.removeAll { $0.mutationSeq <= mutationSeq }
         completed.forEach { $0.continuation.resume() }
+    }
+
+    /// One task owns the purge deadline; each delete moves it to its own retention end, and the
+    /// purge removes every row deleted at least `softDeleteRetention` ago.
+    private func scheduleSoftDeletePurge(storage: StorageService) {
+        guard isStarted else { return }
+        softDeletePurgeDeadline = .now.advanced(by: .seconds(Self.softDeleteRetention))
+        guard softDeletePurgeTask == nil else { return }
+        softDeletePurgeTask = Task { [weak self] in
+            await self?.runSoftDeletePurge(storage: storage)
+        }
+    }
+
+    private func runSoftDeletePurge(storage: StorageService) async {
+        defer {
+            softDeletePurgeTask = nil
+            softDeletePurgeDeadline = nil
+        }
+        while let deadline = softDeletePurgeDeadline, !Task.isCancelled {
+            try? await Task.sleep(until: deadline, clock: .continuous)
+            guard !Task.isCancelled else { return }
+            guard softDeletePurgeDeadline == deadline else { continue }
+            softDeletePurgeDeadline = nil
+            do {
+                try await storage.purgeSoftDeletedItems(
+                    deletedAtOrBefore: Date().addingTimeInterval(-Self.softDeleteRetention)
+                )
+            } catch {
+                ScopyLog.app.warning("Soft-delete purge failed: \(error.localizedDescription, privacy: .private)")
+            }
+        }
     }
 
     private func scheduleCleanup(storage: StorageService) {

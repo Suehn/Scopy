@@ -19,21 +19,31 @@ private func logToFile(_ message: String) {
     guard let data = logMessage.data(using: .utf8) else { return }
 
     logQueue.async {
-        // Rotate: the current log replaces the previous backup.
-        if let attrs = try? FileManager.default.attributesOfItem(atPath: logPath),
-           let size = attrs[.size] as? Int, size > maxLogSize {
-            try? FileManager.default.removeItem(atPath: logPathOld)
-            try? FileManager.default.moveItem(atPath: logPath, toPath: logPathOld)
+        // Rotate: the current log replaces the previous backup. `rename` and `unlink` act on a symlink itself,
+        // never on its target.
+        var status = stat()
+        if lstat(logPath, &status) == 0, status.st_size > maxLogSize {
+            unlink(logPathOld)
+            rename(logPath, logPathOld)
         }
+        appendHotKeyLog(data, toPath: logPath)
+    }
+}
 
-        if FileManager.default.fileExists(atPath: logPath) {
-            if let handle = try? FileHandle(forWritingTo: URL(fileURLWithPath: logPath)) {
-                defer { try? handle.close() }
-                _ = try? handle.seekToEnd()
-                try? handle.write(contentsOf: data)
-            }
-        } else {
-            FileManager.default.createFile(atPath: logPath, contents: data)
+/// Appends to a log file in the world-writable `/tmp`. `O_NOFOLLOW` refuses a symlink planted at the path, so
+/// another local user cannot redirect these writes into a file this user owns.
+func appendHotKeyLog(_ data: Data, toPath path: String) {
+    let descriptor = open(path, O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_CLOEXEC, 0o600)
+    guard descriptor >= 0 else { return }
+    defer { close(descriptor) }
+    data.withUnsafeBytes { buffer in
+        guard let base = buffer.baseAddress else { return }
+        var offset = 0
+        while offset < buffer.count {
+            let written = write(descriptor, base.advanced(by: offset), buffer.count - offset)
+            if written < 0, errno == EINTR { continue }
+            guard written > 0 else { return }
+            offset += written
         }
     }
 }

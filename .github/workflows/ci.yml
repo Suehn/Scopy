@@ -50,7 +50,7 @@ jobs:
           xcode-version: "26.1.1"
 
       - name: Test Markdown renderer
-        run: npm ci --prefix Tools/MarkdownRenderer && npm test --prefix Tools/MarkdownRenderer
+        run: make markdown-renderer-deps && npm test --prefix Tools/MarkdownRenderer
 
       - name: Build
         run: make build

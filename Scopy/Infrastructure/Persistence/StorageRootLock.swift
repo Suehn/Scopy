@@ -37,15 +37,17 @@ final class StorageRootLock: Sendable {
         release()
     }
 
+    /// Holders are keyed by the root's resolved path, so spellings of one directory through a
+    /// symbolic link (`/var` and `/private/var`) share one in-process holder.
     static func acquire(root: URL) throws -> StorageRootLock {
-        let rootPath = root.standardizedFileURL.path
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let rootPath = root.standardizedFileURL.resolvingSymlinksInPath().path
         try holders.withLock { holders in
             if var holder = holders[rootPath] {
                 holder.count += 1
                 holders[rootPath] = holder
                 return
             }
-            try FileManager.default.createDirectory(atPath: rootPath, withIntermediateDirectories: true)
             let descriptor = try lockFile(atPath: (rootPath as NSString).appendingPathComponent(lockFileName))
             holders[rootPath] = Holder(descriptor: descriptor, count: 1)
         }

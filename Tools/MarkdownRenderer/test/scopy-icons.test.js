@@ -39,7 +39,7 @@ test("source and image artwork keeps evenodd paint through the HTML sanitizer", 
 });
 
 test("rendered rating and map icons keep their inherited paint color", () => {
-  const html = render(readFileSync(new URL("../../../ScopyUITests/Fixtures/chatgpt_rich_surfaces.md", import.meta.url), "utf8")).html;
+  const html = render(readFileSync(new URL("../../../ScopyTests/Fixtures/Markdown/chatgpt_rich_surfaces.md", import.meta.url), "utf8")).html;
   for (const name of ["star-fill", "map-pin"]) {
     assert.match(html, new RegExp(`<svg class="scopy-icon scopy-icon--${name}"[^>]*fill="currentColor"`));
   }

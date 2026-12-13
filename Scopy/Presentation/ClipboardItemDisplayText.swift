@@ -374,6 +374,7 @@ final class ClipboardItemDisplayText {
         storePrewarmEntries(entries)
     }
 
+    #if DEBUG
     func configureCacheCapacityForTesting(_ capacity: Int) {
         precondition(capacity > 0)
         clearCaches()
@@ -400,6 +401,7 @@ final class ClipboardItemDisplayText {
     var hasActivePrewarmWorkerForTesting: Bool {
         prewarmWorkerTask != nil
     }
+    #endif
 
     private func computeDisplayTextPair(for item: ClipboardItemDTO, metricName: String) -> DisplayTextPair {
         if ScrollPerformanceProfile.isEnabled {

@@ -21,7 +21,10 @@ struct FullIndexDiskCacheMetadataV2: Codable, Sendable {
 }
 
 struct FullIndexDiskCacheLoadCandidate: Sendable {
+    /// The stamp the payload must carry: the database's, or an older one the journal bridges.
     let stamp: DBContentStamp
+    /// Commits the engine replays from the journal after installing the snapshot.
+    let catchUpCommits: Int
     let metadata: FullIndexDiskCacheMetadataV2?
     let cachePath: String
     let checksumPath: String

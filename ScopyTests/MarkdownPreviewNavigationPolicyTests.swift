@@ -172,6 +172,91 @@ final class MarkdownPreviewNavigationPolicyTests: XCTestCase {
         }
     }
 
+    func testRejectsTraversalSegmentsInScopyFileLinks() {
+        for rawURL in [
+            "scopy-file:/tmp/../etc/passwd",
+            "scopy-file:/tmp/%2E%2E/etc/passwd",
+            "scopy-file:/~/../../etc/passwd",
+            "scopy-file:/tmp/./example.swift",
+            "scopy-file:/tmp/project/..",
+            "scopy-file:/tmp/a/../b.md:12"
+        ] {
+            XCTAssertEqual(
+                MarkdownPreviewNavigationPolicy.decision(
+                    navigationType: .linkActivated,
+                    targetFrameIsNil: false,
+                    url: URL(string: rawURL)
+                ),
+                .cancel,
+                rawURL
+            )
+        }
+    }
+
+    func testLocalFileOpenerOpensOnlyInertDocumentsAndRevealsAnythingExecutable() throws {
+        let fileManager = FileManager.default
+        let directory = fileManager.temporaryDirectory
+            .appendingPathComponent("scopy-file-link-\(UUID().uuidString)", isDirectory: true)
+            .resolvingSymlinksInPath()
+        try fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? fileManager.removeItem(at: directory) }
+        func file(_ name: String, _ contents: [UInt8] = Array("text".utf8), permissions: Int = 0o644) throws -> URL {
+            let url = directory.appendingPathComponent(name)
+            try Data(contents).write(to: url)
+            try fileManager.setAttributes([.posixPermissions: permissions], ofItemAtPath: url.path)
+            return url
+        }
+        func link(_ name: String, to target: URL) throws -> URL {
+            let url = directory.appendingPathComponent(name)
+            try fileManager.createSymbolicLink(at: url, withDestinationURL: target)
+            return url
+        }
+
+        let note = try file("note.md")
+        let executableNote = try file("exfat.md", permissions: 0o755)
+        let command = try file("run.command")
+        let shellScript = try file("install.sh")
+        let unixExecutable = try file("tool", Array("echo hi".utf8), permissions: 0o755)
+        let shebang = try file("noext", Array("#!/bin/sh\necho hi".utf8))
+        let machO = try file("binary", [0xcf, 0xfa, 0xed, 0xfe, 0x07])
+        let app = directory.appendingPathComponent("Fake.app", isDirectory: true)
+        try fileManager.createDirectory(at: app, withIntermediateDirectories: true)
+        let folder = directory.appendingPathComponent("folder", isDirectory: true)
+        try fileManager.createDirectory(at: folder, withIntermediateDirectories: true)
+        let disguisedApp = try link("readme.md", to: app)
+        let disguisedCommand = try link("notes.md", to: command)
+
+        typealias Action = MarkdownPreviewLocalFileOpener.Action
+        let expectations: [(URL, Action)] = [
+            (note, .open(note)),
+            (executableNote, .open(executableNote)),
+            (command, .reveal(command)),
+            (shellScript, .reveal(shellScript)),
+            (unixExecutable, .reveal(unixExecutable)),
+            (shebang, .reveal(shebang)),
+            (machO, .reveal(machO)),
+            (app, .reveal(app)),
+            (folder, .reveal(folder)),
+            (disguisedApp, .reveal(app)),
+            (disguisedCommand, .reveal(command)),
+            (directory.appendingPathComponent("missing.md"), .reject)
+        ]
+        func summary(_ action: Action) -> String {
+            switch action {
+            case .open(let url): "open \(url.standardizedFileURL.path)"
+            case .reveal(let url): "reveal \(url.standardizedFileURL.path)"
+            case .reject: "reject"
+            }
+        }
+        for (url, expected) in expectations {
+            XCTAssertEqual(
+                summary(MarkdownPreviewLocalFileOpener.action(for: url)),
+                summary(expected),
+                url.lastPathComponent
+            )
+        }
+    }
+
     func testCancelsProgrammaticHTTPAndHTTPSNavigation() {
         XCTAssertEqual(
             MarkdownPreviewNavigationPolicy.decision(

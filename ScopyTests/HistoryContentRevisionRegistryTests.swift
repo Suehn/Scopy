@@ -5,200 +5,153 @@ import ScopyKit
 
 @MainActor
 final class HistoryContentRevisionRegistryTests: XCTestCase {
-    func testProjectionReplacementDoesNotInvalidateKnownRevision() async {
-        let service = TestMockClipboardService()
-        service.setItemCount(3)
-        let appState = AppState.forTesting(service: service)
-        addTeardownBlock {
-            await appState.stop()
-        }
-        await appState.historyViewModel.load()
+    /// A started service stack seeded with `count` items, newest first; `pinned` indexes are pinned.
+    private func makeStack(items count: Int, pinned: Set<Int> = []) async throws -> RealStack {
+        let stack = try await RealStack.service(start: false)
+        addTeardownBlock { await stack.tearDown() }
+        try await stack.insertItems(count, pinned: pinned)
+        try await stack.start()
+        return stack
+    }
 
-        let target = appState.historyViewModel.items[0]
+    func testProjectionReplacementDoesNotInvalidateKnownRevision() async throws {
+        let stack = try await makeStack(items: 3)
+        let viewModel = stack.makeViewModel()
+        defer { viewModel.stop() }
+        await viewModel.load()
+
+        let target = viewModel.items[0]
         let targetRevision = ClipboardItemContentRevision(item: target)
-        XCTAssertTrue(
-            appState.historyViewModel.isContentRevisionCurrent(
-                itemID: target.id,
-                revision: targetRevision
-            )
-        )
+        XCTAssertTrue(viewModel.isContentRevisionCurrent(itemID: target.id, revision: targetRevision))
 
-        appState.historyViewModel.replaceItemsForTesting([appState.historyViewModel.items[1]])
+        viewModel.replaceItemsForTesting([viewModel.items[1]])
 
-        XCTAssertFalse(appState.historyViewModel.items.contains { $0.id == target.id })
+        XCTAssertFalse(viewModel.items.contains { $0.id == target.id })
         XCTAssertTrue(
-            appState.historyViewModel.isContentRevisionCurrent(
-                itemID: target.id,
-                revision: targetRevision
-            ),
+            viewModel.isContentRevisionCurrent(itemID: target.id, revision: targetRevision),
             "Search/filter/page projections must not be interpreted as authoritative deletion"
         )
     }
 
-    func testOffscreenContentUpdateAdvancesAuthoritativeRevision() async {
-        let service = TestMockClipboardService()
-        service.setItemCount(2)
-        let appState = AppState.forTesting(service: service)
-        addTeardownBlock {
-            await appState.stop()
-        }
-        await appState.historyViewModel.load()
+    /// The backend changes a row's content hash only through image optimization, so the commit is synthetic.
+    func testOffscreenContentUpdateAdvancesAuthoritativeRevision() async throws {
+        let stack = try await makeStack(items: 2)
+        let viewModel = stack.makeViewModel()
+        defer { viewModel.stop() }
+        await viewModel.load()
 
-        let target = appState.historyViewModel.items[0]
+        let target = viewModel.items[0]
         let oldRevision = ClipboardItemContentRevision(item: target)
-        appState.historyViewModel.replaceItemsForTesting([appState.historyViewModel.items[1]])
+        viewModel.replaceItemsForTesting([viewModel.items[1]])
         let updated = replacingContent(of: target, hash: "updated-hash", text: "updated")
         let updatedRevision = ClipboardItemContentRevision(item: updated)
-        let oldToken = appState.historyViewModel.contentRevisionReconciliationToken
+        let oldToken = viewModel.contentRevisionReconciliationToken
 
-        await appState.historyViewModel.handleEvent(service.historyEvent(.itemsChanged([updated], kind: .content)))
+        await viewModel.handleEvent(try await stack.syntheticCommit(.itemsChanged([updated], kind: .content)))
 
-        XCTAssertFalse(appState.historyViewModel.items.contains { $0.id == target.id })
-        XCTAssertFalse(
-            appState.historyViewModel.isContentRevisionCurrent(
-                itemID: target.id,
-                revision: oldRevision
-            )
-        )
-        XCTAssertTrue(
-            appState.historyViewModel.isContentRevisionCurrent(
-                itemID: target.id,
-                revision: updatedRevision
-            )
-        )
-        XCTAssertGreaterThan(
-            appState.historyViewModel.contentRevisionReconciliationToken,
-            oldToken
-        )
+        XCTAssertFalse(viewModel.items.contains { $0.id == target.id })
+        XCTAssertFalse(viewModel.isContentRevisionCurrent(itemID: target.id, revision: oldRevision))
+        XCTAssertTrue(viewModel.isContentRevisionCurrent(itemID: target.id, revision: updatedRevision))
+        XCTAssertGreaterThan(viewModel.contentRevisionReconciliationToken, oldToken)
     }
 
-    func testDeleteTombstoneRejectsStaleProjectionUntilExplicitNewItem() async {
-        let service = TestMockClipboardService()
-        service.setItemCount(1)
-        let appState = AppState.forTesting(service: service)
-        addTeardownBlock {
-            await appState.stop()
-        }
-        await appState.historyViewModel.load()
+    /// Undo publishes the restored row as a committed insert, which lifts the tombstone.
+    func testDeleteTombstoneRejectsStaleProjectionUntilExplicitNewItem() async throws {
+        let stack = try await makeStack(items: 1)
+        let viewModel = stack.makeViewModel()
+        defer { viewModel.stop() }
+        await viewModel.load()
 
-        let target = try! XCTUnwrap(appState.historyViewModel.items.first)
+        let target = try XCTUnwrap(viewModel.items.first)
         let revision = ClipboardItemContentRevision(item: target)
 
-        await appState.historyViewModel.handleEvent(service.historyEvent(.itemsRemoved([target.id])))
-        appState.historyViewModel.replaceItemsForTesting([target])
+        _ = try await stack.client.delete(itemID: target.id)
+        await viewModel.handleEvent(try await stack.nextHistoryEvent())
+        viewModel.replaceItemsForTesting([target])
 
-        XCTAssertTrue(appState.historyViewModel.items.isEmpty, "A stale search/load projection must not revive a deleted row")
-        XCTAssertFalse(
-            appState.historyViewModel.isContentRevisionCurrent(
-                itemID: target.id,
-                revision: revision
-            )
-        )
-        XCTAssertTrue(
-            appState.historyViewModel.contentRevisionReconciliationSnapshot.wasDeleted(target.id)
-        )
+        XCTAssertTrue(viewModel.items.isEmpty, "A stale search/load projection must not revive a deleted row")
+        XCTAssertFalse(viewModel.isContentRevisionCurrent(itemID: target.id, revision: revision))
+        XCTAssertTrue(viewModel.contentRevisionReconciliationSnapshot.wasDeleted(target.id))
 
-        await appState.historyViewModel.handleEvent(service.historyEvent(.itemsChanged([target], kind: .inserted)))
+        _ = try await stack.client.undoDelete(itemID: target.id)
+        await viewModel.handleEvent(try await stack.nextHistoryEvent())
 
-        XCTAssertEqual(appState.historyViewModel.items.map(\.id), [target.id])
-        XCTAssertTrue(
-            appState.historyViewModel.isContentRevisionCurrent(
-                itemID: target.id,
-                revision: revision
-            )
-        )
-        XCTAssertFalse(
-            appState.historyViewModel.contentRevisionReconciliationSnapshot.wasDeleted(target.id)
-        )
+        XCTAssertEqual(viewModel.items.map(\.id), [target.id])
+        XCTAssertTrue(viewModel.isContentRevisionCurrent(itemID: target.id, revision: revision))
+        XCTAssertFalse(viewModel.contentRevisionReconciliationSnapshot.wasDeleted(target.id))
     }
 
-    func testDeleteInvalidatesInFlightSearchAndRefreshesActiveProjection() async {
-        let service = TestMockClipboardService()
-        service.setItemCount(3)
-        let appState = AppState.forTesting(service: service)
-        addTeardownBlock {
-            await appState.stop()
+    func testDeleteInvalidatesInFlightSearchAndRefreshesActiveProjection() async throws {
+        let stack = try await makeStack(items: 3)
+        let viewModel = stack.makeViewModel()
+        defer { viewModel.stop() }
+        await viewModel.load()
+
+        let target = try XCTUnwrap(viewModel.items.first)
+        // The first search stalls past its cancellation, like a backend that cannot stop promptly.
+        let stale = InterceptingClipboardService.Gate()
+        var startedSearches = 0
+        var finishedSearches = 0
+        stack.client.onSearch = { _, proceed in
+            startedSearches += 1
+            defer { finishedSearches += 1 }
+            if startedSearches == 1 { await stale.wait() }
+            return try await proceed()
         }
-        await appState.historyViewModel.load()
+        viewModel.searchQuery = "item"
+        viewModel.search()
+        await assertEventually(timeout: 1.0, pollInterval: 0.01, { stale.entered == 1 })
 
-        let target = try! XCTUnwrap(appState.historyViewModel.items.first)
-        service.resetSearchCallCount()
-        service.searchDelayIgnoresCancellation = true
-        service.searchDelayNs = 200_000_000
-        appState.historyViewModel.searchQuery = "Test"
-        appState.historyViewModel.search()
+        _ = try await stack.client.delete(itemID: target.id)
+        await viewModel.handleEvent(try await stack.nextHistoryEvent())
 
-        await assertEventually(timeout: 1.0, pollInterval: 0.01, {
-            service.searchStartedQueries.count == 1
-        })
-
-        _ = try! await service.delete(itemID: target.id, expectedUseCount: target.useCount)
-        service.searchDelayNs = 0
-        await appState.historyViewModel.handleEvent(service.historyEvent(.itemsRemoved([target.id])))
-
-        await assertEventually(timeout: 1.0, pollInterval: 0.01, {
-            service.searchStartedQueries.count == 2 && service.searchCallCount >= 1
+        await assertEventually(timeout: 2.0, pollInterval: 0.01, {
+            startedSearches == 2 && finishedSearches == 1 && !viewModel.isLoading
         }, message: "An authoritative delete should replace the in-flight filtered projection")
-        XCTAssertFalse(appState.historyViewModel.items.contains { $0.id == target.id })
+        XCTAssertFalse(viewModel.items.contains { $0.id == target.id })
+        XCTAssertEqual(viewModel.items.count, 2)
 
-        await assertEventually(timeout: 1.0, pollInterval: 0.01, {
-            service.searchCallCount == 2
-        }, message: "The uncancellable stale request should finish without overwriting the refresh")
-        XCTAssertFalse(appState.historyViewModel.items.contains { $0.id == target.id })
+        stale.open()
+        await assertEventually(timeout: 2.0, pollInterval: 0.01, {
+            finishedSearches == 2
+        }, message: "The stale request should finish without overwriting the refresh")
+        XCTAssertFalse(viewModel.items.contains { $0.id == target.id })
+        XCTAssertEqual(viewModel.items.count, 2)
     }
 
-    func testItemsClearedDuringActiveSearchEmptiesProjectionAndInvalidatesOldRevision() async {
-        let service = TestMockClipboardService()
-        service.setItemCount(10)
-        let appState = AppState.forTesting(service: service, historyTiming: .production)
-        addTeardownBlock {
-            await appState.stop()
-        }
-        await appState.historyViewModel.load()
+    func testItemsClearedDuringActiveSearchEmptiesProjectionAndInvalidatesOldRevision() async throws {
+        let stack = try await makeStack(items: 10)
+        let viewModel = stack.makeViewModel(timing: .production)
+        defer { viewModel.stop() }
+        await viewModel.load()
 
-        let target = try! XCTUnwrap(appState.historyViewModel.items.first)
+        let target = try XCTUnwrap(viewModel.items.first)
         let revision = ClipboardItemContentRevision(item: target)
-        appState.historyViewModel.searchQuery = "Test"
-        appState.historyViewModel.search()
-        await assertEventually(timeout: 1.0, pollInterval: 0.01, {
-            service.searchCallCount == 1 && !appState.historyViewModel.isLoading
+        viewModel.searchQuery = "item"
+        viewModel.search()
+        await assertEventually(timeout: 2.0, pollInterval: 0.01, {
+            !stack.client.searchRequests.isEmpty && !viewModel.isLoading && viewModel.items.count == 10
         })
 
-        let removedIDs = appState.historyViewModel.items.map(\.id)
-        service.setItemCount(0)
-        await appState.historyViewModel.handleEvent(service.historyEvent(.itemsCleared(deletedItemIDs: removedIDs)))
+        try await stack.client.clearAll()
+        await viewModel.handleEvent(try await stack.nextHistoryEvent())
 
-        XCTAssertTrue(appState.historyViewModel.items.isEmpty)
-        XCTAssertEqual(appState.historyViewModel.totalCount, 0)
-        XCTAssertFalse(
-            appState.historyViewModel.isContentRevisionCurrent(
-                itemID: target.id,
-                revision: revision
-            )
-        )
-        XCTAssertTrue(appState.historyViewModel.contentRevisionReconciliationSnapshot.wasDeleted(target.id))
+        XCTAssertTrue(viewModel.items.isEmpty)
+        XCTAssertEqual(viewModel.totalCount, 0)
+        XCTAssertFalse(viewModel.isContentRevisionCurrent(itemID: target.id, revision: revision))
+        XCTAssertTrue(viewModel.contentRevisionReconciliationSnapshot.wasDeleted(target.id))
     }
 
-    func testClearAllKeepsPinnedDraftButInvalidatesUnpinnedDraft() async {
-        let service = TestMockClipboardService()
-        service.setItemCount(2, pinnedCount: 1)
-        let appState = AppState.forTesting(service: service)
-        addTeardownBlock {
-            await appState.stop()
-        }
-        let subscribed = expectation(description: "Event listener subscribed")
-        service.onEventStreamSubscribed = { subscribed.fulfill() }
+    func testClearAllKeepsPinnedDraftButInvalidatesUnpinnedDraft() async throws {
+        let stack = try await makeStack(items: 2, pinned: [0])
+        let appState = AppState.forTesting(service: stack.client)
+        addTeardownBlock { await appState.stop() }
         await appState.start()
-        await fulfillment(of: [subscribed], timeout: 1.0)
 
-        let pinnedItem = try! XCTUnwrap(appState.historyViewModel.pinnedItems.first)
-        let unpinnedItem = try! XCTUnwrap(appState.historyViewModel.unpinnedItems.first)
-        let pinnedState = HistoryItemInteractionState(
-            revision: ClipboardItemContentRevision(item: pinnedItem)
-        )
-        let unpinnedState = HistoryItemInteractionState(
-            revision: ClipboardItemContentRevision(item: unpinnedItem)
-        )
+        let pinnedItem = try XCTUnwrap(appState.historyViewModel.pinnedItems.first)
+        let unpinnedItem = try XCTUnwrap(appState.historyViewModel.unpinnedItems.first)
+        let pinnedState = HistoryItemInteractionState(revision: ClipboardItemContentRevision(item: pinnedItem))
+        let unpinnedState = HistoryItemInteractionState(revision: ClipboardItemContentRevision(item: unpinnedItem))
         pinnedState.rowController.presentNoteEditor(note: "pinned draft")
         unpinnedState.rowController.presentNoteEditor(note: "unpinned draft")
         let store = HistoryItemInteractionSessionStore()
@@ -208,21 +161,17 @@ final class HistoryContentRevisionRegistryTests: XCTestCase {
         unpinnedState.activateViewAttachment(unpinnedAttachment)
         XCTAssertTrue(store.registerExplicitWork(pinnedState, attachmentToken: pinnedAttachment))
         XCTAssertTrue(store.registerExplicitWork(unpinnedState, attachmentToken: unpinnedAttachment))
-        store.reconcile(
-            snapshot: appState.historyViewModel.contentRevisionReconciliationSnapshot
-        )
+        store.reconcile(snapshot: appState.historyViewModel.contentRevisionReconciliationSnapshot)
 
-        let clearHandled = expectation(description: "Clear event handled before sentinel")
+        let clearHandled = expectation(description: "Clear event handled before the settings sentinel")
         appState.applyHotKeyHandler = { _, _ in
             clearHandled.fulfill()
             return true
         }
         await appState.historyViewModel.clearAll()
-        service.emitEvent(.settingsChanged)
-        await fulfillment(of: [clearHandled], timeout: 1.0)
-        store.reconcile(
-            snapshot: appState.historyViewModel.contentRevisionReconciliationSnapshot
-        )
+        try await stack.publishSettingsSentinel()
+        await fulfillment(of: [clearHandled], timeout: 2.0)
+        store.reconcile(snapshot: appState.historyViewModel.contentRevisionReconciliationSnapshot)
 
         XCTAssertTrue(store.contains(pinnedState))
         XCTAssertFalse(pinnedState.isTornDown)
@@ -232,23 +181,16 @@ final class HistoryContentRevisionRegistryTests: XCTestCase {
         XCTAssertEqual(appState.historyViewModel.items.map(\.id), [pinnedItem.id])
     }
 
-    func testClearPreservesPinnedDraftWithoutReadingSurvivors() async {
-        let service = TestMockClipboardService()
-        service.setItemCount(2, pinnedCount: 1)
-        let appState = AppState.forTesting(service: service)
-        addTeardownBlock {
-            await appState.stop()
-        }
-        await appState.historyViewModel.load()
+    func testClearPreservesPinnedDraftWithoutReadingSurvivors() async throws {
+        let stack = try await makeStack(items: 2, pinned: [0])
+        let viewModel = stack.makeViewModel()
+        defer { viewModel.stop() }
+        await viewModel.load()
 
-        let pinnedItem = try! XCTUnwrap(appState.historyViewModel.pinnedItems.first)
-        let unpinnedItem = try! XCTUnwrap(appState.historyViewModel.unpinnedItems.first)
-        let pinnedState = HistoryItemInteractionState(
-            revision: ClipboardItemContentRevision(item: pinnedItem)
-        )
-        let unpinnedState = HistoryItemInteractionState(
-            revision: ClipboardItemContentRevision(item: unpinnedItem)
-        )
+        let pinnedItem = try XCTUnwrap(viewModel.pinnedItems.first)
+        let unpinnedItem = try XCTUnwrap(viewModel.unpinnedItems.first)
+        let pinnedState = HistoryItemInteractionState(revision: ClipboardItemContentRevision(item: pinnedItem))
+        let unpinnedState = HistoryItemInteractionState(revision: ClipboardItemContentRevision(item: unpinnedItem))
         pinnedState.rowController.presentNoteEditor(note: "pinned draft survives exact clear")
         unpinnedState.rowController.presentNoteEditor(note: "deleted unpinned draft")
         let store = HistoryItemInteractionSessionStore()
@@ -258,52 +200,44 @@ final class HistoryContentRevisionRegistryTests: XCTestCase {
         unpinnedState.activateViewAttachment(unpinnedAttachment)
         XCTAssertTrue(store.registerExplicitWork(pinnedState, attachmentToken: pinnedAttachment))
         XCTAssertTrue(store.registerExplicitWork(unpinnedState, attachmentToken: unpinnedAttachment))
-        store.reconcile(snapshot: appState.historyViewModel.contentRevisionReconciliationSnapshot)
+        store.reconcile(snapshot: viewModel.contentRevisionReconciliationSnapshot)
+        let pageReadsBeforeClear = stack.client.historyPageCursors.count
 
-        try! await service.clearAll()
-        await appState.historyViewModel.handleEvent(service.historyEvent(.itemsCleared(deletedItemIDs: [unpinnedItem.id])))
-        let snapshot = appState.historyViewModel.contentRevisionReconciliationSnapshot
-        store.reconcile(snapshot: snapshot)
+        try await stack.client.clearAll()
+        await viewModel.handleEvent(try await stack.nextHistoryEvent())
+        store.reconcile(snapshot: viewModel.contentRevisionReconciliationSnapshot)
 
+        XCTAssertEqual(stack.client.historyPageCursors.count, pageReadsBeforeClear, "The cleared IDs need no survivor read")
         XCTAssertTrue(store.contains(pinnedState))
         XCTAssertFalse(pinnedState.isTornDown)
-        XCTAssertEqual(
-            pinnedState.rowController.noteDraft,
-            "pinned draft survives exact clear"
-        )
+        XCTAssertEqual(pinnedState.rowController.noteDraft, "pinned draft survives exact clear")
         XCTAssertFalse(store.contains(unpinnedState))
         XCTAssertTrue(unpinnedState.isTornDown)
-        XCTAssertEqual(appState.historyViewModel.items.map(\.id), [pinnedItem.id])
+        XCTAssertEqual(viewModel.items.map(\.id), [pinnedItem.id])
     }
 
-    func testUnversionedProjectionDoesNotClaimRegistryAuthority() {
-        let service = TestMockClipboardService()
-        let appState = AppState.forTesting(service: service)
-        addTeardownBlock {
-            await appState.stop()
-        }
+    func testUnversionedProjectionDoesNotClaimRegistryAuthority() async throws {
+        let stack = try await RealStack.service(start: false)
+        addTeardownBlock { await stack.tearDown() }
+        let viewModel = stack.makeViewModel()
+        defer { viewModel.stop() }
         let itemCount = HistoryViewModel.knownContentRevisionCapacity + 4
         let items = (0..<itemCount).map { index in makeItem(index: index) }
         let evictedItem = items[0]
         let evictedRevision = ClipboardItemContentRevision(item: evictedItem)
 
-        appState.historyViewModel.replaceItemsForTesting(items)
+        viewModel.replaceItemsForTesting(items)
 
-        let snapshot = appState.historyViewModel.contentRevisionReconciliationSnapshot
+        let snapshot = viewModel.contentRevisionReconciliationSnapshot
         XCTAssertTrue(snapshot.knownRevisionsByItemID.isEmpty)
         XCTAssertNil(snapshot.revision(for: evictedItem.id))
         XCTAssertFalse(snapshot.wasDeleted(evictedItem.id))
         XCTAssertTrue(
-            appState.historyViewModel.isContentRevisionCurrent(
-                itemID: evictedItem.id,
-                revision: evictedRevision
-            ),
+            viewModel.isContentRevisionCurrent(itemID: evictedItem.id, revision: evictedRevision),
             "The O(1) loaded projection remains authoritative after bounded registry eviction"
         )
 
-        let interactionState = HistoryItemInteractionState(
-            revision: evictedRevision
-        )
+        let interactionState = HistoryItemInteractionState(revision: evictedRevision)
         interactionState.rowController.presentNoteEditor(note: "retained")
         let store = HistoryItemInteractionSessionStore()
         let attachment = store.makeAttachmentToken()

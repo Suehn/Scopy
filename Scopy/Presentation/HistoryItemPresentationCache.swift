@@ -446,6 +446,7 @@ final class HistoryItemPresentationCache {
         storePrewarmEntries(entries)
     }
 
+    #if DEBUG
     func configureCacheCapacityForTesting(_ capacity: Int) {
         precondition(capacity > 0)
         clearCaches()
@@ -506,6 +507,7 @@ final class HistoryItemPresentationCache {
     func relativeTimeBucketForTesting(itemID: UUID) -> Int64? {
         relativeTimeCache[itemID]?.bucket
     }
+    #endif
 
     private static func rowDescriptorCacheKey(
         for item: ClipboardItemDTO,

@@ -143,6 +143,7 @@ public enum SearchMatchContextBuilder {
         let source: SearchMatchSource
         let text: String
         private var utf16Copy: UTF16Text?
+        private var loweredCopy: LoweredText?
 
         init(source: SearchMatchSource, text: String) {
             self.source = source
@@ -154,6 +155,77 @@ public enum SearchMatchContextBuilder {
             let copy = UTF16Text(copying: text)
             utf16Copy = copy
             return copy
+        }
+
+        /// `text.lowercased()`, which exact search compares against the lowercased query.
+        var lowered: LoweredText {
+            if let loweredCopy { return loweredCopy }
+            let copy = LoweredText(text)
+            loweredCopy = copy
+            return copy
+        }
+    }
+
+    /// `text.lowercased()` as UTF-16 and the way back to the original offsets. Swift lowercases
+    /// each scalar independently, so offsets agree except inside and after the few scalars whose
+    /// lowercase has another UTF-16 length (İ becomes i and a combining dot).
+    private final class LoweredText {
+        let utf16Text: NSString
+        /// Each length-changing scalar's UTF-16 range in the lowered and in the original text.
+        private let expansions: [(lowered: Range<Int>, original: Range<Int>)]
+
+        init(_ text: String) {
+            let lowered = text.lowercased()
+            utf16Text = UTF16Text(copying: lowered)
+            var expansions: [(lowered: Range<Int>, original: Range<Int>)] = []
+            if !text.utf8.allSatisfy({ $0 < 0x80 }) {
+                var loweredOffset = 0
+                var originalOffset = 0
+                for scalar in text.unicodeScalars {
+                    let originalLength = scalar.utf16.count
+                    var loweredLength = originalLength
+                    if scalar.properties.changesWhenLowercased {
+                        loweredLength = scalar.properties.lowercaseMapping.utf16.count
+                        if loweredLength != originalLength {
+                            expansions.append((
+                                lowered: loweredOffset..<(loweredOffset + loweredLength),
+                                original: originalOffset..<(originalOffset + originalLength)
+                            ))
+                        }
+                    }
+                    loweredOffset += loweredLength
+                    originalOffset += originalLength
+                }
+            }
+            self.expansions = expansions
+        }
+
+        /// The original range covering every scalar the lowered range touches.
+        func originalRange(of loweredRange: NSRange) -> NSRange {
+            let start = originalOffset(of: loweredRange.location, roundingUp: false)
+            let end = originalOffset(of: NSMaxRange(loweredRange), roundingUp: true)
+            return NSRange(location: start, length: max(0, end - start))
+        }
+
+        private func originalOffset(of loweredOffset: Int, roundingUp: Bool) -> Int {
+            guard !expansions.isEmpty else { return loweredOffset }
+            // The first expansion that ends after the offset.
+            var low = 0
+            var high = expansions.count
+            while low < high {
+                let mid = (low + high) / 2
+                if expansions[mid].lowered.upperBound <= loweredOffset {
+                    low = mid + 1
+                } else {
+                    high = mid
+                }
+            }
+            if low < expansions.count, expansions[low].lowered.lowerBound < loweredOffset {
+                return roundingUp ? expansions[low].original.upperBound : expansions[low].original.lowerBound
+            }
+            guard low > 0 else { return loweredOffset }
+            let previous = expansions[low - 1]
+            return previous.original.upperBound + (loweredOffset - previous.lowered.upperBound)
         }
     }
 
@@ -551,7 +623,7 @@ public enum SearchMatchContextBuilder {
         fileprivate let mode: SearchMode
         fileprivate let coverage: SearchCoverage
         fileprivate let normalizedQuery: String
-        fileprivate let exactPhrases: [[PhraseTerm]]
+        fileprivate let prefilterPhrases: [[PhraseTerm]]
         fileprivate let fuzzyTerm: FuzzyTerm?
         fileprivate let fuzzyPlusTerms: [FuzzyTerm]
         fileprivate let regex: NSRegularExpression?
@@ -602,28 +674,28 @@ public enum SearchMatchContextBuilder {
         } else {
             regex = nil
         }
-        let needsUnicode61 = (request.mode == .exact && normalizedQuery.count > 2)
-            || coverage.isStagedRefine
+        // Only staged-refine fuzzy pages are FTS candidates whose evidence may be a phrase.
+        let needsUnicode61 = coverage.isStagedRefine && request.mode != .exact && request.mode != .regex
         let unicode61Tokenizer: Unicode61Tokenizer?
-        let exactPhrases: [[PhraseTerm]]
+        let prefilterPhrases: [[PhraseTerm]]
         if needsUnicode61 {
             let tokenizer = try Unicode61Tokenizer()
             unicode61Tokenizer = tokenizer
-            exactPhrases = try ftsEvidencePhrases(
+            prefilterPhrases = try ftsEvidencePhrases(
                 normalizedQuery,
                 tokenizer: tokenizer,
                 cancellationCheck: cancellationCheck
             )
         } else {
             unicode61Tokenizer = nil
-            exactPhrases = []
+            prefilterPhrases = []
         }
 
         return Matcher(
             mode: request.mode,
             coverage: coverage,
             normalizedQuery: normalizedQuery,
-            exactPhrases: exactPhrases,
+            prefilterPhrases: prefilterPhrases,
             fuzzyTerm: fuzzyTerm,
             fuzzyPlusTerms: fuzzyPlusTerms,
             regex: regex,
@@ -655,19 +727,19 @@ public enum SearchMatchContextBuilder {
         switch matcher.mode {
         case .exact:
             guard !matcher.normalizedQuery.isEmpty else { return nil }
-            matchSet = try exactMatches(
-                query: matcher.normalizedQuery,
-                phrases: matcher.exactPhrases,
-                plainText: plainText,
-                note: note,
-                tokenizer: matcher.unicode61Tokenizer,
+            // The rule exact search applies: the lowercased query as one literal substring.
+            matchSet = try literalMatches(
+                matcher.normalizedQuery.lowercased(),
+                sources: searchableSources(plainText: plainText, note: note),
+                termIndex: 0,
+                folding: .lowered,
                 cancellationCheck: cancellationCheck
             )
         case .fuzzy:
             guard let fuzzyTerm = matcher.fuzzyTerm else { return nil }
             matchSet = try fuzzyMatches(
                 term: fuzzyTerm,
-                prefilterPhrases: matcher.exactPhrases,
+                prefilterPhrases: matcher.prefilterPhrases,
                 plainText: plainText,
                 note: note,
                 coverage: matcher.coverage,
@@ -678,7 +750,7 @@ public enum SearchMatchContextBuilder {
             guard !matcher.fuzzyPlusTerms.isEmpty else { return nil }
             matchSet = try fuzzyPlusMatches(
                 terms: matcher.fuzzyPlusTerms,
-                prefilterPhrases: matcher.exactPhrases,
+                prefilterPhrases: matcher.prefilterPhrases,
                 plainText: plainText,
                 note: note,
                 coverage: matcher.coverage,
@@ -719,46 +791,6 @@ public enum SearchMatchContextBuilder {
         return FuzzyTerm(
             text: text,
             pattern: lower.canBeConverted(to: .ascii) ? .utf16(Array(lower.utf16)) : .characters(Array(lower))
-        )
-    }
-
-    private static func exactMatches(
-        query: String,
-        phrases: [[PhraseTerm]],
-        plainText: String,
-        note: String?,
-        tokenizer: Unicode61Tokenizer?,
-        cancellationCheck: @escaping () throws -> Void
-    ) throws -> MatchSet {
-        if query.count <= 2 {
-            return try literalMatches(
-                query,
-                sources: searchableSources(plainText: plainText, note: note),
-                termIndex: 0,
-                cancellationCheck: cancellationCheck
-            )
-        }
-
-        guard let tokenizer else { throw BuildError.unicode61Unavailable(SQLITE_ERROR) }
-        let sources = searchableSources(plainText: plainText, note: note)
-        let phraseResult = try ftsPhraseMatches(
-            phrases: phrases,
-            sources: sources,
-            tokenizer: tokenizer,
-            cancellationCheck: cancellationCheck
-        )
-        if !phraseResult.matches.isEmpty {
-            return phraseResult
-        }
-
-        // Exact search only falls back to substring matching when the FTS page is empty
-        // for a non-ASCII query. Mirroring that fallback keeps every returned candidate
-        // explainable without inventing ASCII substring hits inside larger FTS tokens.
-        guard !query.canBeConverted(to: .ascii) else { return MatchSet() }
-        return try requiredLiteralMatches(
-            terms: substringSearchTerms(query),
-            sources: sources,
-            cancellationCheck: cancellationCheck
         )
     }
 
@@ -906,20 +938,30 @@ public enum SearchMatchContextBuilder {
         return result
     }
 
+    /// How a literal search folds case.
+    private enum LiteralFolding {
+        /// Foundation's case-insensitive comparison, which fuzzy terms' evidence uses.
+        case caseInsensitive
+        /// `String.range(of:)` of a lowercased needle in `text.lowercased()`: exact search's rule.
+        case lowered
+    }
+
     private static func literalMatches(
         _ needle: String,
         sources: [EvidenceSource],
         termIndex: Int,
+        folding: LiteralFolding = .caseInsensitive,
         cancellationCheck: @escaping () throws -> Void
     ) throws -> MatchSet {
         guard !needle.isEmpty else { return MatchSet() }
-        let options: NSString.CompareOptions = [.caseInsensitive]
+        let options: NSString.CompareOptions = folding == .caseInsensitive ? [.caseInsensitive] : []
 
         var result = MatchSet()
         for evidenceSource in sources {
             try cancellationCheck()
             let source = evidenceSource.source
-            let nsText = evidenceSource.utf16Text
+            let lowered = folding == .lowered ? evidenceSource.lowered : nil
+            let nsText = lowered?.utf16Text ?? evidenceSource.utf16Text
             let needleUTF16Count = max(1, (needle as NSString).length)
             let overlap = max(64, min(Int.max / 4, needleUTF16Count) * 4)
             var chunkStart = 0
@@ -946,7 +988,8 @@ public enum SearchMatchContextBuilder {
                         reachedOccurrenceCap = true
                         break
                     }
-                    let displayRange = nsText.rangeOfComposedCharacterSequences(for: range)
+                    let originalRange = lowered?.originalRange(of: range) ?? range
+                    let displayRange = evidenceSource.utf16Text.rangeOfComposedCharacterSequences(for: originalRange)
                     result.matches.append(
                         RawMatch(source: source, range: displayRange, termIndex: termIndex)
                     )
@@ -1216,36 +1259,6 @@ public enum SearchMatchContextBuilder {
             phrases.append(phrase.map(PhraseTerm.init))
         }
         return phrases
-    }
-
-    private static func substringSearchTerms(_ query: String) -> [String] {
-        query
-            .replacingOccurrences(of: "*", with: "")
-            .replacingOccurrences(of: "-", with: " ")
-            .split(whereSeparator: \.isWhitespace)
-            .map(String.init)
-            .filter { !$0.isEmpty }
-    }
-
-    private static func requiredLiteralMatches(
-        terms: [String],
-        sources: [EvidenceSource],
-        cancellationCheck: @escaping () throws -> Void
-    ) throws -> MatchSet {
-        guard !terms.isEmpty else { return MatchSet() }
-        var result = MatchSet()
-        for (termIndex, term) in terms.enumerated() {
-            try cancellationCheck()
-            let matches = try literalMatches(
-                term,
-                sources: sources,
-                termIndex: termIndex,
-                cancellationCheck: cancellationCheck
-            )
-            guard !matches.matches.isEmpty else { return MatchSet() }
-            result.append(matches)
-        }
-        return result
     }
 
     private static func ftsPhraseMatches(
@@ -1634,11 +1647,22 @@ extension SearchMatchContextBuilder {
     ) throws -> SearchEngineImpl.SearchResult {
         guard request.hasSemanticQuery, !result.items.isEmpty else { return result }
 
-        let matcher = try prepare(
-            request: request,
-            coverage: result.coverage,
-            cancellationCheck: { try Task.checkCancellation() }
-        )
+        let matcher: Matcher
+        do {
+            matcher = try prepare(
+                request: request,
+                coverage: result.coverage,
+                cancellationCheck: { try Task.checkCancellation() }
+            )
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            // Evidence explains results; a query it cannot phrase keeps the results without it.
+            ScopyLog.search.warning(
+                "Search evidence unavailable for this query: \(error.localizedDescription, privacy: .private)"
+            )
+            return result
+        }
         var contexts: [UUID: SearchMatchContext] = [:]
         contexts.reserveCapacity(result.items.count)
 

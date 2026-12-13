@@ -246,15 +246,6 @@ struct HistoryListState {
         return removedCount
     }
 
-    /// Puts a row back at the position it was removed from (clamped to the current count).
-    mutating func insertItem(_ item: ClipboardItemDTO, at index: Int, mutationSeq: Int64? = nil) {
-        guard indexOfItem(withID: item.id) == nil else { return }
-        items.insert(item, at: min(max(0, index), items.count))
-        rebuildDerivedState()
-        itemIndexByID[item.id]?.mutationSeq = mutationSeq
-        recomputeCanLoadMore()
-    }
-
     @discardableResult
     mutating func upsertRecentItem(_ item: ClipboardItemDTO, mutationSeq: Int64? = nil) -> Bool {
         if let mutationSeq, !acceptsHistoryChange(itemID: item.id, mutationSeq: mutationSeq) { return false }

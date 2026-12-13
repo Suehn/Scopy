@@ -177,7 +177,7 @@ struct SettingsView: View {
                 }
             } catch {
                 if !Task.isCancelled {
-                    ScopyLog.ui.error("Failed to load storage stats: \(error.localizedDescription, privacy: .public)")
+                    ScopyLog.ui.error("Failed to load storage stats: \(error.localizedDescription, privacy: .private)")
                 }
             }
             guard !Task.isCancelled else { return }
@@ -208,10 +208,14 @@ struct SettingsView: View {
         }
 
         // The login item is applied first and synchronously: a failure keeps the window open
-        // with nothing else saved. A registration that still needs approval keeps the window
-        // open so the General page can show how to finish it.
+        // with nothing else saved, and a settings failure afterwards restores the previous
+        // registration. A registration that still needs approval keeps the window open so the
+        // General page can show how to finish it.
         refreshLaunchAtLogin()
-        if launchAtLogin != launchAtLoginBaseline {
+        let previousLaunchAtLogin = launchAtLoginBaseline
+        let requestedLaunchAtLogin = launchAtLogin
+        let changesLaunchAtLogin = launchAtLogin != launchAtLoginBaseline
+        if changesLaunchAtLogin {
             do {
                 try LaunchAtLogin.apply(launchAtLogin)
             } catch {
@@ -224,38 +228,40 @@ struct SettingsView: View {
 
         isSaving = true
 
-        Task {
+        Task { @MainActor in
             do {
                 let patch = SettingsPatch.from(baseline: baselineSettings, draft: currentSettings)
                     .droppingHotkey()
                 guard !patch.isEmpty else {
-                    await MainActor.run {
-                        isSaving = false
-                        if dismissesOnSave { onDismiss?() }
-                    }
+                    isSaving = false
+                    if dismissesOnSave { onDismiss?() }
                     return
                 }
 
                 let committed = try await settingsViewModel.updateSettings(patch)
-                await MainActor.run {
-                    isSaving = false
-                    let hint = String(localized: "Saved")
-                    savedHint = hint
-                    self.baselineSettings = committed
-                    tempSettings = committed
-                    if dismissesOnSave { onDismiss?() }
-                    Task { @MainActor in
-                        try? await Task.sleep(nanoseconds: 1_200_000_000)
-                        if savedHint == hint {
-                            savedHint = nil
-                        }
+                isSaving = false
+                let hint = String(localized: "Saved")
+                savedHint = hint
+                self.baselineSettings = committed
+                // Edits made while the save was in flight stay in the draft (and keep the window open).
+                let draftUnchangedDuringSave = tempSettings == currentSettings
+                if draftUnchangedDuringSave { tempSettings = committed }
+                if dismissesOnSave, draftUnchangedDuringSave { onDismiss?() }
+                Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 1_200_000_000)
+                    if savedHint == hint {
+                        savedHint = nil
                     }
                 }
             } catch {
-                await MainActor.run {
-                    isSaving = false
-                    saveErrorMessage = error.localizedDescription
+                if changesLaunchAtLogin {
+                    try? LaunchAtLogin.apply(previousLaunchAtLogin)
+                    readLaunchAtLogin()
+                    // The toggle keeps the user's choice so Save can retry it.
+                    launchAtLogin = requestedLaunchAtLogin
                 }
+                isSaving = false
+                saveErrorMessage = error.localizedDescription
             }
         }
     }

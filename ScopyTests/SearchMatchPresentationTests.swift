@@ -172,47 +172,56 @@ final class SearchMatchPresentationTests: XCTestCase {
         )
     }
 
-    func testHistoryItemHarnessRendersSearchEvidenceOffscreen() throws {
-        let environment = ProcessInfo.processInfo.environment
-        let overrides = [
-            "SCOPY_UITEST_HISTORY_ITEM_SCENARIO": "long-markdown-text",
-            "SCOPY_UITEST_HISTORY_ITEM_KEYBOARD_SELECTED": "1",
-            "SCOPY_UITEST_HISTORY_ITEM_SEARCH_QUERY": "指数",
-            "SCOPY_UITEST_HISTORY_ITEM_SEARCH_MODE": "exact",
-            "SCOPY_UITEST_HISTORY_ITEM_COMPACT_WIDTH": "1"
-        ]
-        for (key, value) in overrides {
-            setenv(key, value, 1)
-        }
-        defer {
-            for key in overrides.keys {
-                if let original = environment[key] {
-                    setenv(key, original, 1)
-                } else {
-                    unsetenv(key)
-                }
-            }
-        }
+    func testRowLabelRendersSearchEvidenceInsteadOfMetadata() throws {
+        let item = ClipboardItemDTO(
+            id: UUID(),
+            type: .text,
+            contentHash: "evidence-row",
+            plainText: "# 周报\n\n本周沪深 300 指数上涨，创业板指数回落。\n" + String(repeating: "补充说明。", count: 40),
+            appBundleID: nil,
+            createdAt: Date(timeIntervalSince1970: 1_700_000_000),
+            lastUsedAt: Date(timeIntervalSince1970: 1_700_000_000),
+            isPinned: false,
+            sizeBytes: 512,
+            thumbnailPath: nil,
+            storageRef: nil,
+            useCount: 1
+        )
+        let context = try XCTUnwrap(SearchMatchContextBuilder.makeContext(
+            plainText: item.plainText,
+            note: item.note,
+            request: SearchRequest(query: "指数", mode: .exact),
+            coverage: .complete
+        ))
+        XCTAssertEqual(context.occurrenceCount, 2)
 
         for appearanceName in [NSAppearance.Name.aqua, .darkAqua] {
-            let hostingView = NSHostingView(rootView: HistoryItemHarnessView())
-            hostingView.appearance = NSAppearance(named: appearanceName)
-            hostingView.frame = NSRect(x: 0, y: 0, width: 480, height: 340)
-            hostingView.layoutSubtreeIfNeeded()
-            hostingView.displayIfNeeded()
-
-            let bitmap = try XCTUnwrap(
-                hostingView.bitmapImageRepForCachingDisplay(in: hostingView.bounds)
-            )
-            hostingView.cacheDisplay(in: hostingView.bounds, to: bitmap)
-            let png = try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
-            XCTAssertGreaterThan(png.count, 10_000)
-
-            let attachment = XCTAttachment(data: png, uniformTypeIdentifier: "public.png")
-            attachment.name = "search-evidence-\(appearanceName.rawValue)"
-            attachment.lifetime = .keepAlways
-            add(attachment)
+            let plain = try renderRowLabel(item: item, context: nil, appearance: appearanceName)
+            let evidence = try renderRowLabel(item: item, context: context, appearance: appearanceName)
+            XCTAssertNotEqual(plain, evidence, "evidence must replace the metadata line in \(appearanceName.rawValue)")
         }
+    }
+
+    private func renderRowLabel(
+        item: ClipboardItemDTO,
+        context: SearchMatchContext?,
+        appearance: NSAppearance.Name
+    ) throws -> Data {
+        let label = HistoryItemRowLabel(
+            item: item,
+            descriptor: HistoryItemRowDescriptor(item: item, settings: .default),
+            searchMatchContext: context,
+            statusMessage: nil,
+            quickSlot: 1,
+            interactionCoordinator: HistoryListInteractionCoordinator()
+        )
+        let hostingView = NSHostingView(rootView: label.frame(width: 480, height: 64))
+        hostingView.appearance = NSAppearance(named: appearance)
+        hostingView.frame = NSRect(x: 0, y: 0, width: 480, height: 64)
+        hostingView.layoutSubtreeIfNeeded()
+        let bitmap = try XCTUnwrap(hostingView.bitmapImageRepForCachingDisplay(in: hostingView.bounds))
+        hostingView.cacheDisplay(in: hostingView.bounds, to: bitmap)
+        return try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
     }
 
     private func fragment(

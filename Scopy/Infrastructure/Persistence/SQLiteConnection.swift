@@ -222,7 +222,13 @@ final class SQLiteStatement {
         }
 
         let bytes = (data as NSData).bytes
-        let rc = sqlite3_bind_blob(statement, index, bytes, Int32(data.count), SQLiteConnection.sqliteTransient)
+        let rc = sqlite3_bind_blob64(
+            statement,
+            index,
+            bytes,
+            sqlite3_uint64(data.count),
+            SQLiteConnection.sqliteTransient
+        )
         guard rc == SQLITE_OK else { throw failure(.bind, status: rc) }
     }
 

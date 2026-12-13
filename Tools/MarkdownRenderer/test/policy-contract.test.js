@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import { render } from "../src/render.js";
 
-// The app embeds exactly this payload (bytes pinned by Swift MarkdownRenderingCorpusContractTests
+// The app embeds exactly this payload (bytes pinned by Swift MarkdownRenderingTests
 // against the same fixture); here the renderer must accept each payload and act on it.
 const contract = JSON.parse(readFileSync(new URL("./fixtures/policy-contract.json", import.meta.url), "utf8"));
 const rendererPolicyKeys = ["allowLatexDocumentNormalize", "allowLatexInlineTextNormalize", "allowLooseMathRepair", "linkEnrichment"];

@@ -6,17 +6,28 @@ import XCTest
 /// A pinned preview is deliberately decoupled from the row that created it: it holds its own copy
 /// of the rendered content so scrolling, row recycling and hovering other rows cannot disturb it,
 /// and it closes only on an explicit action or when its item is gone.
+///
+/// It also holds the panel dismiss policy that keeps the panel open while the pinned window is used.
 @MainActor
 final class PinnedPreviewControllerTests: XCTestCase {
     private var controller: PinnedPreviewController!
+    private var stack: RealStack!
 
     override func setUp() async throws {
         controller = PinnedPreviewController()
+        stack = try await RealStack.service(start: false)
     }
 
     override func tearDown() async throws {
         controller?.dismiss()
         controller = nil
+        await stack?.tearDown()
+        stack = nil
+    }
+
+    /// A pinned window only reads the settings view model; an unstarted real service backs it.
+    private var settingsViewModel: SettingsViewModel {
+        SettingsViewModel(service: stack.service!)
     }
 
     // MARK: - Content hand-off
@@ -103,7 +114,7 @@ final class PinnedPreviewControllerTests: XCTestCase {
             markdownWebViewController: webViewController
         ))
         source.resetPreviewContent()
-        XCTAssertTrue(controller.pin(preview, settingsViewModel: SettingsViewModel(service: MockClipboardService())))
+        XCTAssertTrue(controller.pin(preview, settingsViewModel: settingsViewModel))
         XCTAssertTrue(controller.previewsForTesting[item.id]?.model === preview.model)
         XCTAssertEqual(preview.model.text, item.plainText)
 
@@ -130,7 +141,7 @@ final class PinnedPreviewControllerTests: XCTestCase {
             let presented = expectation(description: "invalidated pin must not present")
             presented.isInverted = true
             XCTAssertTrue(controller.pin(
-                preview, settingsViewModel: SettingsViewModel(service: MockClipboardService()),
+                preview, settingsViewModel: settingsViewModel,
                 onPresented: { presented.fulfill() }
             ))
             controller.reconcile(snapshot: snapshot)
@@ -293,31 +304,116 @@ final class PinnedPreviewControllerTests: XCTestCase {
     /// With history at its max-items limit every capture deletes a row, so once the tombstone
     /// registry is full each deletion evicts its oldest tombstone. Evicting tombstones this window
     /// already applied hides nothing from it and must not close it.
-    func testPinnedPreviewSurvivesUnrelatedTombstoneEviction() async {
-        let service = TestMockClipboardService()
-        service.setItemCount(2)
-        let appState = AppState.forTesting(service: service)
-        addTeardownBlock { await appState.stop() }
-        let viewModel = appState.historyViewModel
+    func testPinnedPreviewSurvivesUnrelatedTombstoneEviction() async throws {
+        let stack = try await RealStack.service(start: false)
+        addTeardownBlock { await stack.tearDown() }
+        // Pinned rows survive Clear All, so each can later leave as one more deletion.
+        let target = try await stack.insert("pinned preview", pinned: true)
+        var laterDeletions: [UUID] = []
+        for index in 0..<3 {
+            laterDeletions.append(try await stack.insert("pinned extra \(index)", pinned: true).id)
+        }
+        try await stack.insertItems(HistoryViewModel.knownContentRevisionCapacity)
+        try await stack.start()
+        let viewModel = stack.makeViewModel()
+        defer { viewModel.stop() }
         await viewModel.load()
-        let item = viewModel.items[0]
+        let item = try XCTUnwrap(viewModel.items.first { $0.id == target.id })
         pin(item: item)
         controller.reconcile(snapshot: viewModel.contentRevisionReconciliationSnapshot)
 
-        let fullRegistry = (0..<HistoryViewModel.knownContentRevisionCapacity).map { _ in UUID() }
-        await viewModel.handleEvent(service.historyEvent(.itemsRemoved(fullRegistry)))
+        // One committed clear fills the tombstone registry.
+        try await stack.client.clearAll()
+        await viewModel.handleEvent(try await stack.nextHistoryEvent())
         controller.reconcile(snapshot: viewModel.contentRevisionReconciliationSnapshot)
-        for _ in 0..<3 {
-            await viewModel.handleEvent(service.historyEvent(.itemsRemoved([UUID()])))
+        XCTAssertTrue(controller.isPinned(itemID: item.id))
+        for id in laterDeletions {
+            _ = try await stack.client.delete(itemID: id)
+            await viewModel.handleEvent(try await stack.nextHistoryEvent())
             let snapshot = viewModel.contentRevisionReconciliationSnapshot
             XCTAssertLessThanOrEqual(snapshot.deletedItemIDs.count, HistoryViewModel.knownContentRevisionCapacity)
             controller.reconcile(snapshot: snapshot)
             XCTAssertTrue(controller.isPinned(itemID: item.id))
         }
 
-        await viewModel.handleEvent(service.historyEvent(.itemsRemoved([item.id])))
+        _ = try await stack.client.delete(itemID: item.id)
+        await viewModel.handleEvent(try await stack.nextHistoryEvent())
         controller.reconcile(snapshot: viewModel.contentRevisionReconciliationSnapshot)
         XCTAssertFalse(controller.isPinned(itemID: item.id), "Deleting the item itself still closes it")
+    }
+
+    // MARK: - Floating Panel Dismiss Policy
+
+    /// The history panel closes when focus leaves it. Pinning a preview opens a second Scopy window,
+    /// and clicking or dragging that window must not take the panel down with it — while every other
+    /// way of losing key focus has to keep behaving exactly as before.
+
+    private final class StubWindow: NSWindow {}
+
+    private func makeWindow() -> StubWindow {
+        StubWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 10, height: 10),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: true
+        )
+    }
+
+    func testClosesWhenThereIsNoCausingEvent() {
+        XCTAssertTrue(
+            FloatingPanelDismissPolicy.closesOnResignKey(
+                eventType: nil,
+                eventWindow: nil,
+                isPinnedPreviewWindow: { _ in true }
+            )
+        )
+    }
+
+    func testClosesForNonMouseEvents() {
+        XCTAssertTrue(
+            FloatingPanelDismissPolicy.closesOnResignKey(
+                eventType: .keyDown,
+                eventWindow: makeWindow(),
+                isPinnedPreviewWindow: { _ in true }
+            ),
+            "Only a click into the pinned preview is exempt"
+        )
+    }
+
+    func testClosesWhenTheClickLandedOutsideAnyScopyWindow() {
+        XCTAssertTrue(
+            FloatingPanelDismissPolicy.closesOnResignKey(
+                eventType: .leftMouseDown,
+                eventWindow: nil,
+                isPinnedPreviewWindow: { _ in true }
+            ),
+            "A click with no window of ours behind it means focus left Scopy"
+        )
+    }
+
+    func testStaysOpenWhenTheClickLandedInThePinnedPreviewWindow() {
+        let window = makeWindow()
+        for type in [NSEvent.EventType.leftMouseDown, .rightMouseDown, .otherMouseDown] {
+            XCTAssertFalse(
+                FloatingPanelDismissPolicy.closesOnResignKey(
+                    eventType: type,
+                    eventWindow: window,
+                    isPinnedPreviewWindow: { $0 === window }
+                ),
+                "Interacting with the pinned preview must not close the history panel (\(type.rawValue))"
+            )
+        }
+    }
+
+    func testClosesWhenTheClickLandedInADifferentScopyWindow() {
+        XCTAssertTrue(
+            FloatingPanelDismissPolicy.closesOnResignKey(
+                eventType: .leftMouseDown,
+                eventWindow: makeWindow(),
+                isPinnedPreviewWindow: { _ in false }
+            ),
+            "Only the pinned preview is exempt; other windows keep the previous behaviour"
+        )
     }
 
     // MARK: - Helpers
@@ -338,7 +434,7 @@ final class PinnedPreviewControllerTests: XCTestCase {
             source: source,
             markdownWebViewController: nil
         )!
-        XCTAssertTrue(controller.pin(preview, settingsViewModel: SettingsViewModel(service: MockClipboardService())))
+        XCTAssertTrue(controller.pin(preview, settingsViewModel: settingsViewModel))
     }
 
     private static func makeItem(id: UUID = UUID(), contentHash: String = "pinned-hash") -> ClipboardItemDTO {

@@ -102,10 +102,9 @@ private actor CleanupFailureProbe {
     }
 }
 
-/// StorageService storage and deduplication.
+/// StorageService persistence, deduplication, cleanup, thumbnails and connection lifetime.
 @MainActor
 final class StorageServiceTests: XCTestCase {
-
     var storage: StorageService!
     private var raceStorages: [StorageService] = []
     private var raceStorageDirectories: [URL] = []
@@ -256,62 +255,13 @@ final class StorageServiceTests: XCTestCase {
         XCTAssertNotNil(existing)
 
         // Delete
-        let deletion = try await storage.deleteItem(item.id, expectedUseCount: item.useCount)
-        XCTAssertNil(deletion.item)
+        let deletion = try await storage.softDeleteItem(item.id)
+        XCTAssertTrue(deletion.deleted)
         XCTAssertEqual(deletion.mutationSeq, 2)
 
         // Verify deleted
         let missing = try await storage.findByID(item.id)
         XCTAssertNil(missing)
-    }
-
-    func testDeleteRetainsRecopiedItemAtTheSameTimestampButAcceptsMetadataChanges() async throws {
-        let (primary, competing) = try await makeCompetingDiskStorages(prefix: "delete-recopy")
-        let content = makeLargeTestContent()
-        let originalBytes = try XCTUnwrap(content.rawData)
-        let inserted = try await primary.upsertItem(content)
-        let capturedResult = try await primary.findByID(inserted.id)
-        let captured = try XCTUnwrap(capturedResult)
-        let payloadURL = URL(fileURLWithPath: try XCTUnwrap(captured.storageRef))
-        let publishedBeforeRecopy = primary.commitJournal.currentMutationSeq
-
-        let recopiedResult = try await competing.incrementUsage(id: captured.id, at: captured.lastUsedAt)
-        let recopied = try XCTUnwrap(recopiedResult)
-        XCTAssertEqual(recopied.useCount, captured.useCount + 1)
-        XCTAssertEqual(recopied.lastUsedAt, captured.lastUsedAt)
-        let recopySequence = competing.commitJournal.currentMutationSeq
-        XCTAssertGreaterThan(recopySequence, publishedBeforeRecopy)
-
-        let retained = try await primary.deleteItem(captured.id, expectedUseCount: captured.useCount)
-        let retainedItem = try XCTUnwrap(retained.item)
-        XCTAssertEqual(retainedItem.id, captured.id)
-        XCTAssertEqual(retainedItem.useCount, recopied.useCount)
-        XCTAssertEqual(retained.mutationSeq, recopySequence, "The response must use SQLite's position, not this connection's older journal")
-        XCTAssertEqual(primary.commitJournal.currentMutationSeq, publishedBeforeRecopy)
-        guard case .changes(let unchangedEntries, _) = primary.commitJournal.read(after: publishedBeforeRecopy) else {
-            return XCTFail("A rejected delete must append no fact")
-        }
-        XCTAssertTrue(unchangedEntries.isEmpty)
-        XCTAssertEqual(try Data(contentsOf: payloadURL), originalBytes)
-
-        _ = try await primary.updateNote(id: captured.id, note: "metadata changed after the delete intent")
-        let metadataSequence = primary.commitJournal.currentMutationSeq
-        let deletion = try await primary.deleteItem(captured.id, expectedUseCount: retainedItem.useCount)
-        XCTAssertNil(deletion.item)
-        XCTAssertEqual(deletion.mutationSeq, metadataSequence + 1)
-        XCTAssertFalse(FileManager.default.fileExists(atPath: payloadURL.path))
-        guard case .changes(let deletedEntries, let through) = primary.commitJournal.read(after: metadataSequence),
-              case .deleted(let deletedIDs) = try XCTUnwrap(deletedEntries.first).change else {
-            return XCTFail("A successful conditional delete must append its exact fact")
-        }
-        XCTAssertEqual(deletedEntries.count, 1)
-        XCTAssertEqual(deletedIDs, [captured.id])
-        XCTAssertEqual(through, deletion.mutationSeq)
-
-        let missing = try await primary.deleteItem(captured.id, expectedUseCount: retainedItem.useCount)
-        XCTAssertNil(missing.item)
-        XCTAssertEqual(missing.mutationSeq, deletion.mutationSeq)
-        XCTAssertEqual(primary.commitJournal.currentMutationSeq, deletion.mutationSeq)
     }
 
     func testAtomicNoteUpdateReturnsPayloadReplacementThatWonBeforeTransaction() async throws {
@@ -372,8 +322,8 @@ final class StorageServiceTests: XCTestCase {
         }
         await gate.waitUntilPaused()
         do {
-            let deletion = try await competing.deleteItem(item.id, expectedUseCount: item.useCount)
-            XCTAssertNil(deletion.item)
+            let deletion = try await competing.softDeleteItem(item.id)
+            XCTAssertTrue(deletion.deleted)
         } catch {
             await gate.release()
             throw error
@@ -440,8 +390,8 @@ final class StorageServiceTests: XCTestCase {
         }
         await gate.waitUntilPaused()
         do {
-            let deletion = try await competing.deleteItem(item.id, expectedUseCount: item.useCount)
-            XCTAssertNil(deletion.item)
+            let deletion = try await competing.softDeleteItem(item.id)
+            XCTAssertTrue(deletion.deleted)
         } catch {
             await gate.release()
             throw error
@@ -475,6 +425,86 @@ final class StorageServiceTests: XCTestCase {
         XCTAssertTrue(remaining[0].isPinned)
     }
 
+    func testDeleteAllExceptPinnedDoesNotBlockMainActorAndIsBounded() async throws {
+        let baseURL = FileManager.default.temporaryDirectory.appendingPathComponent("scopy-clearall-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: baseURL, withIntermediateDirectories: true)
+
+        let dbPath = baseURL.appendingPathComponent("clipboard.db").path
+        final class InFlightCounter: @unchecked Sendable {
+            private let lock = NSLock()
+            private var inFlight = 0
+            private var maxInFlight = 0
+
+            func increment() {
+                lock.lock()
+                inFlight += 1
+                if inFlight > maxInFlight {
+                    maxInFlight = inFlight
+                }
+                lock.unlock()
+            }
+
+            func decrement() {
+                lock.lock()
+                inFlight -= 1
+                lock.unlock()
+            }
+
+            var max: Int {
+                lock.lock()
+                let value = maxInFlight
+                lock.unlock()
+                return value
+            }
+        }
+
+        let counter = InFlightCounter()
+        let fileOps = StorageService.StorageFileOps(removeFile: { url in
+            counter.increment()
+
+            usleep(50_000) // 50ms
+            try? FileManager.default.removeItem(at: url)
+
+            counter.decrement()
+        })
+
+        let storage = StorageService(databasePath: dbPath, fileOps: fileOps)
+        try await storage.open()
+
+        let payload = Data(repeating: 0xB, count: ScopyThresholds.externalStorageBytes)
+        for i in 0..<40 {
+            let content = ClipboardMonitor.ClipboardContent(
+                type: .image,
+                plainText: "large \(i)",
+                payload: .data(payload),
+                appBundleID: "com.test.app",
+                contentHash: "large-\(i)-\(UUID().uuidString)",
+                sizeBytes: payload.count
+            )
+            _ = try await storage.upsertItem(content)
+        }
+
+        let tick = expectation(description: "Main actor remains responsive")
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 20_000_000)
+            tick.fulfill()
+        }
+
+        let deletion = Task {
+            try await storage.deleteAllExceptPinned()
+        }
+
+        await fulfillment(of: [tick], timeout: 1.0)
+        _ = try await deletion.value
+
+        XCTAssertLessThanOrEqual(counter.max, StorageService.maxConcurrentFileDeletions)
+
+        let remaining = try await storage.fetchRecent(limit: 10, offset: 0)
+        XCTAssertTrue(remaining.allSatisfy(\.isPinned))
+
+        await storage.close()
+        try? FileManager.default.removeItem(at: baseURL)
+    }
     func testClearThumbnailCacheWaitsForDirectoryReset() async throws {
         let fileManager = FileManager.default
         let thumbnailDirectory = storage.thumbnailCacheDirectoryPath
@@ -900,6 +930,57 @@ final class StorageServiceTests: XCTestCase {
         }
     }
 
+    func testUnreferencedStorageRefsMatchesRowsByFileNameWhateverTheirPathSpelling() async throws {
+        let repository = storage.repository
+        let relativeName = "\(UUID().uuidString).png"
+        let otherRootName = "\(UUID().uuidString).png"
+        let orphanName = "\(UUID().uuidString).png"
+        for (index, ref) in [relativeName, "/private/var/elsewhere/content/\(otherRootName)"].enumerated() {
+            try await repository.insertItem(
+                id: UUID(), type: .image, contentHash: "ref-\(index)-\(UUID().uuidString)", plainText: "",
+                note: nil, appBundleID: nil, createdAt: Date(), lastUsedAt: Date(), sizeBytes: 1,
+                fileSizeBytes: nil, storageRef: ref, rawData: nil
+            )
+        }
+        let root = "/var/data/content/"
+        let unreferenced = try await repository.unreferencedStorageRefs(
+            [root + relativeName, root + otherRootName, root + orphanName]
+        )
+        XCTAssertEqual(unreferenced, [root + orphanName])
+    }
+
+    func testSizeCleanupPlanBreaksRecencyTiesByIDAndIgnoresCorruptSizes() async throws {
+        let directory = try makeTemporaryDirectory(prefix: "scopy-size-plan-ties")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let databasePath = directory.appendingPathComponent("clipboard.db").path
+        let repository = SQLiteClipboardRepository(dbPath: databasePath)
+        try await repository.open()
+        do {
+            let ids = (0..<4).map { _ in UUID() }.sorted { $0.uuidString < $1.uuidString }
+            let sizes = [-50, Int.max, 10, 10]
+            let sameTime = Date(timeIntervalSince1970: 1_000)
+            for (id, size) in zip(ids.reversed(), sizes) {
+                try await repository.insertItem(
+                    id: id, type: .text, contentHash: "tie-\(id)", plainText: "tie",
+                    note: nil, appBundleID: nil, createdAt: sameTime, lastUsedAt: sameTime, sizeBytes: size,
+                    fileSizeBytes: nil, storageRef: nil, rawData: nil
+                )
+            }
+            let plan = try await repository.planCleanupByTotalSize(targetBytes: 0)
+            await repository.close()
+            // Same recency: id order. The corrupt negative size frees nothing, Int.max covers the rest.
+            XCTAssertEqual(plan.candidates.map(\.id), Array(ids.prefix(3)))
+        } catch {
+            await repository.close()
+            throw error
+        }
+    }
+
+    func testCheckedStorageTotalRejectsOverflowInsteadOfWrapping() {
+        XCTAssertEqual(ClipboardBackend.checkedSum([1, 2, Int(Int32.max) + 1]), Int(Int32.max) + 4)
+        XCTAssertNil(ClipboardBackend.checkedSum([Int.max, 1, 0]))
+    }
+
     func testSparseFiveGiBFileMetadataAndCheckedAggregation() throws {
         let directory = try makeTemporaryDirectory(prefix: "scopy-sparse-file")
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -974,7 +1055,7 @@ final class StorageServiceTests: XCTestCase {
             ofItemAtPath: unrelatedHiddenFile.path
         )
 
-        let stale = StorageService.staleImageOptimizationStageFiles(
+        let stale = StorageService.staleTransientContentFiles(
             externalStoragePath: directory.path,
             now: now,
             maximumAge: 24 * 60 * 60
@@ -1235,216 +1316,99 @@ final class StorageServiceTests: XCTestCase {
         XCTAssertEqual(pinnedCount, 2)
     }
 
-    func testCleanupImagesOnlyBySizeDoesNotDeleteText() async throws {
-        var cleanupPolicy = StorageService.CleanupPolicy()
-        cleanupPolicy.imagesOnly = true
-        cleanupPolicy.maxContentBytes = 1 * 1024 * 1024
-
-        // Insert text first (oldest)
-        for i in 0..<5 {
-            let content = makeTestContent(text: "Text \(i)")
-            _ = try await storage.upsertItem(content)
-        }
-
-        // Insert large images to exceed size limit
-        let image1 = try await storage.upsertItem(makeLargeTestContent())
-        let image2 = try await storage.upsertItem(makeLargeTestContent())
-        let countBeforeCleanup = try await storage.getItemCount()
-        XCTAssertEqual(countBeforeCleanup, 7)
-
-        // Cleanup should delete images but keep all text items.
-        try await storage.performCleanup(policy: cleanupPolicy)
-
-        let remaining = try await storage.fetchRecent(limit: 100, offset: 0)
-        XCTAssertEqual(remaining.filter { $0.type == .text }.count, 5)
-        XCTAssertTrue(remaining.allSatisfy { $0.type == .text })
-        let foundImage1 = try await storage.findByID(image1.id)
-        XCTAssertNil(foundImage1)
-        let foundImage2 = try await storage.findByID(image2.id)
-        XCTAssertNil(foundImage2)
-    }
-
-    func testCleanupImagesOnlyByCountDoesNotDeleteText() async throws {
-        var cleanupPolicy = StorageService.CleanupPolicy()
-        cleanupPolicy.imagesOnly = true
-        cleanupPolicy.maxItems = 3
-
-        // Insert texts
-        for i in 0..<5 {
-            let content = makeTestContent(text: "Text \(i)")
-            _ = try await storage.upsertItem(content)
-        }
-
-        // Insert images (eligible for cleanup)
-        let image1 = try await storage.upsertItem(makeLargeTestContent())
-        let image2 = try await storage.upsertItem(makeLargeTestContent())
-        let countBeforeCleanup = try await storage.getItemCount()
-        XCTAssertEqual(countBeforeCleanup, 7)
-
-        // Cleanup should delete images but not text, even if still above maxItems.
-        try await storage.performCleanup(policy: cleanupPolicy)
-
-        let remaining = try await storage.fetchRecent(limit: 100, offset: 0)
-        XCTAssertEqual(remaining.filter { $0.type == .text }.count, 5)
-        XCTAssertTrue(remaining.allSatisfy { $0.type == .text })
-        let foundImage1 = try await storage.findByID(image1.id)
-        XCTAssertNil(foundImage1)
-        let foundImage2 = try await storage.findByID(image2.id)
-        XCTAssertNil(foundImage2)
-        let countAfterCleanup = try await storage.getItemCount()
-        XCTAssertEqual(countAfterCleanup, 5)
-    }
-
-    func testCleanupByCountDeletesExternalFilesThroughDeletePlanExecutor() async throws {
-        var cleanupPolicy = StorageService.CleanupPolicy()
-        let probe = RemoveFileProbe()
-        let (routedStorage, baseURL) = try await makeTemporaryStorage(
-            prefix: "scopy-cleanup-count-route",
-            fileOps: makeRecordingFileOps(probe)
-        )
-        defer {
-            Task { @MainActor in
-                await routedStorage.close()
-                try? FileManager.default.removeItem(at: baseURL)
+    /// Images-only cleanup removes images to meet a size or count limit and never deletes text,
+    /// even while the history stays above the count limit.
+    func testImagesOnlyCleanupDeletesImagesButNeverText() async throws {
+        let limits: [(label: String, apply: (inout StorageService.CleanupPolicy) -> Void)] = [
+            ("size", { $0.maxContentBytes = 1 * 1024 * 1024 }),
+            ("count", { $0.maxItems = 3 }),
+        ]
+        for limit in limits {
+            let (cleanupStorage, baseURL) = try await makeTemporaryStorage(
+                prefix: "scopy-cleanup-images-only-\(limit.label)",
+                fileOps: .live
+            )
+            var cleanupPolicy = StorageService.CleanupPolicy()
+            cleanupPolicy.imagesOnly = true
+            limit.apply(&cleanupPolicy)
+            for i in 0..<5 {
+                _ = try await cleanupStorage.upsertItem(makeTestContent(text: "Text \(i)"))
             }
+            let image1 = try await cleanupStorage.upsertItem(makeLargeTestContent())
+            let image2 = try await cleanupStorage.upsertItem(makeLargeTestContent())
+            let countBeforeCleanup = try await cleanupStorage.getItemCount()
+            XCTAssertEqual(countBeforeCleanup, 7, limit.label)
+
+            try await cleanupStorage.performCleanup(policy: cleanupPolicy)
+
+            let remaining = try await cleanupStorage.fetchRecent(limit: 100, offset: 0)
+            XCTAssertEqual(remaining.count, 5, limit.label)
+            XCTAssertTrue(remaining.allSatisfy { $0.type == .text }, limit.label)
+            let foundImage1 = try await cleanupStorage.findByID(image1.id)
+            let foundImage2 = try await cleanupStorage.findByID(image2.id)
+            XCTAssertNil(foundImage1, limit.label)
+            XCTAssertNil(foundImage2, limit.label)
+            await cleanupStorage.close()
+            try? FileManager.default.removeItem(at: baseURL)
         }
-
-        cleanupPolicy.maxItems = 1
-        cleanupPolicy.maxContentBytes = 200 * 1024 * 1024
-        cleanupPolicy.maxExternalBytes = 800 * 1024 * 1024
-
-        _ = try await routedStorage.upsertItem(makeLargeTestContent())
-        try await Task.sleep(nanoseconds: 10_000_000)
-        _ = try await routedStorage.upsertItem(makeLargeTestContent())
-        try await Task.sleep(nanoseconds: 10_000_000)
-        _ = try await routedStorage.upsertItem(makeLargeTestContent())
-
-        try await routedStorage.performCleanup(mode: .light, policy: cleanupPolicy)
-
-        let remaining = try await routedStorage.fetchRecent(limit: 10, offset: 0)
-        XCTAssertEqual(remaining.count, 1)
-        XCTAssertEqual(probe.callCount, 2)
     }
 
-    func testCleanupImagesOnlyByCountDeletesExternalFilesThroughDeletePlanExecutor() async throws {
-        var cleanupPolicy = StorageService.CleanupPolicy()
-        let probe = RemoveFileProbe()
-        let (routedStorage, baseURL) = try await makeTemporaryStorage(
-            prefix: "scopy-cleanup-images-count-route",
-            fileOps: makeRecordingFileOps(probe)
-        )
-        defer {
-            Task { @MainActor in
-                await routedStorage.close()
-                try? FileManager.default.removeItem(at: baseURL)
-            }
+    /// Every cleanup trigger deletes external payload files through the delete-plan executor,
+    /// once per deleted row, and keeps the rows its policy does not select.
+    func testEveryCleanupTriggerDeletesExternalFilesThroughDeletePlanExecutor() async throws {
+        struct Trigger {
+            let label: String
+            let configure: (inout StorageService.CleanupPolicy) -> Void
+            let textSurvives: Bool
+            let images: Int
+            let expectedRemovals: Int
         }
+        let triggers = [
+            Trigger(label: "count", configure: { $0.maxItems = 1 }, textSurvives: false, images: 3, expectedRemovals: 2),
+            Trigger(label: "images-only count", configure: { $0.imagesOnly = true; $0.maxItems = 1 },
+                    textSurvives: true, images: 2, expectedRemovals: 2),
+            Trigger(label: "age", configure: { $0.maxItems = 10; $0.maxAgeDays = 0 }, textSurvives: false, images: 1,
+                    expectedRemovals: 1),
+            Trigger(label: "content size", configure: { $0.maxItems = 10; $0.maxContentBytes = 1 * 1024 * 1024 },
+                    textSurvives: false, images: 2, expectedRemovals: 2),
+            Trigger(label: "external size", configure: { $0.maxItems = 10; $0.maxExternalBytes = 0 },
+                    textSurvives: false, images: 1, expectedRemovals: 1),
+        ]
+        for trigger in triggers {
+            let probe = RemoveFileProbe()
+            let (routedStorage, baseURL) = try await makeTemporaryStorage(
+                prefix: "scopy-cleanup-route-\(trigger.label.replacingOccurrences(of: " ", with: "-"))",
+                fileOps: makeRecordingFileOps(probe)
+            )
+            var cleanupPolicy = StorageService.CleanupPolicy()
+            cleanupPolicy.maxContentBytes = 200 * 1024 * 1024
+            cleanupPolicy.maxExternalBytes = 800 * 1024 * 1024
+            trigger.configure(&cleanupPolicy)
 
-        cleanupPolicy.imagesOnly = true
-        cleanupPolicy.maxItems = 1
-        cleanupPolicy.maxContentBytes = 200 * 1024 * 1024
-        cleanupPolicy.maxExternalBytes = 800 * 1024 * 1024
-
-        let text = try await routedStorage.upsertItem(makeTestContent(text: "text survives"))
-        let image1 = try await routedStorage.upsertItem(makeLargeTestContent())
-        try await Task.sleep(nanoseconds: 10_000_000)
-        let image2 = try await routedStorage.upsertItem(makeLargeTestContent())
-
-        try await routedStorage.performCleanup(mode: .light, policy: cleanupPolicy)
-
-        let survivingText = try await routedStorage.findByID(text.id)
-        let removedImage1 = try await routedStorage.findByID(image1.id)
-        let removedImage2 = try await routedStorage.findByID(image2.id)
-        XCTAssertNotNil(survivingText)
-        XCTAssertNil(removedImage1)
-        XCTAssertNil(removedImage2)
-        XCTAssertEqual(probe.callCount, 2)
-    }
-
-    func testCleanupByAgeDeletesExternalFilesThroughDeletePlanExecutor() async throws {
-        var cleanupPolicy = StorageService.CleanupPolicy()
-        let probe = RemoveFileProbe()
-        let (routedStorage, baseURL) = try await makeTemporaryStorage(
-            prefix: "scopy-cleanup-age-route",
-            fileOps: makeRecordingFileOps(probe)
-        )
-        defer {
-            Task { @MainActor in
-                await routedStorage.close()
-                try? FileManager.default.removeItem(at: baseURL)
+            let text = trigger.textSurvives
+                ? try await routedStorage.upsertItem(makeTestContent(text: "text survives"))
+                : nil
+            var images: [ClipboardStoredItem] = []
+            for _ in 0..<trigger.images {
+                images.append(try await routedStorage.upsertItem(makeLargeTestContent()))
+                try await Task.sleep(nanoseconds: 10_000_000)
             }
-        }
 
-        cleanupPolicy.maxItems = 10
-        cleanupPolicy.maxAgeDays = 0
-        cleanupPolicy.maxContentBytes = 200 * 1024 * 1024
-        cleanupPolicy.maxExternalBytes = 800 * 1024 * 1024
+            try await routedStorage.performCleanup(mode: .light, policy: cleanupPolicy)
 
-        let item = try await routedStorage.upsertItem(makeLargeTestContent())
-
-        try await routedStorage.performCleanup(mode: .light, policy: cleanupPolicy)
-
-        let missing = try await routedStorage.findByID(item.id)
-        XCTAssertNil(missing)
-        XCTAssertEqual(probe.callCount, 1)
-    }
-
-    func testCleanupBySizeDeletesExternalFilesThroughDeletePlanExecutor() async throws {
-        var cleanupPolicy = StorageService.CleanupPolicy()
-        let probe = RemoveFileProbe()
-        let (routedStorage, baseURL) = try await makeTemporaryStorage(
-            prefix: "scopy-cleanup-size-route",
-            fileOps: makeRecordingFileOps(probe)
-        )
-        defer {
-            Task { @MainActor in
-                await routedStorage.close()
-                try? FileManager.default.removeItem(at: baseURL)
+            XCTAssertEqual(probe.callCount, trigger.expectedRemovals, trigger.label)
+            var survivingImages = 0
+            for image in images where try await routedStorage.findByID(image.id) != nil {
+                survivingImages += 1
             }
-        }
-
-        cleanupPolicy.maxItems = 10
-        cleanupPolicy.maxContentBytes = 1 * 1024 * 1024
-        cleanupPolicy.maxExternalBytes = 800 * 1024 * 1024
-
-        let first = try await routedStorage.upsertItem(makeLargeTestContent())
-        try await Task.sleep(nanoseconds: 10_000_000)
-        let second = try await routedStorage.upsertItem(makeLargeTestContent())
-
-        try await routedStorage.performCleanup(mode: .light, policy: cleanupPolicy)
-
-        let removedFirst = try await routedStorage.findByID(first.id)
-        let removedSecond = try await routedStorage.findByID(second.id)
-        XCTAssertNil(removedFirst)
-        XCTAssertNil(removedSecond)
-        XCTAssertEqual(probe.callCount, 2)
-    }
-
-    func testCleanupExternalStorageDeletesExternalFilesThroughDeletePlanExecutor() async throws {
-        var cleanupPolicy = StorageService.CleanupPolicy()
-        let probe = RemoveFileProbe()
-        let (routedStorage, baseURL) = try await makeTemporaryStorage(
-            prefix: "scopy-cleanup-external-route",
-            fileOps: makeRecordingFileOps(probe)
-        )
-        defer {
-            Task { @MainActor in
-                await routedStorage.close()
-                try? FileManager.default.removeItem(at: baseURL)
+            XCTAssertEqual(survivingImages, trigger.images - trigger.expectedRemovals, trigger.label)
+            if let text {
+                let survivingText = try await routedStorage.findByID(text.id)
+                XCTAssertNotNil(survivingText, trigger.label)
             }
+            await routedStorage.close()
+            try? FileManager.default.removeItem(at: baseURL)
         }
-
-        cleanupPolicy.maxItems = 10
-        cleanupPolicy.maxContentBytes = 200 * 1024 * 1024
-        cleanupPolicy.maxExternalBytes = 0
-
-        let item = try await routedStorage.upsertItem(makeLargeTestContent())
-
-        try await routedStorage.performCleanup(mode: .light, policy: cleanupPolicy)
-
-        let missing = try await routedStorage.findByID(item.id)
-        XCTAssertNil(missing)
-        XCTAssertEqual(probe.callCount, 1)
     }
 
     func testCleanupSkipsInvalidStorageRefAfterDBDelete() async throws {
@@ -1507,8 +1471,8 @@ final class StorageServiceTests: XCTestCase {
             "Expected test external storage to live under temporaryDirectory: \(storageRef)"
         )
 
-        let deletion = try await storage.deleteItem(item.id, expectedUseCount: item.useCount)
-        XCTAssertNil(deletion.item)
+        let deletion = try await storage.softDeleteItem(item.id)
+        XCTAssertTrue(deletion.deleted)
     }
 
     func testDiskDatabaseUsesDatabaseDirectoryForExternalStorageInTests() async throws {
@@ -1532,8 +1496,8 @@ final class StorageServiceTests: XCTestCase {
             "Expected external storage to be colocated with database: \(storageRef)"
         )
 
-        let deletion = try await diskStorage.deleteItem(item.id, expectedUseCount: item.useCount)
-        XCTAssertNil(deletion.item)
+        let deletion = try await diskStorage.softDeleteItem(item.id)
+        XCTAssertTrue(deletion.deleted)
         await diskStorage.close()
         try? FileManager.default.removeItem(at: baseURL)
     }
@@ -1574,8 +1538,8 @@ final class StorageServiceTests: XCTestCase {
         }
 
         do {
-            _ = try await diskStorage.deleteItem(item.id, expectedUseCount: item.useCount)
-            XCTFail("Expected deleteItem to fail while DB is busy")
+            _ = try await diskStorage.softDeleteItem(item.id)
+            XCTFail("Expected softDeleteItem to fail while DB is busy")
         } catch {
             // Expected
         }
@@ -1863,6 +1827,127 @@ final class StorageServiceTests: XCTestCase {
         XCTAssertEqual(persisted.contentHash, ClipboardMonitor.computeHashStatic(stableLiveData))
         XCTAssertEqual(persisted.sizeBytes, stableLiveData.count)
         XCTAssertEqual(try Data(contentsOf: sourceURL), stableLiveData)
+    }
+
+    // MARK: - Storage Stats
+
+    /// The storage estimate counts history content only; detailed stats measure the disk, so a
+    /// stray file outside the history raises them above the estimate.
+    func testStorageStatsAreContentEstimateWhileDetailedStatsIncludeDiskOverhead() async throws {
+        let stack = try await RealStack.service()
+        do {
+            let service = try XCTUnwrap(stack.service)
+            let orphan = stack.root
+                .appendingPathComponent("thumbnails", isDirectory: true)
+                .appendingPathComponent("orphan.bin")
+            try Data(repeating: 0xAA, count: 1024).write(to: orphan)
+
+            let stats = try await service.getStorageStats()
+            XCTAssertEqual(stats.itemCount, 0)
+            XCTAssertEqual(stats.sizeBytes, 0, "Content estimate should be 0 for empty history")
+            let detailed = try await service.getDetailedStorageStats()
+            XCTAssertGreaterThan(detailed.totalSizeBytes, stats.sizeBytes)
+        } catch {
+            await stack.tearDown()
+            throw error
+        }
+        await stack.tearDown()
+    }
+
+    // MARK: - Resource Cleanup
+
+    /// Closing storage releases its database connection.
+
+    /// The database connection is released on close.
+    func testDatabaseConnectionCleanup() async throws {
+        let storage = StorageService(databasePath: ":memory:")
+        try await storage.open()
+
+        // Insert some data.
+        let content = ClipboardMonitor.ClipboardContent(
+            type: .text,
+            plainText: "Test content",
+            payload: .none,
+            appBundleID: nil,
+            contentHash: "test_hash",
+            sizeBytes: 12
+        )
+        _ = try await storage.upsertItem(content)
+
+        // Close the database.
+        await storage.close()
+
+        // Later database calls fail once it is closed.
+        do {
+            _ = try await storage.getItemCount()
+            XCTFail("Expected databaseNotOpen after close")
+        } catch {
+            guard case SQLiteClipboardRepository.RepositoryError.databaseNotOpen = error else {
+                return XCTFail("Expected databaseNotOpen after close, received \(error)")
+            }
+        }
+    }
+
+    // MARK: - Thumbnail Sweep
+
+    func testFullCleanupRemovesOnlyUnreferencedThumbnails() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("scopy-thumbnail-sweep-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let storage = StorageService(databasePath: directory.appendingPathComponent("clipboard.db").path)
+        try await storage.open()
+
+        let deletedImageHash = String(repeating: "a", count: 64)
+        let keptImageHash = String(repeating: "b", count: 64)
+        let keptFileHash = "file:" + String(repeating: "c", count: 64)
+        let deletedImage = try await storage.upsertItem(image(hash: deletedImageHash))
+        _ = try await storage.upsertItem(image(hash: keptImageHash))
+        _ = try await storage.upsertItem(ClipboardMonitor.ClipboardContent(
+            type: .file,
+            plainText: "/tmp/kept.txt",
+            payload: .none,
+            appBundleID: "com.test.app",
+            contentHash: keptFileHash,
+            sizeBytes: 13
+        ))
+        _ = try await storage.softDeleteItem(deletedImage.id)
+        _ = try await storage.purgeSoftDeletedItems(deletedAtOrBefore: nil)
+
+        let thumbnails = storage.thumbnailCacheDirectoryPath
+        try FileManager.default.createDirectory(atPath: thumbnails, withIntermediateDirectories: true)
+        let orphanedNames = [
+            "\(deletedImageHash).png",
+            "file_\(String(repeating: "d", count: 64)).png",
+            "file_file:\(String(repeating: "e", count: 64)).png",
+        ]
+        let keptNames = [
+            "\(keptImageHash).png",
+            StorageService.fileThumbnailFilename(for: keptFileHash),
+            "notes.txt",
+            "\(String(repeating: "f", count: 63)).png",
+        ]
+        for name in orphanedNames + keptNames {
+            try Data([0x89]).write(to: URL(fileURLWithPath: thumbnails).appendingPathComponent(name))
+        }
+
+        _ = try await storage.performCleanup(mode: .full, policy: StorageService.CleanupPolicy())
+
+        let remaining = Set(try FileManager.default.contentsOfDirectory(atPath: thumbnails))
+        XCTAssertEqual(remaining, Set(keptNames))
+        await storage.close()
+    }
+
+    private func image(hash: String) -> ClipboardMonitor.ClipboardContent {
+        ClipboardMonitor.ClipboardContent(
+            type: .image,
+            plainText: "[Image]",
+            payload: .data(Data([0x89, 0x50, 0x4E, 0x47])),
+            appBundleID: "com.test.app",
+            contentHash: hash,
+            sizeBytes: 4
+        )
     }
 
     // MARK: - Helpers

@@ -67,7 +67,7 @@ def screenshot(pos, name):
 def run_once(index):
     if os.path.exists(profile_json): os.remove(profile_json)
     dbdir=make_db()
-    env=dict(os.environ, USE_MOCK_SERVICE='0', SCOPY_SERVICE_DB_PATH=os.path.join(dbdir, 'clipboard.db'), SCOPY_SERVICE_MONITOR_PASTEBOARD='ScopyProfile.'+str(os.getpid()),
+    env=dict(os.environ, SCOPY_SERVICE_DB_PATH=os.path.join(dbdir, 'clipboard.db'), SCOPY_SERVICE_MONITOR_PASTEBOARD='ScopyProfile.'+str(os.getpid()),
              SCOPY_PROFILE_OPEN_PANEL='1', SCOPY_SCROLL_PROFILE='1', SCOPY_PROFILE_MIN_SAMPLES='10', SCOPY_PROFILE_MAX_SAMPLES='131072', SCOPY_PROFILE_OUTPUT=profile_json,
              SCOPY_PROFILE_DURATION_SEC=str(int(a.settle + window + 6)))
     p=subprocess.Popen([a.app+'/Contents/MacOS/Scopy'], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)

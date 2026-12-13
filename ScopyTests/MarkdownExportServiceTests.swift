@@ -295,6 +295,71 @@ final class MarkdownExportServiceTests: XCTestCase {
         try await waitUntil(timeout: 3) { gate.activeCount == idleCount }
     }
 
+    /// A page whose JavaScript never yields leaves every `evaluateJavaScript` reply pending. Cancelling must still end
+    /// the pipeline and hand the concurrency slot back instead of waiting for a reply that never comes.
+    func testCancelledExportWithHungWebContentReleasesItsSlot() async throws {
+        let html = """
+        <!doctype html><html><body><p>hang</p>
+        <script>window.ScopyDocument = { export: new Proxy({}, { get: () => () => { for (;;) {} } }) };</script>
+        </body></html>
+        """
+        let gate = ExportCoordinator.concurrencyGate
+        let idleCount = gate.activeCount
+        var result: Result<MarkdownExportService.ExportOutcome, Error>?
+
+        let handle = MarkdownExportService.exportToPNGData(html: html) { result = $0 }
+        try await Task.sleep(nanoseconds: 1_500_000_000)
+        XCTAssertNil(result, "the export must still be waiting on the hung page")
+        XCTAssertEqual(gate.activeCount, idleCount + 1)
+        handle.cancel()
+
+        guard case .failure(let error) = result else { return XCTFail("cancel must complete the export") }
+        XCTAssertTrue(error is CancellationError)
+        try await waitUntil(timeout: 3) { gate.activeCount == idleCount }
+    }
+
+    func testExportPasteboardRedirectDependsOnlyOnTheExplicitName() {
+        XCTAssertEqual(
+            MarkdownExportService.exportPasteboardName(environment: ["SCOPY_EXPORT_PASTEBOARD_NAME": "ScopyE2E.run.export"]),
+            NSPasteboard.Name("ScopyE2E.run.export")
+        )
+        XCTAssertNil(MarkdownExportService.exportPasteboardName(environment: ["SCOPY_EXPORT_PASTEBOARD_NAME": ""]))
+        XCTAssertNil(MarkdownExportService.exportPasteboardName(environment: [:]))
+    }
+
+    func testPreallocationFallsBackOnlyWhenTheVolumeCannotPreallocate() {
+        for code in [ENOTSUP, EOPNOTSUPP, EINVAL] {
+            XCTAssertFalse(ExportBitmapStorage.preallocationFailureIsFatal(code), "errno \(code)")
+        }
+        for code in [ENOSPC, EDQUOT, EIO] {
+            XCTAssertTrue(ExportBitmapStorage.preallocationFailureIsFatal(code), "errno \(code)")
+        }
+    }
+
+    func testStaleExportDirectorySweepRemovesOnlyOldExportDirectories() throws {
+        let fileManager = FileManager.default
+        let parent = fileManager.temporaryDirectory.appendingPathComponent("scopy-export-sweep-\(UUID().uuidString)")
+        try fileManager.createDirectory(at: parent, withIntermediateDirectories: true)
+        defer { try? fileManager.removeItem(at: parent) }
+        let now = Date()
+        func directory(_ name: String, age: TimeInterval) throws -> URL {
+            let url = parent.appendingPathComponent(name, isDirectory: true)
+            try fileManager.createDirectory(at: url, withIntermediateDirectories: true)
+            try Data("pixels".utf8).write(to: url.appendingPathComponent("export.pam"))
+            try fileManager.setAttributes([.modificationDate: now.addingTimeInterval(-age)], ofItemAtPath: url.path)
+            return url
+        }
+        let stale = try directory(ExportBitmapStorage.directoryPrefix + "stale", age: 7_200)
+        let live = try directory(ExportBitmapStorage.directoryPrefix + "live", age: 60)
+        let unrelated = try directory("other-app-cache", age: 7_200)
+
+        ExportBitmapStorage.cleanupStaleExportDirectories(in: parent, now: now)
+
+        XCTAssertFalse(fileManager.fileExists(atPath: stale.path))
+        XCTAssertTrue(fileManager.fileExists(atPath: live.path))
+        XCTAssertTrue(fileManager.fileExists(atPath: unrelated.path))
+    }
+
     private func waitUntil(timeout: TimeInterval, _ condition: () -> Bool) async throws {
         let deadline = Date().addingTimeInterval(timeout)
         while !condition() {

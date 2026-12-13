@@ -10,10 +10,6 @@ import WebKit
 /// single-snapshot and tiled capture strategies, and completion. All of its state is private to this file.
 @MainActor
 final class ExportCoordinator: NSObject, WKNavigationDelegate {
-    private enum ExportEnv {
-        static let disablePDFExport = "SCOPY_EXPORT_DISABLE_PDF"
-    }
-
     private let html: String
     private let layoutWidthPixels: CGFloat
     private let layoutWidthPoints: CGFloat
@@ -31,6 +27,9 @@ final class ExportCoordinator: NSObject, WKNavigationDelegate {
     private var lifetimeTask: Task<Void, Never>?
     private var currentNavigation: WKNavigation?
     private var navigationContinuation: CheckedContinuation<Void, Error>?
+    /// Fails every outstanding WebKit reply (script evaluation, snapshot, PDF). A hung WebContent process never
+    /// answers, so `abort` must end those waits itself or the pipeline would hold its concurrency slot forever.
+    private var pendingWebKitReplyAborts: [UUID: @MainActor (Error) -> Void] = [:]
     private var stage: MarkdownExportService.ExportStage = .loadHTML {
         didSet {
             ScopyLog.export.info("Export stage \(oldValue.rawValue, privacy: .public) -> \(self.stage.rawValue, privacy: .public)")
@@ -233,23 +232,46 @@ final class ExportCoordinator: NSObject, WKNavigationDelegate {
         continuation?.resume(with: result)
     }
 
+    /// Waits for one WebKit completion handler. `abort` fails the wait immediately; a reply that arrives later is
+    /// ignored.
+    private func awaitWebKitReply<T: Sendable>(
+        _ start: (@escaping @MainActor (Result<T, Error>) -> Void) -> Void
+    ) async throws -> T {
+        try Task.checkCancellation()
+        let id = UUID()
+        let result: T = try await withCheckedThrowingContinuation { continuation in
+            let reply = ExportWebKitReply(continuation)
+            let finish: @MainActor (Result<T, Error>) -> Void = { [weak self] result in
+                self?.pendingWebKitReplyAborts[id] = nil
+                reply.resume(with: result)
+            }
+            pendingWebKitReplyAborts[id] = { error in finish(.failure(error)) }
+            start(finish)
+        }
+        try Task.checkCancellation()
+        return result
+    }
+
+    private func abortPendingWebKitReplies(_ error: Error) {
+        let aborts = pendingWebKitReplyAborts.values
+        pendingWebKitReplyAborts.removeAll()
+        for abort in aborts { abort(error) }
+    }
+
     private func evaluateJavaScript<T: Sendable>(
         webView: WKWebView,
         javaScriptString: String,
         transform: @escaping (Any?) -> T
     ) async throws -> T {
-        try Task.checkCancellation()
-        let result: T = try await withCheckedThrowingContinuation { continuation in
+        try await awaitWebKitReply { finish in
             webView.evaluateJavaScript(javaScriptString) { value, error in
                 if let error {
-                    continuation.resume(throwing: error)
-                    return
+                    finish(.failure(error))
+                } else {
+                    finish(.success(transform(value)))
                 }
-                continuation.resume(returning: transform(value))
             }
         }
-        try Task.checkCancellation()
-        return result
     }
 
     private func evaluateJavaScriptBool(webView: WKWebView, javaScriptString: String) async throws -> Bool {
@@ -289,6 +311,7 @@ final class ExportCoordinator: NSObject, WKNavigationDelegate {
         guard completion != nil else { return }
         lifetimeTask?.cancel()
         finishNavigation(.failure(error))
+        abortPendingWebKitReplies(error)
         layoutWaiter?.resume(nil)
         layoutWaiter = nil
         webView?.stopLoading()
@@ -375,33 +398,18 @@ final class ExportCoordinator: NSObject, WKNavigationDelegate {
             estimatedHeightPoints: scrollHeightPoints
         )
 
-        let processInfo = ProcessInfo.processInfo
         let projectedOutputHeightPixels = max(1, scrollHeightPoints * outputPixelScaleFactor)
         let projectedOutputTotalPixels = max(1, targetWidthPixels * projectedOutputHeightPixels)
         let shouldBypassPDFFromRasterBudget = projectedOutputTotalPixels > MarkdownExportRenderConstants.maxInMemoryBitmapPixels + 0.5
         let shouldBypassPDFFromHeight = MarkdownExportRenderConstants.shouldBypassPDFForHeight(scrollHeightPoints)
         let shouldBypassPDFForVeryTallContent = shouldBypassPDFFromHeight || shouldBypassPDFFromRasterBudget
         let requiresPDFExport = outputScale > 1.001 && !shouldBypassPDFForVeryTallContent
-        let shouldAttemptPDF: Bool = {
-            if processInfo.environment[ExportEnv.disablePDFExport] == "1" { return false }
-            if shouldBypassPDFForVeryTallContent { return false }
-            if requiresPDFExport { return true }
-            // UI tests capture 1x exports through the snapshot path.
-            return !processInfo.arguments.contains("--uitesting")
-        }()
+        let shouldAttemptPDF = !shouldBypassPDFForVeryTallContent
         if shouldBypassPDFForVeryTallContent {
             let pdfBypassReason = shouldBypassPDFFromHeight ? "height" : "rasterBudget"
             ScopyLog.export.info(
                 "Skipping PDF export and falling back to snapshot export. reason=\(pdfBypassReason, privacy: .public) heightPt=\(scrollHeightPoints, privacy: .public) projectedPixels=\(projectedOutputTotalPixels, privacy: .public)"
             )
-        }
-        if requiresPDFExport, !shouldAttemptPDF {
-            let underlying = NSError(
-                domain: "Scopy.MarkdownExport",
-                code: 3,
-                userInfo: [NSLocalizedDescriptionKey: "PDF export required but disabled by environment"]
-            )
-            throw MarkdownExportService.ExportError.stageFailed(stage: .createPDF, underlying: underlying)
         }
         if shouldAttemptPDF {
             do {
@@ -728,21 +736,17 @@ final class ExportCoordinator: NSObject, WKNavigationDelegate {
     }
 
     private func takeSnapshot(webView: WKWebView, config: WKSnapshotConfiguration) async throws -> CGImage {
-        try Task.checkCancellation()
-        let snapshot: SnapshotImage = try await withCheckedThrowingContinuation { continuation in
+        let snapshot: SnapshotImage = try await awaitWebKitReply { finish in
             webView.takeSnapshot(with: config) { image, error in
                 if let error {
-                    continuation.resume(throwing: error)
-                    return
+                    finish(.failure(error))
+                } else if let image {
+                    finish(.success(SnapshotImage(image: image)))
+                } else {
+                    finish(.failure(MarkdownExportService.ExportError.stageFailed(stage: .snapshotOnce, underlying: nil)))
                 }
-                guard let image else {
-                    continuation.resume(throwing: MarkdownExportService.ExportError.stageFailed(stage: .snapshotOnce, underlying: nil))
-                    return
-                }
-                continuation.resume(returning: SnapshotImage(image: image))
             }
         }
-        try Task.checkCancellation()
         return try cgImage(from: snapshot.image)
     }
 
@@ -754,32 +758,15 @@ final class ExportCoordinator: NSObject, WKNavigationDelegate {
         // WebKit can occasionally stall without invoking the completion handler (observed under UI testing).
         // This bounds the result wait, not the native operation: WebKit exposes no capture cancellation handle.
         // Keep the snapshot fallback and tear down the page at pipeline exit instead of waiting forever for a reply.
-        return try await withCheckedThrowingContinuation { continuation in
-            var didResume = false
-            var timeoutTask: Task<Void, Never>?
-
-            func resumeOnce(_ result: Result<Data, Error>) {
-                guard !didResume else { return }
-                didResume = true
-                timeoutTask?.cancel()
-
-                switch result {
-                case .success(let data):
-                    continuation.resume(returning: data)
-                case .failure(let error):
-                    continuation.resume(throwing: error)
-                }
-            }
-
+        var timeoutTask: Task<Void, Never>?
+        defer { timeoutTask?.cancel() }
+        return try await awaitWebKitReply { finish in
             timeoutTask = Task { @MainActor in
-                try? await Task.sleep(nanoseconds: 10_000_000_000)
-                resumeOnce(.failure(MarkdownExportService.ExportError.renderingTimeout(stage: .createPDF)))
+                guard (try? await Task.sleep(nanoseconds: 10_000_000_000)) != nil else { return }
+                finish(.failure(MarkdownExportService.ExportError.renderingTimeout(stage: .createPDF)))
             }
-
             webView.createPDF(configuration: config) { result in
-                Task { @MainActor in
-                    resumeOnce(result)
-                }
+                Task { @MainActor in finish(result) }
             }
         }
     }
@@ -1062,5 +1049,21 @@ private final class ExportLayoutMessageProxy: NSObject, WKScriptMessageHandler {
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
         guard message.frameInfo.isMainFrame, let layoutMessage = ExportLayoutMessage(body: message.body) else { return }
         owner?.receiveLayoutMessage(layoutMessage)
+    }
+}
+
+/// Resumes its continuation at most once: whichever of the WebKit reply or an abort arrives first wins.
+@MainActor
+private final class ExportWebKitReply<T: Sendable> {
+    private var continuation: CheckedContinuation<T, Error>?
+
+    init(_ continuation: CheckedContinuation<T, Error>) {
+        self.continuation = continuation
+    }
+
+    func resume(with result: Result<T, Error>) {
+        guard let continuation else { return }
+        self.continuation = nil
+        continuation.resume(with: result)
     }
 }

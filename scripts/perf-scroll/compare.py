@@ -53,23 +53,38 @@ def summarize(records, plan, metrics):
                    and math.isfinite(value) and value >= 0 for value in values):
             return {"status": "invalid", "reason": f"Missing or invalid metric: {name}"}
         aa = [run["metrics"][name] for run in actual if run["phase"] == "aa"]
-        a = [run["metrics"][name] for run in actual if run["phase"] == "abba" and run["variant"] == "A"]
-        b = [run["metrics"][name] for run in actual if run["phase"] == "abba" and run["variant"] == "B"]
+        abba = [run for run in actual if run["phase"] == "abba"]
+        a = [run["metrics"][name] for run in abba if run["variant"] == "A"]
+        b = [run["metrics"][name] for run in abba if run["variant"] == "B"]
         noise = max(abs(aa[index] - aa[index + 1]) for index in range(0, len(aa), 2))
         pooled = math.sqrt((statistics.variance(a) + statistics.variance(b)) / 2)
-        delta = statistics.mean(b) - statistics.mean(a)
-        resolved = max(b) < min(a) or min(b) > max(a) or abs(delta) > max(noise, 2 * pooled)
-        outcome = "within_noise"
-        if resolved and delta != 0:
-            improved = delta < 0 if specification.get("direction", "lower") == "lower" else delta > 0
-            outcome = "improved" if improved else "regressed"
+        paired_contrasts = []
+        for index in range(0, len(abba), 4):
+            block = abba[index:index + 4]
+            if len(block) == 4:
+                block_a = statistics.mean(run["metrics"][name] for run in block if run["variant"] == "A")
+                block_b = statistics.mean(run["metrics"][name] for run in block if run["variant"] == "B")
+                paired_contrasts.append(block_b - block_a)
+        paired_sd = statistics.stdev(paired_contrasts) if len(paired_contrasts) >= 2 else pooled
         headline = "median" if specification.get("run_statistic") == "maximum" else "mean"
         left, right = distribution(a), distribution(b)
+        mean_delta = right["mean"] - left["mean"]
+        headline_delta = right[headline] - left[headline]
+        ranges_separated = max(b) < min(a) or min(b) > max(a)
+        exceeds_noise = abs(headline_delta) > noise
+        exceeds_spread = ranges_separated or abs(headline_delta) > 2 * min(pooled, paired_sd)
+        resolved = exceeds_noise and exceeds_spread
+        outcome = "within_noise"
+        if resolved and headline_delta != 0:
+            improved = headline_delta < 0 if specification.get("direction", "lower") == "lower" else headline_delta > 0
+            outcome = "improved" if improved else "regressed"
         results[name] = {"unit": specification["unit"], "run_statistic": specification["run_statistic"],
                          "A": left, "B": right, "headline_statistic": headline,
+                         "headline_delta": headline_delta,
                          "headline_delta_percent": 100 * (right[headline] / left[headline] - 1) if left[headline] else None,
-                         "mean_delta": delta, "aa_resolution": noise, "aa_range": [min(aa), max(aa)],
-                         "twice_pooled_sd": 2 * pooled, "ranges_overlap": not (max(b) < min(a) or min(b) > max(a)),
+                         "mean_delta": mean_delta, "aa_resolution": noise, "aa_range": [min(aa), max(aa)],
+                         "twice_pooled_sd": 2 * pooled, "twice_paired_sd": 2 * paired_sd,
+                         "ranges_overlap": not ranges_separated,
                          "outcome": outcome}
     return {"status": "complete", "metrics": results,
             "scope": "Per-workload observations only; no compositor frame or whole-application speed claim"}
