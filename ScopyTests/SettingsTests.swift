@@ -27,18 +27,10 @@ final class SettingsTests: XCTestCase {
     // MARK: - Settings Concurrency Merge
 
     func testSavingAStaleDraftPersistsItsChangesWithoutRevertingTheNewHotkey() async throws {
-        let settingsDirectory = FileManager.default.temporaryDirectory
-            .appendingPathComponent("scopy-settings-merge-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: settingsDirectory, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: settingsDirectory) }
-        let suitePath = settingsDirectory.appendingPathComponent("settings").path
-
-        let store = SettingsStore(suiteName: suitePath)
-        let service = ClipboardServiceFactory.create(
-            databasePath: "file:scopy_settings_merge_\(UUID().uuidString)?mode=memory&cache=shared",
-            settingsStore: store
-        )
-        let viewModel = SettingsViewModel(service: service)
+        let stack = try await RealStack.service(start: false)
+        addTeardownBlock { await stack.tearDown() }
+        let store = stack.settingsStore
+        let viewModel = SettingsViewModel(service: stack.client)
         await viewModel.loadSettings()
         let baseline = viewModel.settings
 
@@ -51,7 +43,7 @@ final class SettingsTests: XCTestCase {
 
         await store.updateHotkey(keyCode: 777, modifiers: 888)
         let committed = try await viewModel.updateSettings(patch)
-        let reopened = SettingsStore(suiteName: suitePath)
+        let reopened = SettingsStore(suiteName: stack.root.appendingPathComponent("settings").path)
         let persisted = await reopened.load()
 
         XCTAssertEqual(persisted.maxItems, draft.maxItems)

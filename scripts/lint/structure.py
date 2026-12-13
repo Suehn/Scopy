@@ -128,6 +128,22 @@ def check_orphan_env_hooks(root: Path) -> list[dict]:
     return findings
 
 
+def check_test_pasteboard(root: Path) -> list[dict]:
+    """Service constructors already require a destination. Catch explicit shared destinations."""
+    shared = re.compile(
+        r"\bNSPasteboard\s*\.\s*general\b|"
+        r"\b(?:pasteboard|to|NSPasteboard)\s*[:=]\s*\.general\b|"
+        r'\bmonitorPasteboardName\s*:\s*(?:nil\b|"")'
+    )
+    return [
+        {"rule": "test-pasteboard", "path": f"{path.relative_to(root)}:{number}",
+         "detail": "Use RealStack.pasteboard or NSPasteboard.withUniqueName() in native tests"}
+        for path in sorted((root / "ScopyTests").rglob("*.swift"))
+        for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1)
+        if shared.search(line.split("//", 1)[0])
+    ]
+
+
 def check_zero_assertion_tests(root: Path) -> list[dict]:
     findings = []
     assert_re = re.compile(r"\b(XCTAssert\w*|XCTFail|XCTUnwrap|XCTExpectFailure|#expect|#require|assert\w*\(|expect\w*\()")
@@ -177,6 +193,7 @@ ALL_RULES = {
     "fortesting-outside-debug": check_fortesting_outside_debug,
     "module-partition": check_module_partition,
     "orphan-env-hooks": check_orphan_env_hooks,
+    "test-pasteboard": check_test_pasteboard,
     "zero-assertion-tests": check_zero_assertion_tests,
 }
 

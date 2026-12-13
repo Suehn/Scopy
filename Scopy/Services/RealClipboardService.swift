@@ -13,7 +13,7 @@ final class RealClipboardService: ClipboardServiceProtocol {
     init(
         databasePath: String? = nil,
         settingsStore: SettingsStore = .shared,
-        monitorPasteboardName: String? = nil,
+        monitorPasteboardName: String?,
         monitorPollingInterval: TimeInterval? = nil
     ) {
         self.backend = ClipboardBackend(
@@ -136,7 +136,7 @@ public enum ClipboardServiceFactory {
     public static func create(
         databasePath: String? = nil,
         settingsStore: SettingsStore = .shared,
-        monitorPasteboardName: String? = nil,
+        monitorPasteboardName: String?,
         monitorPollingInterval: TimeInterval? = nil
     ) -> ClipboardServiceProtocol {
         RealClipboardService(

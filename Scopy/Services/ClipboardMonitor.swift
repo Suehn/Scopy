@@ -213,7 +213,7 @@ public final class ClipboardMonitor {
     // MARK: - Lifecycle
 
     public convenience init(
-        pasteboard: NSPasteboard = .general,
+        pasteboard: NSPasteboard,
         pollingInterval: TimeInterval? = nil,
         ingestSpoolDirectory: URL? = nil,
         legacyIngestSpoolDirectory: URL? = nil

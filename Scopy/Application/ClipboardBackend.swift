@@ -234,7 +234,7 @@ actor ClipboardBackend {
     init(
         databasePath: String? = nil,
         settingsStore: SettingsStore = .shared,
-        monitorPasteboardName: String? = nil,
+        monitorPasteboardName: String?,
         monitorPollingInterval: TimeInterval? = nil,
         imageOptimizationInterlock: (@Sendable (ImageOptimizationInterlockPoint, UUID) async -> Void)? = nil
     ) {
