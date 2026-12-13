@@ -193,10 +193,8 @@ public final class ClipboardMonitor {
     private var captureReadStatusRevision: UInt64 = 0
     var onCaptureReadBlockedChanged: (@MainActor @Sendable (Bool, UInt64) -> Void)?
 
-    /// Test injection: delay applied before each envelope is processed.
-    var ingestProcessingDelay: Duration = .zero
-
     #if DEBUG
+    var beforeEnvelopeProcessingForTesting: (@Sendable () async -> Void)?
     var beforeDurablePersistenceForTesting: (@Sendable () async -> Void)?
     var isShuttingDownForTesting: Bool { shutdownTask != nil }
     var handledChangeCountForTesting: Int { handledChangeCount }
@@ -624,7 +622,9 @@ public final class ClipboardMonitor {
         var retryDelay: Duration = .zero
         while isMonitoring, monitoringSessionID == sessionID, !Task.isCancelled {
             let ingestDirectory = ingestSpoolDirectory
-            let processingDelay = ingestProcessingDelay
+            #if DEBUG
+            let beforeProcessing = beforeEnvelopeProcessingForTesting
+            #endif
             let wait = retryDelay
             let work = Task.detached(priority: .userInitiated) {
                 do {
@@ -632,11 +632,10 @@ public final class ClipboardMonitor {
                 } catch {
                     return IngestEnvelopeProcessor.Outcome.cancelled
                 }
-                return await IngestEnvelopeProcessor.buildContent(
-                    from: envelopeURL,
-                    ingestDirectory: ingestDirectory,
-                    delay: processingDelay
-                )
+                #if DEBUG
+                await beforeProcessing?()
+                #endif
+                return IngestEnvelopeProcessor.buildContent(from: envelopeURL, ingestDirectory: ingestDirectory)
             }
             activeEnvelopeWork = work
             publishIngestSnapshot()

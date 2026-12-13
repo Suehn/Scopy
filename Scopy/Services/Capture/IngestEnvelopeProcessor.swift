@@ -13,12 +13,8 @@ enum IngestEnvelopeProcessor {
 
     static func buildContent(
         from envelopeURL: URL,
-        ingestDirectory: URL,
-        delay: Duration
-    ) async -> Outcome {
-        if delay > .zero {
-            try? await Task.sleep(for: delay)
-        }
+        ingestDirectory: URL
+    ) -> Outcome {
         guard !Task.isCancelled else { return .cancelled }
 
         let envelope: IngestSpool.Envelope

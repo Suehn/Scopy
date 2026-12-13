@@ -219,8 +219,8 @@ final class CapturedPayloadTests: XCTestCase {
             ),
             in: directory
         )
-        let outcome = await IngestEnvelopeProcessor.buildContent(
-            from: envelopeURL, ingestDirectory: directory, delay: .zero
+        let outcome = IngestEnvelopeProcessor.buildContent(
+            from: envelopeURL, ingestDirectory: directory
         )
         guard case .content(let content) = outcome else {
             XCTFail("A persisted valid envelope must produce content")

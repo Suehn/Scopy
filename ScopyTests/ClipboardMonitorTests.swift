@@ -20,7 +20,7 @@ final class ClipboardMonitorTests: XCTestCase {
     }
 
     override func tearDown() async throws {
-        monitor.stopMonitoring()
+        await monitor.stopAndWait()
         monitor = nil
         pasteboard?.releaseGlobally()
         pasteboard = nil
@@ -1133,123 +1133,73 @@ final class ClipboardMonitorTests: XCTestCase {
         XCTAssertTrue(log.items.allSatisfy { $0.type == .text })
     }
 
-    func testLargeContentSurvivesPollingIntervalChange() async throws {
-        monitor.ingestProcessingDelay = .milliseconds(300)
-        monitor.setPollingInterval(0.1)
-
-        pasteboard.clearContents()
-        pasteboard.setString("Baseline \(UUID())", forType: .string)
+    func testChangingPollingIntervalPreservesThePendingImageAndFIFOOrder() async throws {
+        let gate = TestGate()
+        defer { gate.open() }
+        monitor.beforeEnvelopeProcessingForTesting = { await gate.wait() }
+        let log = collectContents()
+        defer { log.consumer?.cancel() }
         monitor.startMonitoring()
-
-        let expectation = XCTestExpectation(description: "Large content delivered after polling interval change")
-        let task = Task {
-            for await content in monitor.contentStream where content.type == .image {
-                if let envelopeURL = content.payload.ingest?.envelopeURL {
-                    self.acknowledgeAndCompleteEnvelope(envelopeURL)
-                }
-                expectation.fulfill()
-                break
-            }
-        }
-        defer { task.cancel() }
-
-        try await Task.sleep(nanoseconds: 100_000_000)
-        guard let tiffData = makeLargeSolidColorTIFFData() else {
-            XCTFail("Failed to generate large TIFF")
-            return
-        }
-
+        let image = try XCTUnwrap(makeLargeSolidColorTIFFData())
         pasteboard.clearContents()
-        pasteboard.setData(tiffData, forType: .tiff)
+        XCTAssertTrue(pasteboard.setData(image, forType: .tiff))
+        await monitor.checkClipboard()
+        await gate.waitForEntry()
+        XCTAssertEqual(pendingEnvelopeCount(), 1)
 
-        try await Task.sleep(nanoseconds: 150_000_000)
         monitor.setPollingInterval(0.2)
+        pasteboard.clearContents()
+        XCTAssertTrue(pasteboard.setString("small", forType: .string))
+        await monitor.checkClipboard()
+        gate.open()
 
-        await fulfillment(of: [expectation], timeout: 5.0)
-        await waitForCondition(timeout: 2.0, pollInterval: 0.05, {
-            self.pendingEnvelopeCount() == 0
-        }, message: "Ingest envelopes should be acknowledged after delivery")
+        await waitForCondition { log.items.last?.plainText == "small" }
+        XCTAssertEqual(log.items.map(\.type), [.image, .text])
+        XCTAssertEqual(pendingEnvelopeCount(), 0)
     }
 
-    func testPendingLargeContentReplaysAfterMonitorRestart() async throws {
-        monitor.ingestProcessingDelay = .seconds(2)
-        monitor.setPollingInterval(0.1)
-
-        pasteboard.clearContents()
-        pasteboard.setString("Baseline \(UUID())", forType: .string)
+    func testRestartReplaysTheUndeliveredImageOnceBeforeNewCopies() async throws {
+        let gate = TestGate()
+        defer { gate.open() }
+        monitor.beforeEnvelopeProcessingForTesting = { await gate.wait() }
+        let log = collectContents()
+        defer { log.consumer?.cancel() }
         monitor.startMonitoring()
-
-        try await Task.sleep(nanoseconds: 100_000_000)
-        guard let tiffData = makeLargeSolidColorTIFFData() else {
-            XCTFail("Failed to generate large TIFF")
-            return
-        }
-
+        let image = try XCTUnwrap(makeLargeSolidColorTIFFData())
         pasteboard.clearContents()
-        pasteboard.setData(tiffData, forType: .tiff)
-
-        await waitForCondition(timeout: 5.0, pollInterval: 0.05, {
-            self.pendingEnvelopeCount() > 0
-        }, message: "Pending envelope should be persisted before restart")
+        XCTAssertTrue(pasteboard.setData(image, forType: .tiff))
+        await monitor.checkClipboard()
+        await gate.waitForEntry()
         monitor.stopMonitoring()
-
-        monitor.ingestProcessingDelay = .zero
-        let expectation = XCTestExpectation(description: "Pending envelope replayed after restart")
-        let task = Task {
-            for await content in monitor.contentStream where content.type == .image {
-                if let envelopeURL = content.payload.ingest?.envelopeURL {
-                    self.acknowledgeAndCompleteEnvelope(envelopeURL)
-                }
-                expectation.fulfill()
-                break
-            }
-        }
-        defer { task.cancel() }
-
+        XCTAssertTrue(log.items.isEmpty)
+        XCTAssertEqual(pendingEnvelopeCount(), 1)
+        gate.open()
         monitor.startMonitoring()
-
-        await fulfillment(of: [expectation], timeout: 5.0)
-        await waitForCondition(timeout: 2.0, pollInterval: 0.05, {
-            self.pendingEnvelopeCount() == 0
-        }, message: "Replayed ingest envelope should be acknowledged after storage")
+        pasteboard.clearContents()
+        XCTAssertTrue(pasteboard.setString("after restart", forType: .string))
+        await monitor.checkClipboard()
+        await waitForCondition { log.items.last?.plainText == "after restart" }
+        XCTAssertEqual(log.items.map(\.type), [.image, .text])
+        XCTAssertEqual(gate.entered, 2, "The cancelled worker cannot publish the old session's capture")
+        XCTAssertEqual(pendingEnvelopeCount(), 0)
     }
 
     func testLargeTIFFConversionEmitsPNGPayloadFile() async throws {
-        monitor.setPollingInterval(0.1)
-
-        pasteboard.clearContents()
-        pasteboard.setString("Baseline \(UUID())", forType: .string)
+        let tiff = try XCTUnwrap(makeLargeNoisyTIFFData())
         monitor.startMonitoring()
-
-        let expectation = XCTestExpectation(description: "Large TIFF converted to PNG payload file")
-        let task = Task {
-            for await content in monitor.contentStream where content.type == .image {
-                guard case .file(let file) = content.payload.storage else { continue }
-                let data = try? Data(contentsOf: file.url)
-                XCTAssertTrue(self.isLikelyPNG(data ?? Data()), "Emitted file payload should contain PNG bytes")
-                XCTAssertEqual(content.sizeBytes, data?.count)
-                if let envelopeURL = content.payload.ingest?.envelopeURL {
-                    self.acknowledgeAndCompleteEnvelope(envelopeURL)
-                }
-                expectation.fulfill()
-                break
-            }
-        }
-        defer { task.cancel() }
-
-        try await Task.sleep(nanoseconds: 100_000_000)
-        guard let tiffData = makeLargeNoisyTIFFData() else {
-            XCTFail("Failed to generate noisy TIFF")
-            return
-        }
-
         pasteboard.clearContents()
-        pasteboard.setData(tiffData, forType: .tiff)
-
-        await fulfillment(of: [expectation], timeout: 5.0)
-        await waitForCondition(timeout: 2.0, pollInterval: 0.05, {
-            self.pendingEnvelopeCount() == 0
-        }, message: "Envelope should be acknowledged after validation")
+        XCTAssertTrue(pasteboard.setData(tiff, forType: .tiff))
+        let received = await captureClipboard()
+        let content = try XCTUnwrap(received)
+        guard case .file(let file) = content.payload.storage else {
+            return XCTFail("A large PNG should be delivered as a file")
+        }
+        let png = try Data(contentsOf: file.url)
+        XCTAssertEqual(content.type, .image)
+        XCTAssertTrue(isLikelyPNG(png))
+        XCTAssertEqual(content.sizeBytes, png.count)
+        acknowledgeAndCompleteEnvelope(try XCTUnwrap(content.payload.ingest?.envelopeURL))
+        XCTAssertEqual(pendingEnvelopeCount(), 0)
     }
 
     func testEnvelopeWhosePayloadIsGoneIsQuarantinedAndLaterCapturesContinue() async throws {
@@ -1313,47 +1263,29 @@ final class ClipboardMonitorTests: XCTestCase {
 
 
     func testOwnWriteDuringSuspendedCaptureIsNotRecaptured() async throws {
-        monitor.setPollingInterval(5.0)
+        let gate = TestGate()
+        defer { gate.open() }
+        monitor.beforeDurablePersistenceForTesting = { await gate.wait() }
         monitor.startMonitoring()
         let log = collectContents()
         defer { log.consumer?.cancel() }
 
-        let external = "External copy \(UUID())"
+        let external = String(repeating: "L", count: 60 * 1024)
         pasteboard.clearContents()
-        pasteboard.setString(external, forType: .string)
-
-        // The capture suspends while its text is processed off the main actor; Scopy writes then.
+        XCTAssertTrue(pasteboard.setString(external, forType: .string))
         let capture = Task { await monitor.checkClipboard() }
-        await Task.yield()
-        try monitor.copyToClipboard(text: "Scopy paste-back \(UUID())")
+        await gate.waitForEntry()
+        try monitor.copyToClipboard(text: "Scopy paste-back")
+        gate.open()
         await capture.value
-
-        await monitor.checkClipboard()
-        try await Task.sleep(nanoseconds: 200_000_000)
-
-        XCTAssertEqual(log.items.map(\.plainText), [external])
-    }
-
-    func testSlowLargeCaptureStillPrecedesLaterSmallCapture() async throws {
-        monitor.ingestProcessingDelay = .milliseconds(300)
-        monitor.setPollingInterval(5.0)
-        monitor.startMonitoring()
-        let log = collectContents()
-        defer { log.consumer?.cancel() }
-
-        let large = String(repeating: "L", count: 60 * 1024)
-        pasteboard.clearContents()
-        pasteboard.setString(large, forType: .string)
         await monitor.checkClipboard()
 
         pasteboard.clearContents()
-        pasteboard.setString("small", forType: .string)
+        XCTAssertTrue(pasteboard.setString("next external copy", forType: .string))
         await monitor.checkClipboard()
-
-        await waitForCondition(timeout: 3.0, pollInterval: 0.05, {
-            log.items.count == 2
-        }, message: "Both captures should be delivered")
-        XCTAssertEqual(log.items.map(\.sizeBytes), [large.utf8.count, "small".utf8.count])
+        await waitForCondition { log.items.last?.plainText == "next external copy" }
+        XCTAssertEqual(log.items.count, 2, "Pasting back must not generate another capture")
+        XCTAssertEqual(log.items.first?.plainText, external)
     }
 
     @MainActor

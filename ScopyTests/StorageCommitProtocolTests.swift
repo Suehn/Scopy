@@ -541,7 +541,7 @@ final class StorageCommitProtocolTests: XCTestCase {
             [early, legacy, late].map(\.lastPathComponent)
         )
 
-        let outcome = await IngestEnvelopeProcessor.buildContent(from: early, ingestDirectory: spool, delay: .zero)
+        let outcome = IngestEnvelopeProcessor.buildContent(from: early, ingestDirectory: spool)
         guard case .content(let content) = outcome else { return XCTFail("A valid envelope must produce content") }
         let storage = try await makeStorage(prefix: "scopy-ingest-capture-time")
         let stored = try await storage.upsertItem(content)
@@ -685,8 +685,8 @@ final class StorageCommitProtocolTests: XCTestCase {
             ),
             in: directory
         )
-        let outcome = await IngestEnvelopeProcessor.buildContent(
-            from: envelopeURL, ingestDirectory: directory, delay: .zero
+        let outcome = IngestEnvelopeProcessor.buildContent(
+            from: envelopeURL, ingestDirectory: directory
         )
         guard case .content(let content) = outcome else {
             XCTFail("A persisted valid envelope must produce content")
