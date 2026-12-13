@@ -18,7 +18,10 @@ def results(nodes):
             yield from results(node.get("children", []))
 
 
-def main(log, *selected):
+def main(log, target, *quick_suites):
+    if target not in {"test-quick", "test-unit"} or not quick_suites:
+        sys.exit("Run make test-quick or make test-unit with a non-empty QUICK_SUITES list.")
+    selected = quick_suites if target == "test-quick" else ()
     # Parallel XCTest output interleaves stdout and stderr, even mid-case.
     # Only the structured result contains the reliable per-test verdicts.
     paths = re.findall(r"^\s*(/[^\n]+\.xcresult)\s*$", Path(log).read_text(errors="replace"), re.M)
@@ -28,7 +31,7 @@ def main(log, *selected):
         "xcrun", "xcresulttool", "get", "test-results", "tests", "--path", paths[-1]
     ]))
     inventory = [(suite, name) for _, _, suite, name, _ in native_cases(Path("."))]
-    missing = set(selected).difference(suite for suite, _ in inventory)
+    missing = set(quick_suites).difference(suite for suite, _ in inventory)
     if missing:
         sys.exit(f"Unknown native suites: {sorted(missing)}. Update test-quick in Makefile.")
     expected = collections.Counter(

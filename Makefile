@@ -54,10 +54,14 @@ clean:
 # =================== 测试命令 ===================
 
 
-# Both use the same strict build. The short loop exercises real service, recovery, search and UI boundaries.
-test-quick: SUITES := ScopyWorkflowTests StorageCrashRecoveryTests SearchBackendConsistencyTests \
-	AppStateTests HistoryListStateTests HistoryListRowUpdateTests SettingsTests MarkdownRenderingTests
-test-unit: SUITES :=
+# The full run also checks that every quick suite is present, without executing it twice.
+QUICK_SUITES := ScopyWorkflowTests ClipboardCopyContractTests StorageCrashRecoveryTests \
+	SearchBackendConsistencyTests SearchWindowTests AppStateTests HistoryListStateTests \
+	HistoryListRowUpdateTests SettingsTests MarkdownRenderingTests WebViewLifecycleTests
+# Larger pools add host and WebKit contention. Leave smaller Macs at their CPU count.
+NATIVE_WORKERS = $(shell getconf _NPROCESSORS_ONLN | awk '{print ($$1 > 10 ? 10 : $$1)}')
+test-quick: override SUITES := $(QUICK_SUITES)
+test-unit: override SUITES :=
 test-unit test-quick: markdown-assets-verify setup
 	@echo "Running $(if $(SUITES),selected,all) native tests (Swift 6; any Swift warning fails)..."
 	@mkdir -p $(LOG_DIR)
@@ -66,12 +70,12 @@ test-unit test-quick: markdown-assets-verify setup
 		-scheme Scopy \
 		-destination platform=macOS \
 		$(if $(SUITES),$(addprefix -only-testing:ScopyTests/,$(SUITES)),-only-testing:ScopyTests) \
-		-parallel-testing-enabled YES -maximum-parallel-testing-workers 10 \
+		-parallel-testing-enabled YES -parallel-testing-worker-count $(NATIVE_WORKERS) \
 		-derivedDataPath $(DERIVED_DATA_BASE)/Scopy-Tests \
 		SWIFT_TREAT_WARNINGS_AS_ERRORS=YES \
 		$(VERSION_ARGS) \
 		2>&1 | tee $(LOG_DIR)/$@.log'
-	@python3 scripts/verify-native-tests.py $(LOG_DIR)/$@.log $(SUITES)
+	@python3 scripts/verify-native-tests.py $(LOG_DIR)/$@.log $@ $(QUICK_SUITES)
 
 # 运行 release 配置的快照性能校验（ScopyBench + 阈值断言）
 test-snapshot-perf-release: setup
