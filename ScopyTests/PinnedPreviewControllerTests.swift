@@ -234,71 +234,16 @@ final class PinnedPreviewControllerTests: XCTestCase {
 
     // MARK: - Reconciliation
 
-    func testPinnedPreviewSurvivesAnUnrelatedItemsDeletion() {
-        let item = Self.makeItem()
-        pin(item: item)
-
-        controller.reconcile(snapshot: Self.snapshot(deleted: [UUID()]))
-
-        XCTAssertTrue(controller.isPinned(itemID: item.id), "Another row disappearing must not close the pinned preview")
-    }
-
-    func testPinnedPreviewClosesWhenItsItemIsDeleted() {
-        let item = Self.makeItem()
-        pin(item: item)
-
-        controller.reconcile(snapshot: Self.snapshot(deleted: [item.id]))
-
-        XCTAssertFalse(controller.isPinned(itemID: item.id))
-    }
-
     func testPinnedPreviewClosesWhenItsPayloadIsReplaced() {
         let item = Self.makeItem()
         pin(item: item)
 
-        let replaced = ClipboardItemDTO(
-            id: item.id,
-            type: .text,
-            contentHash: "replacement-hash",
-            plainText: "replacement",
-            note: nil,
-            appBundleID: nil,
-            createdAt: item.createdAt,
-            lastUsedAt: item.lastUsedAt,
-            isPinned: false,
-            sizeBytes: 11,
-            fileSizeBytes: nil,
-            thumbnailPath: nil,
-            storageRef: nil,
-            useCount: item.useCount
-        )
+        let replaced = Self.makeItem(id: item.id, contentHash: "replacement-hash")
         controller.reconcile(
             snapshot: Self.snapshot(knownRevisions: [item.id: ClipboardItemContentRevision(item: replaced)])
         )
 
         XCTAssertFalse(controller.isPinned(itemID: item.id), "The window shows a snapshot; a superseded revision must not stay up")
-    }
-
-    func testPinnedPreviewClosesWhenClearRemovesIt() {
-        let item = Self.makeItem()
-        pin(item: item)
-
-        controller.reconcile(
-            snapshot: Self.snapshot(deleted: [item.id])
-        )
-
-        XCTAssertFalse(controller.isPinned(itemID: item.id))
-    }
-
-    func testPinnedPreviewSurvivesAClearItWasPinnedThrough() {
-        let item = Self.makeItem()
-        pin(item: item)
-
-        controller.reconcile(
-            snapshot: Self.snapshot(deleted: [UUID()])
-        )
-
-        XCTAssertTrue(controller.isPinned(itemID: item.id), "A pinned item that survived Clear All keeps its window")
     }
 
     /// With history at its max-items limit every capture deletes a row, so once the tombstone
@@ -322,11 +267,17 @@ final class PinnedPreviewControllerTests: XCTestCase {
         pin(item: item)
         controller.reconcile(snapshot: viewModel.contentRevisionReconciliationSnapshot)
 
+        // Both previews are open, but only one item is pinned in history.
+        let unpinned = try XCTUnwrap(viewModel.items.first { !$0.isPinned })
+        pin(item: unpinned)
+        XCTAssertTrue(controller.isPinned(itemID: unpinned.id))
+
         // One committed clear fills the tombstone registry.
         try await stack.client.clearAll()
         await viewModel.handleEvent(try await stack.nextHistoryEvent())
         controller.reconcile(snapshot: viewModel.contentRevisionReconciliationSnapshot)
         XCTAssertTrue(controller.isPinned(itemID: item.id))
+        XCTAssertFalse(controller.isPinned(itemID: unpinned.id))
         for id in laterDeletions {
             _ = try await stack.client.delete(itemID: id)
             await viewModel.handleEvent(try await stack.nextHistoryEvent())
@@ -359,61 +310,21 @@ final class PinnedPreviewControllerTests: XCTestCase {
         )
     }
 
-    func testClosesWhenThereIsNoCausingEvent() {
-        XCTAssertTrue(
+    func testOnlyClicksInThePinnedPreviewCanMoveFocusWithoutClosingHistory() {
+        let preview = makeWindow(), other = makeWindow()
+        func closes(_ event: NSEvent.EventType?, window: NSWindow?) -> Bool {
             FloatingPanelDismissPolicy.closesOnResignKey(
-                eventType: nil,
-                eventWindow: nil,
-                isPinnedPreviewWindow: { _ in true }
-            )
-        )
-    }
-
-    func testClosesForNonMouseEvents() {
-        XCTAssertTrue(
-            FloatingPanelDismissPolicy.closesOnResignKey(
-                eventType: .keyDown,
-                eventWindow: makeWindow(),
-                isPinnedPreviewWindow: { _ in true }
-            ),
-            "Only a click into the pinned preview is exempt"
-        )
-    }
-
-    func testClosesWhenTheClickLandedOutsideAnyScopyWindow() {
-        XCTAssertTrue(
-            FloatingPanelDismissPolicy.closesOnResignKey(
-                eventType: .leftMouseDown,
-                eventWindow: nil,
-                isPinnedPreviewWindow: { _ in true }
-            ),
-            "A click with no window of ours behind it means focus left Scopy"
-        )
-    }
-
-    func testStaysOpenWhenTheClickLandedInThePinnedPreviewWindow() {
-        let window = makeWindow()
-        for type in [NSEvent.EventType.leftMouseDown, .rightMouseDown, .otherMouseDown] {
-            XCTAssertFalse(
-                FloatingPanelDismissPolicy.closesOnResignKey(
-                    eventType: type,
-                    eventWindow: window,
-                    isPinnedPreviewWindow: { $0 === window }
-                ),
-                "Interacting with the pinned preview must not close the history panel (\(type.rawValue))"
+                eventType: event, eventWindow: window, isPinnedPreviewWindow: { $0 === preview }
             )
         }
-    }
 
-    func testClosesWhenTheClickLandedInADifferentScopyWindow() {
-        XCTAssertTrue(
-            FloatingPanelDismissPolicy.closesOnResignKey(
-                eventType: .leftMouseDown,
-                eventWindow: makeWindow(),
-                isPinnedPreviewWindow: { _ in false }
-            ),
-            "Only the pinned preview is exempt; other windows keep the previous behaviour"
-        )
+        XCTAssertTrue(closes(nil, window: nil))
+        XCTAssertTrue(closes(.keyDown, window: preview))
+        for click in [NSEvent.EventType.leftMouseDown, .rightMouseDown, .otherMouseDown] {
+            XCTAssertFalse(closes(click, window: preview), "\(click)")
+            XCTAssertTrue(closes(click, window: other), "\(click)")
+            XCTAssertTrue(closes(click, window: nil), "\(click)")
+        }
     }
 
     // MARK: - Helpers

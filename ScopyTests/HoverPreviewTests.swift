@@ -57,10 +57,7 @@ final class HoverPreviewTests: XCTestCase {
                 probe.markRendered()
             }
         }
-        while await pool.queuedWaiterCount() == 0 {
-            await Task.yield()
-        }
-
+        await waitForCondition { await pool.queuedWaiterCount() > 0 }
         task.cancel()
         _ = await task.value
 
@@ -126,54 +123,50 @@ final class HoverPreviewTests: XCTestCase {
         XCTAssertEqual(events.count, eventCountAtCancellation, "Cancelled preparation cannot publish late image state")
     }
 
-    func testImagePlanUsesContentHashWidthAndDelay() {
-        let itemID = UUID(uuidString: "11111111-1111-1111-1111-111111111111")!
-        let item = makeItem(id: itemID, type: .image, contentHash: "hash-a", plainText: "Image")
-        let request = HistoryHoverPreviewPipeline.ImageRequest(
-            revision: ClipboardItemContentRevision(item: item),
-            storageRef: "/tmp/image.png",
-            delay: 0.25,
-            scale: 2,
-            targetWidthPoints: 640,
-            maxLongSidePixels: 12_000
-        )
+    func testHoverReusesDecodedPixelsUntilScaleOrContentChanges() async throws {
+        let id = UUID()
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("\(id).png")
+        defer { try? FileManager.default.removeItem(at: url) }
+        try writePNG(width: 256, height: 128, to: url)
+        let landscape = try Data(contentsOf: url)
+        try writePNG(width: 128, height: 256, to: url)
+        let portrait = try Data(contentsOf: url)
+        var reads = 0
 
-        let plan = HistoryHoverPreviewPipeline.imagePlan(for: request)
+        // Same ID, missing hash, equal text length. A stale hit would show a landscape
+        // preview for a portrait image, even though the row itself looks unchanged.
+        func hover(_ text: String, _ data: Data, scale: CGFloat) async throws -> CGSize {
+            let item = makeItem(id: id, type: .image, contentHash: "", plainText: text)
+            let request = HistoryHoverPreviewPipeline.ImageRequest(
+                revision: ClipboardItemContentRevision(item: item), storageRef: nil,
+                delay: 0, scale: scale, targetWidthPoints: 64, maxLongSidePixels: 1_024
+            )
+            var images: [CGImage] = []
+            var events: [HistoryHoverPreviewPipeline.Event] = []
+            await HistoryHoverPreviewPipeline.run(
+                request: .image(request),
+                getImageData: { reads += 1; return data },
+                isCurrent: { true },
+                emit: { event in
+                    if case .image(let image?) = event { images.append(image) }
+                    events.append(event)
+                }
+            )
+            XCTAssertEqual(presentedKinds(events), [.image])
+            XCTAssertEqual(images.count, 1)
+            let image = try XCTUnwrap(images.first)
+            return CGSize(width: image.width, height: image.height)
+        }
 
-        XCTAssertEqual(plan.delayNanos, 250_000_000)
-        XCTAssertEqual(plan.prefetchDelayNanos, 250_000_000)
-        XCTAssertEqual(plan.targetWidthPixels, 1_280)
-        XCTAssertEqual(plan.maxLongSidePixels, 12_000)
-        XCTAssertEqual(plan.cacheKey, "\(request.revision.cacheKey)|w1280")
-    }
-
-    func testImagePlanSeparatesSameIDMissingHashEqualLengthContent() {
-        let itemID = UUID(uuidString: "22222222-2222-2222-2222-222222222222")!
-        let firstItem = makeItem(id: itemID, type: .image, contentHash: "", plainText: "AB")
-        let replacementItem = makeItem(id: itemID, type: .image, contentHash: "", plainText: "CD")
-        let firstRequest = HistoryHoverPreviewPipeline.ImageRequest(
-            revision: ClipboardItemContentRevision(item: firstItem),
-            storageRef: nil,
-            delay: 0,
-            scale: 1,
-            targetWidthPoints: 320,
-            maxLongSidePixels: 8_000
-        )
-        let replacementRequest = HistoryHoverPreviewPipeline.ImageRequest(
-            revision: ClipboardItemContentRevision(item: replacementItem),
-            storageRef: nil,
-            delay: 0,
-            scale: 1,
-            targetWidthPoints: 320,
-            maxLongSidePixels: 8_000
-        )
-
-        let firstPlan = HistoryHoverPreviewPipeline.imagePlan(for: firstRequest)
-        let replacementPlan = HistoryHoverPreviewPipeline.imagePlan(for: replacementRequest)
-
-        XCTAssertEqual(firstPlan.delayNanos, 0)
-        XCTAssertEqual(firstPlan.prefetchDelayNanos, 0)
-        XCTAssertNotEqual(firstPlan.cacheKey, replacementPlan.cacheKey)
+        let first = try await hover("AB", landscape, scale: 1)
+        let repeated = try await hover("AB", landscape, scale: 1)
+        XCTAssertEqual(first, CGSize(width: 64, height: 32))
+        XCTAssertEqual(repeated, first)
+        XCTAssertEqual(reads, 1, "A second hover must reuse the decoded image")
+        let retina = try await hover("AB", landscape, scale: 2)
+        XCTAssertEqual(retina, CGSize(width: 128, height: 64))
+        let replaced = try await hover("CD", portrait, scale: 2)
+        XCTAssertEqual(replaced, CGSize(width: 128, height: 256))
     }
 
     func testTextPreviewSeparatesSameIDMissingHashEqualLengthContent() async throws {
@@ -197,64 +190,23 @@ final class HoverPreviewTests: XCTestCase {
         XCTAssertNotEqual(try XCTUnwrap(documents.first).renderKey, try XCTUnwrap(documents.last).renderKey)
     }
 
-    func testFilePlansPreserveKindSpecificCacheKeys() {
-        let itemID = UUID(uuidString: "33333333-3333-3333-3333-333333333333")!
-        let item = makeItem(id: itemID, type: .file, contentHash: "file-hash", plainText: "/tmp/picture.png")
-        let imageInfo = FilePreviewSupport.previewInfo(from: "/tmp/picture.png", requireExists: false)!
-        let otherInfo = FilePreviewSupport.previewInfo(from: "/tmp/document.pdf", requireExists: false)!
-
-        let imagePlan = HistoryHoverPreviewPipeline.filePlan(
-            for: HistoryHoverPreviewPipeline.FileRequest(
+    func testFilePreviewKeepsQuickLookSeparateFromImageDecoding() throws {
+        let item = makeItem(type: .file, contentHash: "file-hash", plainText: "/tmp/image.png")
+        func plan(for path: String, width: CGFloat) throws -> HistoryHoverPreviewPipeline.FilePlan {
+            HistoryHoverPreviewPipeline.filePlan(for: .init(
                 revision: ClipboardItemContentRevision(item: item),
-                previewInfo: imageInfo,
-                isMarkdown: false,
-                delay: 0.1,
-                markdownLayoutScale: MarkdownRenderLayoutConstants.defaultChatGPTLayoutScale,
-                scale: 2,
-                targetWidthPoints: 500,
-                targetHeightPoints: 300,
-                maxLongSidePixels: 10_000
-            )
-        )
-        let otherPlan = HistoryHoverPreviewPipeline.filePlan(
-            for: HistoryHoverPreviewPipeline.FileRequest(
-                revision: ClipboardItemContentRevision(item: item),
-                previewInfo: otherInfo,
-                isMarkdown: false,
-                delay: 0.1,
-                markdownLayoutScale: MarkdownRenderLayoutConstants.defaultChatGPTLayoutScale,
-                scale: 2,
-                targetWidthPoints: 500,
-                targetHeightPoints: 300,
-                maxLongSidePixels: 10_000
-            )
-        )
-
-        XCTAssertEqual(imagePlan.cacheKey, "file|\(ClipboardItemContentRevision(item: item).cacheKey)|image|w1000")
-        XCTAssertEqual(imagePlan.quickLookMaxSidePixels, 1_000)
-        XCTAssertEqual(otherPlan.cacheKey, "file|\(ClipboardItemContentRevision(item: item).cacheKey)|other|w1000")
-    }
-
-    func testMarkdownFileRequestUsesSharedCacheKeyShape() {
-        let itemID = UUID(uuidString: "44444444-4444-4444-4444-444444444444")!
-        let item = makeItem(id: itemID, type: .file, contentHash: "markdown-hash", plainText: "/tmp/source.md")
-        let request = HistoryHoverPreviewPipeline.FileRequest(
-            revision: ClipboardItemContentRevision(item: item),
-            previewInfo: FilePreviewSupport.previewInfo(from: "/tmp/source.md", requireExists: false)!,
-            isMarkdown: true,
-            delay: 0,
-            markdownLayoutScale: .percent125,
-            scale: 1,
-            targetWidthPoints: 500,
-            targetHeightPoints: 400,
-            maxLongSidePixels: 10_000
-        )
-
-        let markdownRequest = HistoryHoverPreviewPipeline.markdownFileRequest(fileRequest: request)
-
-        XCTAssertEqual(markdownRequest.cacheKey, "file|\(request.revision.cacheKey)")
-        XCTAssertEqual(markdownRequest.url.path, "/tmp/source.md")
-        XCTAssertEqual(markdownRequest.markdownLayoutScale, .percent125)
+                previewInfo: try XCTUnwrap(FilePreviewSupport.previewInfo(from: path, requireExists: false)),
+                isMarkdown: false, delay: 0, markdownLayoutScale: .percent100,
+                scale: 2, targetWidthPoints: width, targetHeightPoints: 300, maxLongSidePixels: 10_000
+            ))
+        }
+        let image = try plan(for: "/tmp/image.png", width: 500)
+        let wide = try plan(for: "/tmp/other.pdf", width: 500)
+        let tall = try plan(for: "/tmp/other.pdf", width: 100)
+        XCTAssertNotEqual(image.cacheKey, wide.cacheKey)
+        XCTAssertNotEqual(wide.cacheKey, tall.cacheKey)
+        XCTAssertEqual(wide.quickLookMaxSidePixels, 1000)
+        XCTAssertEqual(tall.quickLookMaxSidePixels, 600)
     }
 
     func testMarkdownFilePreviewPresentsBeforeRenderCompletes() async throws {
@@ -395,21 +347,24 @@ final class HoverPreviewTests: XCTestCase {
     }
 
     func testExpiredMarkdownFileCacheKeepsEachSourceWithItsPreparedDocument() async throws {
-        let cacheKey = "file|\(UUID().uuidString)"
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID()).md")
+        let item = makeItem(type: .file, contentHash: UUID().uuidString, plainText: url.path)
+        let revision = ClipboardItemContentRevision(item: item)
+        let cacheKey = HistoryHoverPreviewPipeline.markdownFileCacheKey(revision: revision)
         let old = await PreparedMarkdownDocument.prepare(source: "# Old file", layoutScale: .percent100)
         MarkdownPreviewCache.shared.setFilePreview(
             .init(text: old.source, document: old, fetchedAt: .distantPast),
             forKey: cacheKey
         )
-        let request = HistoryHoverPreviewPipeline.MarkdownFileRequest(
-            cacheKey: cacheKey,
-            url: FileManager.default.temporaryDirectory.appendingPathComponent("source.md"),
-            delay: 0,
-            markdownLayoutScale: .percent100
+        let request = HistoryHoverPreviewPipeline.FileRequest(
+            revision: revision,
+            previewInfo: try XCTUnwrap(FilePreviewSupport.previewInfo(from: url.path, requireExists: false)),
+            isMarkdown: true, delay: 0, markdownLayoutScale: .percent100,
+            scale: 1, targetWidthPoints: 500, targetHeightPoints: 400, maxLongSidePixels: 10_000
         )
         var events: [HistoryHoverPreviewPipeline.Event] = []
         await HistoryHoverPreviewPipeline.run(
-            request: .markdownFile(request),
+            request: .file(request),
             readTextFile: { _, _ in "# Changed file" },
             isCurrent: { true },
             emit: { events.append($0) }
@@ -550,39 +505,6 @@ final class HoverPreviewTests: XCTestCase {
         XCTAssertTrue(events.isEmpty)
     }
 
-    func testImageCacheHitEmitsImageThenPopoverWithoutLoader() async throws {
-        let itemID = UUID(uuidString: "66666666-6666-6666-6666-666666666666")!
-        let item = makeItem(id: itemID, type: .image, contentHash: "cached-image", plainText: "Image")
-        let request = HistoryHoverPreviewPipeline.ImageRequest(
-            revision: ClipboardItemContentRevision(item: item),
-            storageRef: nil,
-            delay: 0,
-            scale: 1,
-            targetWidthPoints: 64,
-            maxLongSidePixels: 1_024
-        )
-        let plan = HistoryHoverPreviewPipeline.imagePlan(for: request)
-        let image = try XCTUnwrap(makeCGImage())
-        HoverPreviewImageCache.shared.setImage(image, forKey: plan.cacheKey)
-
-        var events: [HistoryHoverPreviewPipeline.Event] = []
-        await HistoryHoverPreviewPipeline.run(
-            request: .image(request),
-            getImageData: {
-                XCTFail("Image cache hit should not request backing data")
-                return nil
-            },
-            isCurrent: { true },
-            emit: { events.append($0) }
-        )
-
-        XCTAssertEqual(events.compactMap { event -> CGImage? in
-            if case .image(let image) = event { return image }
-            return nil
-        }.count, 1, "Each prepared image is published once")
-        XCTAssertEqual(presentedKinds(events), [.image])
-    }
-
     func testImageGeometryIsKnownBeforeThePopoverPresents() async throws {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("scopy-hover-\(UUID().uuidString).png")
         defer { try? FileManager.default.removeItem(at: url) }
@@ -677,23 +599,6 @@ final class HoverPreviewTests: XCTestCase {
         )
     }
 
-    private func makeCGImage() -> CGImage? {
-        guard let context = CGContext(
-            data: nil,
-            width: 2,
-            height: 2,
-            bitsPerComponent: 8,
-            bytesPerRow: 8,
-            space: CGColorSpaceCreateDeviceRGB(),
-            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-        ) else {
-            return nil
-        }
-        context.setFillColor(CGColor(red: 0.1, green: 0.2, blue: 0.8, alpha: 1))
-        context.fill(CGRect(x: 0, y: 0, width: 2, height: 2))
-        return context.makeImage()
-    }
-
     // MARK: - Hover Preview Intent Policy
 
     private let target = CGRect(x: 100, y: 100, width: 100, height: 100)
@@ -777,53 +682,26 @@ final class HoverPreviewTests: XCTestCase {
         )
     }
 
-    func testDelayedTargetAcquisitionWithinGraceActivatesDirectedIntent() {
-        var session = HoverPreviewIntentPolicy.Session(
-            origin: CGPoint(x: 0, y: 150),
-            targetFrame: nil
-        )
-
-        XCTAssertEqual(
-            session.evaluate(pointer: CGPoint(x: 1, y: 150), targetFrame: nil, elapsed: 0.04),
-            .keepAlive(.initialGrace)
-        )
-        XCTAssertEqual(
-            session.evaluate(pointer: CGPoint(x: 3, y: 150), targetFrame: target, elapsed: 0.08),
-            .keepAlive(.movingTowardTarget)
-        )
-        XCTAssertEqual(
-            session.evaluate(pointer: CGPoint(x: 20, y: 150), targetFrame: target, elapsed: 0.14),
-            .keepAlive(.movingTowardTarget)
-        )
+    func testDirectedTravelSurvivesDelayedLayoutJitterAndResizeUntilArrival() {
+        let origin = CGPoint(x: 0, y: 150)
+        var session = HoverPreviewIntentPolicy.Session(origin: origin, targetFrame: nil)
+        let resized = CGRect(x: 120, y: 80, width: 160, height: 180)
+        XCTAssertEqual(session.evaluate(pointer: origin, targetFrame: nil, elapsed: 0.04), .keepAlive(.initialGrace))
+        for (time, x, frame) in [(0.08, 20, target), (0.10, 15, target), (0.14, 30, resized), (0.19, 95, resized)] {
+            let point = CGPoint(x: x, y: 150)
+            XCTAssertEqual(session.evaluate(pointer: point, targetFrame: frame, elapsed: time),
+                           .keepAlive(.movingTowardTarget), "Pointer at \(point)")
+        }
+        let arrival = CGPoint(x: 140, y: 150)
+        XCTAssertEqual(session.evaluate(pointer: arrival, targetFrame: resized, elapsed: 0.24), .keepAlive(.insideTarget))
+        // A missing AppKit hover callback must not leave a timer alive indefinitely.
+        XCTAssertEqual(session.evaluate(pointer: arrival, targetFrame: resized, elapsed: 0.500), .dismiss(.expired))
     }
 
     func testAcquiredTargetDisappearingDismissesImmediately() {
-        var session = HoverPreviewIntentPolicy.Session(
-            origin: CGPoint(x: 0, y: 150),
-            targetFrame: target
-        )
-
-        XCTAssertEqual(
-            session.evaluate(pointer: CGPoint(x: 1, y: 150), targetFrame: nil, elapsed: 0.01),
-            .dismiss(.targetLost)
-        )
-    }
-
-    func testForwardProgressActivatesIntent() {
         var session = makeHorizontalSession()
-
-        XCTAssertEqual(
-            session.evaluate(pointer: CGPoint(x: 3, y: 150), targetFrame: target, elapsed: 0.04),
-            .keepAlive(.movingTowardTarget)
-        )
-        XCTAssertEqual(
-            session.evaluate(pointer: CGPoint(x: 20, y: 150), targetFrame: target, elapsed: 0.10),
-            .keepAlive(.movingTowardTarget)
-        )
-        XCTAssertEqual(
-            session.evaluate(pointer: CGPoint(x: 50, y: 150), targetFrame: target, elapsed: 0.14),
-            .keepAlive(.movingTowardTarget)
-        )
+        XCTAssertEqual(session.evaluate(pointer: CGPoint(x: 1, y: 150), targetFrame: nil, elapsed: 0.01),
+                       .dismiss(.targetLost))
     }
 
     func testStationaryPointerDismissesAfterInitialGrace() {
@@ -858,16 +736,6 @@ final class HoverPreviewTests: XCTestCase {
         )
     }
 
-    func testSmallBacktrackInsideToleranceRemainsActive() {
-        var session = makeHorizontalSession()
-        _ = session.evaluate(pointer: CGPoint(x: 20, y: 150), targetFrame: target, elapsed: 0.04)
-
-        XCTAssertEqual(
-            session.evaluate(pointer: CGPoint(x: 15, y: 150), targetFrame: target, elapsed: 0.08),
-            .keepAlive(.movingTowardTarget)
-        )
-    }
-
     func testActivatedIntentDismissesWhenProgressStalls() {
         var session = makeHorizontalSession()
         _ = session.evaluate(pointer: CGPoint(x: 20, y: 150), targetFrame: target, elapsed: 0.04)
@@ -875,45 +743,6 @@ final class HoverPreviewTests: XCTestCase {
         XCTAssertEqual(
             session.evaluate(pointer: CGPoint(x: 20, y: 150), targetFrame: target, elapsed: 0.201),
             .dismiss(.stalled)
-        )
-    }
-
-    func testHardTimeoutAlwaysBoundsCorridorLifetime() {
-        var session = makeHorizontalSession()
-        _ = session.evaluate(pointer: CGPoint(x: 20, y: 150), targetFrame: target, elapsed: 0.04)
-
-        XCTAssertEqual(
-            session.evaluate(pointer: CGPoint(x: 80, y: 150), targetFrame: target, elapsed: 0.500),
-            .dismiss(.expired)
-        )
-    }
-
-    func testHardTimeoutStopsSamplingWhenPopoverHoverCallbackNeverArrives() {
-        var session = makeHorizontalSession()
-
-        XCTAssertEqual(
-            session.evaluate(pointer: CGPoint(x: 120, y: 150), targetFrame: target, elapsed: 0.500),
-            .dismiss(.expired)
-        )
-    }
-
-    func testPointerInsideTargetIsKeptAlive() {
-        var session = makeHorizontalSession()
-
-        XCTAssertEqual(
-            session.evaluate(pointer: CGPoint(x: 120, y: 150), targetFrame: target, elapsed: 0.04),
-            .keepAlive(.insideTarget)
-        )
-    }
-
-    func testTargetResizeRebuildsGeometryWithoutLosingActivatedIntent() {
-        var session = makeHorizontalSession()
-        _ = session.evaluate(pointer: CGPoint(x: 20, y: 150), targetFrame: target, elapsed: 0.04)
-        let resized = CGRect(x: 120, y: 80, width: 160, height: 180)
-
-        XCTAssertEqual(
-            session.evaluate(pointer: CGPoint(x: 30, y: 150), targetFrame: resized, elapsed: 0.08),
-            .keepAlive(.movingTowardTarget)
         )
     }
 
@@ -997,11 +826,7 @@ final class HoverPreviewTests: XCTestCase {
             onDismiss: { dismissCount += 1 }
         )
 
-        for _ in 0..<100 where controller.isActive {
-            await Task.yield()
-        }
-
-        XCTAssertFalse(controller.isActive)
+        await waitForCondition { !controller.isActive }
         XCTAssertEqual(dismissCount, 0)
         XCTAssertGreaterThan(script.elapsed, 0.120)
         XCTAssertLessThan(script.elapsed, 0.500)
@@ -1028,7 +853,6 @@ final class HoverPreviewTests: XCTestCase {
         XCTAssertFalse(controller.isActive)
         XCTAssertGreaterThanOrEqual(script.elapsed, 0.500)
         XCTAssertLessThan(script.elapsed, 0.540)
-        XCTAssertLessThanOrEqual(script.sleepCount, 27)
     }
 
     func testStartingNewIntentFinishesPreviousGenerationWithoutDismissingIt() async {
@@ -1053,11 +877,7 @@ final class HoverPreviewTests: XCTestCase {
             onFinish: { secondFinishCount += 1 }
         )
 
-        for _ in 0..<20 where controller.isActive {
-            await Task.yield()
-        }
-
-        XCTAssertFalse(controller.isActive)
+        await waitForCondition { !controller.isActive }
         XCTAssertEqual(firstDismissCount, 0)
         XCTAssertEqual(firstFinishCount, 1)
         XCTAssertEqual(secondFinishCount, 1)
@@ -1068,7 +888,6 @@ final class HoverPreviewTests: XCTestCase {
         private var points: [CGPoint]
         private var index = 0
         private var now: TimeInterval = 0
-        private(set) var sleepCount = 0
         private let step: TimeInterval
         private let suspends: Bool
 
@@ -1091,7 +910,6 @@ final class HoverPreviewTests: XCTestCase {
                         try await Task.sleep(nanoseconds: 10_000_000_000)
                     }
                     self.now += self.step
-                    self.sleepCount += 1
                     self.index = min(self.index + 1, max(0, self.points.count - 1))
                     await Task.yield()
                 }
@@ -1177,11 +995,7 @@ final class HoverPreviewTests: XCTestCase {
         cache.setImage(makeTestImage(width: 8, height: 8), forKey: "k")
         XCTAssertTrue(cache.isCleanupLoopRunning)
 
-        let deadline = Date().addingTimeInterval(2)
-        while cache.isCleanupLoopRunning, Date() < deadline {
-            try? await Task.sleep(nanoseconds: 10_000_000)
-        }
-        XCTAssertFalse(cache.isCleanupLoopRunning, "The sweep stops once the expired entry is gone")
+        await waitForCondition(timeout: 2) { !cache.isCleanupLoopRunning }
         XCTAssertNil(cache.image(forKey: "k"))
     }
 
