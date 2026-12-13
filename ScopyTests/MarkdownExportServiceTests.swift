@@ -1,4 +1,5 @@
 import AppKit
+import WebKit
 import XCTest
 
 @testable import ScopyKit
@@ -7,8 +8,6 @@ import XCTest
 final class MarkdownExportServiceTests: XCTestCase {
 
     func testWritePNGToPasteboardWritesPNG() throws {
-        // NOTE: We avoid exercising WKWebView snapshotting in unit tests because the tests run in an independent
-        // bundle mode and WebKit snapshotting can fail without the hosted test runner / entitlements.
         let pngData = try makePNGData()
 
         let pasteboardName = NSPasteboard.Name("ScopyTests.MarkdownExportServiceTests.\(UUID().uuidString)")
@@ -285,14 +284,14 @@ final class MarkdownExportServiceTests: XCTestCase {
             html: MarkdownHTMLDocumentBuilder.document(source: source, context: MarkdownRenderContextResolver.defaultContext(for: source)),
             pngquantOptions: options
         ) { result = $0 }
-        try await waitUntil(timeout: 20) { FileManager.default.fileExists(atPath: started.path) || result != nil }
+        await waitForCondition(timeout: 20) { FileManager.default.fileExists(atPath: started.path) || result != nil }
         XCTAssertNil(result, "the export must reach encoding before it is cancelled")
         handle.cancel()
 
         guard case .failure(let error) = result else { return XCTFail("cancel must complete the export") }
         XCTAssertTrue(error is CancellationError)
         XCTAssertEqual(gate.activeCount, idleCount + 1, "the slot stays taken while pngquant is being stopped")
-        try await waitUntil(timeout: 3) { gate.activeCount == idleCount }
+        await waitForCondition(timeout: 3) { gate.activeCount == idleCount }
     }
 
     /// A page whose JavaScript never yields leaves every `evaluateJavaScript` reply pending. Cancelling must still end
@@ -300,7 +299,12 @@ final class MarkdownExportServiceTests: XCTestCase {
     func testCancelledExportWithHungWebContentReleasesItsSlot() async throws {
         let html = """
         <!doctype html><html><body><p>hang</p>
-        <script>window.ScopyDocument = { export: new Proxy({}, { get: () => () => { for (;;) {} } }) };</script>
+        <script>
+          window.ScopyDocument = { export: new Proxy({}, { get: () => () => {
+            location.hash = 'scopy-hung-export';
+            for (;;) {}
+          } }) };
+        </script>
         </body></html>
         """
         let gate = ExportCoordinator.concurrencyGate
@@ -308,14 +312,16 @@ final class MarkdownExportServiceTests: XCTestCase {
         var result: Result<MarkdownExportService.ExportOutcome, Error>?
 
         let handle = MarkdownExportService.exportToPNGData(html: html) { result = $0 }
-        try await Task.sleep(nanoseconds: 1_500_000_000)
+        await waitForCondition {
+            NSApp.windows.contains { ($0.contentView as? WKWebView)?.url?.fragment == "scopy-hung-export" }
+        }
         XCTAssertNil(result, "the export must still be waiting on the hung page")
         XCTAssertEqual(gate.activeCount, idleCount + 1)
         handle.cancel()
 
         guard case .failure(let error) = result else { return XCTFail("cancel must complete the export") }
         XCTAssertTrue(error is CancellationError)
-        try await waitUntil(timeout: 3) { gate.activeCount == idleCount }
+        await waitForCondition(timeout: 3) { gate.activeCount == idleCount }
     }
 
     func testExportPasteboardRedirectDependsOnlyOnTheExplicitName() {
@@ -358,14 +364,6 @@ final class MarkdownExportServiceTests: XCTestCase {
         XCTAssertFalse(fileManager.fileExists(atPath: stale.path))
         XCTAssertTrue(fileManager.fileExists(atPath: live.path))
         XCTAssertTrue(fileManager.fileExists(atPath: unrelated.path))
-    }
-
-    private func waitUntil(timeout: TimeInterval, _ condition: () -> Bool) async throws {
-        let deadline = Date().addingTimeInterval(timeout)
-        while !condition() {
-            guard Date() < deadline else { return XCTFail("condition not met within \(timeout) s") }
-            try await Task.sleep(nanoseconds: 20_000_000)
-        }
     }
 
     private func loadRealPalettedFixturePNGData() throws -> Data {

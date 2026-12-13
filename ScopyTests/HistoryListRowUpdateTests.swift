@@ -30,7 +30,7 @@ final class HistoryListRowUpdateTests: XCTestCase {
         var captured: ClipboardItemDTO?
         let afterCapture = await rowsBuilt(in: host) {
             captured = try? await stack.capture("Captured")
-            await waitUntil { viewModel.items.first?.plainText == "Captured" }
+            await waitForCondition { viewModel.items.first?.plainText == "Captured" }
         }
         XCTAssertEqual(viewModel.items.first?.id, try XCTUnwrap(captured).id)
         XCTAssertGreaterThanOrEqual(afterCapture, 1, "The captured row is built")
@@ -39,7 +39,7 @@ final class HistoryListRowUpdateTests: XCTestCase {
         let target = viewModel.items[10]
         let afterNote = await rowsBuilt(in: host) {
             try? await stack.client.updateNote(itemID: target.id, note: "noted")
-            await waitUntil { viewModel.items[10].note == "noted" }
+            await waitForCondition { viewModel.items[10].note == "noted" }
         }
         XCTAssertEqual(viewModel.items[10].note, "noted")
         XCTAssertGreaterThanOrEqual(afterNote, 1, "The row whose note changed is rebuilt")
@@ -95,19 +95,20 @@ final class HistoryListRowUpdateTests: XCTestCase {
         _ = await rowsBuilt(in: host) {}
         let table = try XCTUnwrap(findTable(in: host))
         table.scrollRowToVisible(190)
-        await settle(host)
+        await render(host) { NSLocationInRange(190, table.rows(in: table.visibleRect)) }
         let viewport = table.visibleRect
         let index = table.rows(in: viewport).location + 2
         let cell = try XCTUnwrap(table.view(atColumn: 0, row: index, makeIfNecessary: false))
         let item = model.unpinnedItems[index - 1]
         let other = try XCTUnwrap(model.items.last)
+        let loadedCountBeforeAppend = model.loadedCount
         let generation = model.listStructure.replacementGeneration
         let before = HistoryItemView.initCountForTesting
 
         await model.loadMore()
-        await settle(host)
-        XCTAssertEqual(model.loadedCount, 650)
-        XCTAssertEqual(table.numberOfRows, 652, "Recent header plus the load-more row")
+        await render(host) { table.numberOfRows == model.loadedCount + 2 }
+        XCTAssertEqual(model.loadedCount, loadedCountBeforeAppend + HistoryViewModel.loadMorePageSize)
+        XCTAssertEqual(table.numberOfRows, model.loadedCount + 2, "Recent header plus the load-more row")
         XCTAssertEqual(model.listStructure.replacementGeneration, generation)
         XCTAssertEqual(table.visibleRect, viewport)
         XCTAssertTrue(table.view(atColumn: 0, row: index, makeIfNecessary: false) === cell)
@@ -120,12 +121,12 @@ final class HistoryListRowUpdateTests: XCTestCase {
             ))
         }
         await update(other)
-        await settle(host)
+        await render(host) { model.itemForDisplay(id: other.id)?.thumbnailPath != nil }
         XCTAssertEqual(HistoryItemView.initCountForTesting, before, "An offscreen derivative rebuilt a row")
         XCTAssertNotNil(model.itemForDisplay(id: other.id)?.thumbnailPath)
 
         await update(item)
-        await settle(host)
+        await render(host) { HistoryItemView.initCountForTesting > before }
         XCTAssertEqual(HistoryItemView.initCountForTesting, before + 1)
         XCTAssertEqual(model.unpinnedItems[index - 1].thumbnailPath, "/tmp/\(item.id).png")
         XCTAssertEqual(model.listStructure.replacementGeneration, generation)
@@ -133,7 +134,7 @@ final class HistoryListRowUpdateTests: XCTestCase {
         XCTAssertTrue(table.view(atColumn: 0, row: index, makeIfNecessary: false) === cell)
 
         await model.loadMore()
-        await settle(host)
+        await render(host) { table.numberOfRows == model.loadedCount + 1 }
         XCTAssertFalse(model.canLoadMore)
         XCTAssertEqual(table.numberOfRows, 676, "The terminal page retires the trigger")
         XCTAssertEqual(table.visibleRect, viewport)
@@ -162,31 +163,23 @@ final class HistoryListRowUpdateTests: XCTestCase {
         return host
     }
 
-    private func settle(_ host: NSView) async {
-        for _ in 0..<10 {
+    /// Count after the observed update and the next AppKit layout pass. A slow host
+    /// gets time to produce the expected result without charging every update a fixed delay.
+    private func render(_ host: NSView, until condition: () -> Bool) async {
+        await waitForCondition(timeout: 3) {
             host.layoutSubtreeIfNeeded()
-            try? await Task.sleep(nanoseconds: 10_000_000)
+            return condition()
         }
+        await withCheckedContinuation { continuation in
+            RunLoop.main.perform { continuation.resume() }
+        }
+        host.layoutSubtreeIfNeeded()
     }
 
-    private func waitUntil(_ condition: () -> Bool) async {
-        let deadline = Date().addingTimeInterval(5)
-        while !condition(), Date() < deadline {
-            try? await Task.sleep(nanoseconds: 10_000_000)
-        }
-    }
-
-    /// Rows built while `change` runs and the list renders the result.
     private func rowsBuilt(in host: NSView, after change: () async -> Void) async -> Int {
         let before = HistoryItemView.initCountForTesting
         await change()
-        let deadline = Date().addingTimeInterval(2)
-        repeat {
-            host.layoutSubtreeIfNeeded()
-            try? await Task.sleep(nanoseconds: 10_000_000)
-        } while HistoryItemView.initCountForTesting == before && Date() < deadline
-        // Let any further pass of the same update land before counting.
-        await settle(host)
+        await render(host) { HistoryItemView.initCountForTesting > before }
         return HistoryItemView.initCountForTesting - before
     }
 }

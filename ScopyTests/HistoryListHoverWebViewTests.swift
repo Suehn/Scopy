@@ -43,11 +43,10 @@ final class HistoryListHoverWebViewTests: XCTestCase {
     }
 
     private func render(_ host: NSView, until condition: () -> Bool) async {
-        let deadline = Date().addingTimeInterval(2)
-        repeat {
+        await waitForCondition(timeout: 2) {
             host.layoutSubtreeIfNeeded()
-            try? await Task.sleep(nanoseconds: 10_000_000)
-        } while !condition() && Date() < deadline
+            return condition()
+        }
     }
 }
 
