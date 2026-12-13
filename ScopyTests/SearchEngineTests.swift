@@ -244,79 +244,33 @@ final class SearchEngineTests: XCTestCase {
         }
     }
 
-    func testExactShortQueryUsesRecentOnlyCoverage() async throws {
-        let target = try await storage.upsertItem(makeContent("ab_target_oldest"))
-        for i in 0..<2001 {
-            _ = try await storage.upsertItem(makeContent("Item \(i)"))
-        }
-        await search.invalidateCache()
-
-        let result = try await search.search(
-            request: SearchRequest(query: "ab", mode: .exact, limit: 50, offset: 0)
-        )
-
-        XCTAssertFalse(result.items.contains(where: { $0.id == target.id }))
-        XCTAssertEqual(result.coverage, .recentOnly(limit: 2000))
-    }
-
-    func testTwoCharacterExactFindsRecentNoteOnlyMatchWithEvidence() async throws {
-        let target = try await storage.upsertItem(makeContent("unrelated body"))
-        _ = try await storage.updateNote(id: target.id, note: "saved under ab")
-        await search.invalidateCache()
-
-        let result = try await search.search(
-            request: SearchRequest(query: "ab", mode: .exact, limit: 50, offset: 0)
-        )
-
-        XCTAssertEqual(result.items.map(\.id), [target.id])
-        let context = try XCTUnwrap(result.matchContexts[target.id])
-        XCTAssertEqual(context.fragments.map(\.source), [.note])
-        XCTAssertEqual(context.fragments.flatMap(highlightedText), ["ab"])
-        XCTAssertEqual(result.coverage, .recentOnly(limit: 2000))
-    }
-
-    func testWhitespaceOnlyExactQueryUsesAllItemsWithFilters() async throws {
-        try await populateTestData(count: 5)
-
-        let query = " \n\t "
-        let result = try await search.search(
-            request: SearchRequest(query: query, mode: .exact, limit: 50, offset: 0)
-        )
-
-        XCTAssertEqual(result.items.count, 5)
+    func testWhitespaceOnlyExactQueryKeepsTheActiveFilter() async throws {
+        let match = try await storage.upsertItem(makeContent("retained", app: "com.a"))
+        _ = try await storage.upsertItem(makeContent("excluded", app: "com.b"))
+        let result = try await search.search(request: SearchRequest(query: " \n\t ", mode: .exact, appFilter: "com.a"))
+        XCTAssertEqual(result.items.map(\.id), [match.id])
         XCTAssertEqual(result.coverage, .complete)
     }
 
-    func testWhitespacePaddedShortExactQueryStaysRecentOnly() async throws {
-        let oldTarget = try await storage.upsertItem(makeContent("ab_target_oldest"))
-        for i in 0..<2001 {
-            _ = try await storage.upsertItem(makeContent("Item \(i) filler"))
+    func testUserTokensRetrieveOnlyMatchingRowsFromSQLiteFTS() async throws {
+        let both = try await storage.upsertItem(makeContent("world and hello"))
+        let one = try await storage.upsertItem(makeContent("hello"))
+        _ = try await storage.upsertItem(makeContent("helloworld"))
+        _ = try await storage.upsertItem(makeContent("world"))
+        let store = SearchReadStore(dbPath: storage.databaseFilePath)
+        try store.open()
+        defer { store.close() }
+
+        let queries: [(String, Set<UUID>)] = [
+            ("hello", [one.id, both.id]), ("hel*lo", [one.id, both.id]),
+            ("hello-world", [both.id]), ("  hello  \n world ", [both.id]),
+            ("hello OR world", []) // OR is user text, never an operator.
+        ]
+        for (query, expected) in queries {
+            let fts = try XCTUnwrap(FTSQueryBuilder.build(userQuery: query))
+            let ids = try store.ftsPrefilterIDs(ftsQuery: fts, limit: 10)
+            XCTAssertEqual(Set(ids), expected, query)
         }
-        let recentTarget = try await storage.upsertItem(makeContent("ab_target_recent"))
-        await search.invalidateCache()
-
-        let result = try await search.search(
-            request: SearchRequest(query: " ab ", mode: .exact, limit: 50, offset: 0)
-        )
-
-        XCTAssertTrue(result.items.contains(where: { $0.id == recentTarget.id }))
-        XCTAssertFalse(result.items.contains(where: { $0.id == oldTarget.id }))
-        XCTAssertEqual(result.coverage, .recentOnly(limit: 2000))
-    }
-
-    func testWhitespacePaddedLongExactQueryFindsOlderCompleteHistoryMatch() async throws {
-        let oldTarget = try await storage.upsertItem(makeContent("abc_target_oldest"))
-        for i in 0..<2001 {
-            _ = try await storage.upsertItem(makeContent("Item \(i) filler"))
-        }
-        await search.invalidateCache()
-
-        let result = try await search.search(
-            request: SearchRequest(query: " abc ", mode: .exact, limit: 50, offset: 0)
-        )
-
-        XCTAssertTrue(result.items.contains(where: { $0.id == oldTarget.id }))
-        XCTAssertEqual(result.coverage, .complete)
     }
 
     func testFuzzySearchMatchesASCIIAbbreviationsAsSubsequence() async throws {
@@ -625,23 +579,6 @@ final class SearchEngineTests: XCTestCase {
         XCTAssertEqual(nextPage.items.map(\.plainText), [text])
     }
 
-    func testRegexRecentOnlyExcludesOldMatchesBeyondRecentCache() async throws {
-        let oldest = try await storage.upsertItem(makeContent("Regex note 777"))
-        for i in 0..<2001 {
-            _ = try await storage.upsertItem(makeContent("Filler \(i)"))
-        }
-        let recent = try await storage.upsertItem(makeContent("Regex note 888"))
-        await search.invalidateCache()
-
-        let result = try await search.search(
-            request: SearchRequest(query: "Regex\\s+note\\s+\\d+", mode: .regex, limit: 50, offset: 0)
-        )
-
-        XCTAssertTrue(result.items.contains(where: { $0.id == recent.id }))
-        XCTAssertFalse(result.items.contains(where: { $0.id == oldest.id }))
-        XCTAssertEqual(result.coverage, .recentOnly(limit: 2000))
-    }
-
     func testSearchPagination() async throws {
         try await populateTestData(count: 45)
 
@@ -817,26 +754,6 @@ final class SearchEngineTests: XCTestCase {
         XCTAssertEqual(result.coverage, .complete)
     }
 
-    func testFuzzyPlusFindsOldCJKItemBeyondRecentCacheWhenFTSMisses() async throws {
-        // Ensure the match is older than the 2k recent-cache window.
-        let target = try await storage.upsertItem(makeContent("这是一个很长的中文字符串包含逐字稿在中间用于测试"))
-
-        // Make corpus "heavy" so fuzzy+ prefers FTS fast-path; unicode61 FTS cannot match CJK substrings reliably.
-        _ = try await storage.upsertItem(makeContent(String(repeating: "a", count: 120_000)))
-
-        for i in 0..<2001 {
-            _ = try await storage.upsertItem(makeContent("Filler \(i)"))
-        }
-        await search.invalidateCache()
-
-        let result = try await search.search(
-            request: SearchRequest(query: "逐字稿", mode: .fuzzyPlus, sortMode: .relevance, limit: 50, offset: 0)
-        )
-
-        XCTAssertTrue(result.items.contains(where: { $0.id == target.id }))
-        XCTAssertEqual(result.coverage, .stagedRefine)
-    }
-
     func testFuzzyPlusSkipsFullIndexWhenSubstringOnlyQueryHasNoMatches() async throws {
         // Make the corpus "heavy" so fuzzyPlus prefers the FTS fast-path first.
         _ = try await storage.upsertItem(makeContent(String(repeating: "a", count: 120_000)))
@@ -906,22 +823,6 @@ final class SearchEngineTests: XCTestCase {
         let after = await search.debugFullIndexHealth()
         XCTAssertFalse(after.isBuilt)
 #endif
-    }
-
-    func testFuzzySearchUsesFTSPrefilterForOldASCIIHitInHeavyCorpus() async throws {
-        let target = try await storage.upsertItem(makeContent("velocityterm archive note"))
-        _ = try await storage.upsertItem(makeContent(String(repeating: "a", count: 120_000)))
-        for i in 0..<2001 {
-            _ = try await storage.upsertItem(makeContent("Filler \(i)"))
-        }
-        await search.invalidateCache()
-
-        let result = try await search.search(
-            request: SearchRequest(query: "velocityterm", mode: .fuzzy, sortMode: .relevance, limit: 50, offset: 0)
-        )
-
-        XCTAssertTrue(result.items.contains(where: { $0.id == target.id }))
-        XCTAssertEqual(result.coverage, .stagedRefine)
     }
 
     func testFuzzySearchFallsBackToRecentCacheWhenFTSMisses() async throws {
@@ -1007,10 +908,9 @@ final class SearchEngineTests: XCTestCase {
     func testShortQueryPinnedItemsRankFirst() async throws {
         var pinnedIDs: [String: UUID] = [:]
         for query in ["ab", "数学"] {
-            let pinned = try await storage.upsertItem(makeContent("\(query.uppercased()) pinned"))
+            let pinned = try await storage.upsertItem(makeContent("\(query.uppercased()) pinned", capturedAt: Date(timeIntervalSince1970: 1)))
             try await storage.setPin(pinned.id, pinned: true)
             pinnedIDs[query] = pinned.id
-            try await Task.sleep(nanoseconds: 10_000_000)
             _ = try await storage.upsertItem(makeContent("\(query) unpinned"))
         }
         for i in 0..<2001 {
@@ -1037,8 +937,9 @@ final class SearchEngineTests: XCTestCase {
         var inserted: [ClipboardStoredItem] = []
         inserted.reserveCapacity(30)
         for i in 0..<30 {
-            inserted.append(try await storage.upsertItem(makeContent("ab item \(i)")))
-            try await Task.sleep(nanoseconds: 10_000_000)
+            inserted.append(try await storage.upsertItem(makeContent(
+                "ab item \(i)", capturedAt: Date(timeIntervalSince1970: TimeInterval(i + 1))
+            )))
         }
         await search.invalidateCache()
 
@@ -1113,8 +1014,7 @@ final class SearchEngineTests: XCTestCase {
     }
 
     func testFuzzySearchSortModesOrderByLastUsedAtOrScore() async throws {
-        _ = try await storage.upsertItem(makeContent("abc"))
-        try await Task.sleep(nanoseconds: 10_000_000)
+        _ = try await storage.upsertItem(makeContent("abc", capturedAt: Date(timeIntervalSince1970: 1)))
         _ = try await storage.upsertItem(makeContent("axbyc"))
         await search.invalidateCache()
 
@@ -1131,8 +1031,7 @@ final class SearchEngineTests: XCTestCase {
     }
 
     func testFuzzyPlusSearchSortModeRelevanceUsesScore() async throws {
-        _ = try await storage.upsertItem(makeContent("hello world"))
-        try await Task.sleep(nanoseconds: 10_000_000)
+        _ = try await storage.upsertItem(makeContent("hello world", capturedAt: Date(timeIntervalSince1970: 1)))
         _ = try await storage.upsertItem(makeContent("xx hello yy world"))
         await search.invalidateCache()
 
@@ -1144,8 +1043,7 @@ final class SearchEngineTests: XCTestCase {
     }
 
     func testShortQueryUsesFullIndexWhenAvailableAndRanksByMatchPosition() async throws {
-        let better = try await storage.upsertItem(makeContent("abxxxx"))
-        try await Task.sleep(nanoseconds: 10_000_000)
+        let better = try await storage.upsertItem(makeContent("abxxxx", capturedAt: Date(timeIntervalSince1970: 1)))
         _ = try await storage.upsertItem(makeContent("xxabxx"))
         await search.invalidateCache()
 
@@ -1194,8 +1092,7 @@ final class SearchEngineTests: XCTestCase {
     }
 
     func testShortQueryRelevancePrefersPlainTextMatchesOverNoteMatches() async throws {
-        let plainMatch = try await storage.upsertItem(makeContent("ab"))
-        try await Task.sleep(nanoseconds: 10_000_000)
+        let plainMatch = try await storage.upsertItem(makeContent("ab", capturedAt: Date(timeIntervalSince1970: 1)))
 
         let noteOnly = try await storage.upsertItem(makeContent("xxxxxxxx"))
         _ = try await storage.updateNote(id: noteOnly.id, note: "ab")
@@ -1208,22 +1105,108 @@ final class SearchEngineTests: XCTestCase {
         XCTAssertEqual(result.items.first?.id, plainMatch.id)
     }
 
-    func testShortQuerySearchesFullHistoryWithoutPrefilter() async throws {
-        let target = try await storage.upsertItem(makeContent("zz_target_oldest"))
-        for i in 0..<2001 {
-            _ = try await storage.upsertItem(makeContent("Item \(i)"))
+    // MARK: - Helpers
+
+    private func populateTestData(count: Int = 50) async throws {
+        for i in 0..<count {
+            let text: String
+            if i % 3 == 0 {
+                text = "Hello World Item \(i)"
+            } else if i % 3 == 1 {
+                text = "Test Item \(i) with some data"
+            } else {
+                text = "Item \(i) random content xyz"
+            }
+            _ = try await storage.upsertItem(makeContent(text))
         }
         await search.invalidateCache()
+    }
 
-        let result = try await search.search(request: SearchRequest(query: "zz", mode: .fuzzy, limit: 50, offset: 0))
-        XCTAssertTrue(result.items.contains(where: { $0.id == target.id }))
-        XCTAssertEqual(result.coverage, .complete)
+    private static func makeSharedInMemoryDatabasePath() -> String {
+        "file:scopy_test_\(UUID().uuidString)?mode=memory&cache=shared"
+    }
 
-        let forced = try await search.search(
-            request: SearchRequest(query: "zz", mode: .fuzzy, forceFullFuzzy: true, limit: 50, offset: 0)
+    private func makeContent(
+        _ text: String,
+        type: ClipboardItemType = .text,
+        app: String = "com.test.app",
+        capturedAt: Date? = nil
+    ) -> ClipboardMonitor.ClipboardContent {
+        ClipboardMonitor.ClipboardContent(
+            type: type,
+            plainText: text,
+            payload: .none,
+            appBundleID: app,
+            contentHash: String(text.hashValue),
+            sizeBytes: text.utf8.count,
+            capturedAt: capturedAt
         )
-        XCTAssertTrue(forced.items.contains(where: { $0.id == target.id }))
-        XCTAssertEqual(forced.coverage, .complete)
+    }
+}
+
+private func highlightedText(_ fragment: SearchMatchFragment) -> [String] {
+    let characters = Array(fragment.text)
+    return fragment.highlightedRanges.map { range in
+        String(characters[range.offset..<(range.offset + range.length)])
+    }
+}
+
+/// Read-only search scenarios use existing on-disk history. Fixtures run the real migrations
+/// and FTS triggers in one transaction before any engine opens the database.
+@MainActor
+final class SearchCorpusTests: XCTestCase {
+    func testRecentCutIncludesTheLastEligibleRowWhileFullSearchFindsTheNextOne() async throws {
+        // The row just inside the window matches "ab" only in its note. The row just
+        // outside would be a stronger hit if Exact accidentally searched one more item.
+        let rows = [
+            Row(number: 1, text: "abc zz Regex note 777", app: "com.a", type: .text, t: 1),
+            Row(number: 2, text: "Regex note 888", note: "saved under ab", app: "com.a", type: .text, t: 2)
+        ] + (3...2001).map { Row(number: $0, text: "item \($0)", app: "com.a", type: .text, t: Double($0)) }
+        let engine = SearchEngineImpl(dbPath: try makeFixtureDatabase(rows))
+        try await engine.open()
+        addTeardownBlock { await engine.close() }
+
+        for query in ["ab", " ab "] {
+            let result = try await engine.search(request: SearchRequest(query: query, mode: .exact))
+            XCTAssertEqual(result.items.map(\.id), [Self.uuid(2)], query)
+            XCTAssertEqual(result.coverage, .recentOnly(limit: 2000))
+            let context = try XCTUnwrap(result.matchContexts[Self.uuid(2)])
+            XCTAssertEqual(context.fragments.map(\.source), [.note])
+            XCTAssertEqual(context.fragments.flatMap(highlightedText), ["ab"])
+        }
+        let regex = try await engine.search(request: SearchRequest(query: #"Regex\s+note\s+\d+"#, mode: .regex))
+        XCTAssertEqual(regex.items.map(\.id), [Self.uuid(2)])
+        XCTAssertEqual(regex.coverage, .recentOnly(limit: 2000))
+
+        for request in [
+            SearchRequest(query: " abc ", mode: .exact),
+            SearchRequest(query: "zz", mode: .fuzzy),
+            SearchRequest(query: "zz", mode: .fuzzy, forceFullFuzzy: true)
+        ] {
+            let result = try await engine.search(request: request)
+            XCTAssertEqual(result.items.map(\.id), [Self.uuid(1)], request.query)
+            XCTAssertEqual(result.coverage, .complete)
+        }
+    }
+
+    private static var heavyRows: [Row] {
+        [
+            Row(number: 1, text: "内嵌逐字稿在中间", app: "com.a", type: .text, t: 1),
+            Row(number: 2, text: "velocityterm archive note", app: "com.a", type: .text, t: 2),
+            Row(number: 3, text: String(repeating: "a", count: 120_000), app: "com.a", type: .text, t: 3)
+        ] + (4...2050).map { Row(number: $0, text: "warm item \($0)", app: "com.a", type: .text, t: Double($0)) }
+    }
+
+    func testStagedResultsFindOldASCIITokensAndCJKSubstringsBeyondRecentHistory() async throws {
+        let path = try makeFixtureDatabase(Self.heavyRows)
+        for (mode, query, row) in [(SearchMode.fuzzy, "velocityterm", 2), (.fuzzyPlus, "逐字稿", 1)] {
+            let engine = SearchEngineImpl(dbPath: path)
+            try await engine.open()
+            let result = try await engine.search(request: SearchRequest(query: query, mode: mode))
+            XCTAssertEqual(result.items.map(\.id), [Self.uuid(row)], query)
+            XCTAssertEqual(result.coverage, .stagedRefine, query)
+            await engine.close()
+        }
     }
 
     // MARK: - Search SQLGolden
@@ -1553,7 +1536,7 @@ final class SearchEngineTests: XCTestCase {
         let connection = try SQLiteConnection(path: path, flags: SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE)
         defer { connection.close() }
         try SQLiteMigrations.migrateIfNeeded(connection)
-
+        try connection.execute("BEGIN")
         do {
             let insert = try connection.prepare(
                 """
@@ -1578,6 +1561,7 @@ final class SearchEngineTests: XCTestCase {
                 XCTAssertFalse(try insert.step())
             }
         }
+        try connection.execute("COMMIT")
         return path
     }
 
@@ -1628,74 +1612,28 @@ final class SearchEngineTests: XCTestCase {
     /// forced repeated full-table scans on heavy corpora).
 
     func testTypingDifferentQueriesKeepsOneInteractiveWarmupBuild() async throws {
-        let baseURL = FileManager.default.temporaryDirectory
-            .appendingPathComponent("scopy-warmup-continuity-\(UUID().uuidString)")
-        try FileManager.default.createDirectory(at: baseURL, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: baseURL) }
-        let dbPath = baseURL.appendingPathComponent("clipboard.db").path
-
-        let storage = StorageService(databasePath: dbPath)
-        try await storage.open()
-        do {
-            // ≥ 2000 items qualifies the corpus for background warm-up; one long item makes it
-            // "heavy" so fuzzy queries take the staged interactive path that triggers warm-up.
-            for i in 0..<2_050 {
-                try await upsertText(storage: storage, text: "warm item \(i)")
-            }
-            try await upsertText(storage: storage, text: String(repeating: "x", count: 120_000))
-
-            let search = SearchEngineImpl(dbPath: dbPath)
-            try await search.open()
-            do {
-                await search.prepareSearchSession()
-                let onOpen = await search.debugFullIndexBuildGeneration()
-                XCTAssertGreaterThan(onOpen, 0)
-                await search.prepareSearchSession()
-                _ = try await search.search(
-                    request: SearchRequest(query: "warm", mode: .fuzzy, limit: 50, offset: 0)
-                )
-                let generationAfterFirstQuery = await search.debugFullIndexBuildGeneration()
-                XCTAssertEqual(generationAfterFirstQuery, onOpen, "Panel reopens and typing share one warmup")
-
-                _ = try await search.search(
-                    request: SearchRequest(query: "warmi", mode: .fuzzy, limit: 50, offset: 0)
-                )
-                _ = try await search.search(
-                    request: SearchRequest(query: "warmit", mode: .fuzzy, limit: 50, offset: 0)
-                )
-                let generationAfterTyping = await search.debugFullIndexBuildGeneration()
-                XCTAssertEqual(
-                    generationAfterTyping, generationAfterFirstQuery,
-                    "Typing must reuse the in-flight warm-up build instead of cancel/restarting it"
-                )
-
-                await search.debugAwaitFullIndexBuild()
-                let health = await search.debugFullIndexHealth()
-                XCTAssertTrue(health.isBuilt)
-                await search.close()
-            } catch {
-                await search.close()
-                throw error
-            }
-            await storage.close()
-        } catch {
-            await storage.close()
-            throw error
+        let dbPath = try makeFixtureDatabase(Self.heavyRows)
+        let engine = SearchEngineImpl(dbPath: dbPath)
+        try await engine.open()
+        addTeardownBlock { await engine.close() }
+        await engine.prepareSearchSession()
+        let generation = await engine.debugFullIndexBuildGeneration()
+        XCTAssertGreaterThan(generation, 0)
+        await engine.prepareSearchSession()
+        for text in ["warm", "warmi", "warmit"] {
+            _ = try await engine.search(request: SearchRequest(query: text, mode: .fuzzy))
+            let current = await engine.debugFullIndexBuildGeneration()
+            XCTAssertEqual(current, generation, "Reopening and typing \(text) must not restart the warmup")
         }
+        await engine.debugAwaitFullIndexBuild()
+        let health = await engine.debugFullIndexHealth()
+        XCTAssertTrue(health.isBuilt)
     }
+}
 
-    private func upsertText(storage: StorageService, text: String) async throws {
-        let content = ClipboardMonitor.ClipboardContent(
-            type: .text,
-            plainText: text,
-            payload: .none,
-            appBundleID: "com.test.app",
-            contentHash: "hash-\(UUID().uuidString)",
-            sizeBytes: text.utf8.count
-        )
-        _ = try await storage.upsertItem(content)
-    }
-
+/// Index lifetime tests own their writers, readers and shutdown order.
+@MainActor
+final class SearchIndexLifetimeTests: XCTestCase {
     // MARK: - Full Index Tombstone Upsert Stale
 
     func testFullIndexMarksStaleAfterUpsertTombstonesAndRebuildsInBackground() async throws {
@@ -1954,48 +1892,5 @@ final class SearchEngineTests: XCTestCase {
         XCTAssertTrue(reopened.items.isEmpty)
         await engine.close()
         await repository.close()
-    }
-
-    // MARK: - Helpers
-
-    private func populateTestData(count: Int = 50) async throws {
-        for i in 0..<count {
-            let text: String
-            if i % 3 == 0 {
-                text = "Hello World Item \(i)"
-            } else if i % 3 == 1 {
-                text = "Test Item \(i) with some data"
-            } else {
-                text = "Item \(i) random content xyz"
-            }
-            _ = try await storage.upsertItem(makeContent(text))
-        }
-        await search.invalidateCache()
-    }
-
-    private static func makeSharedInMemoryDatabasePath() -> String {
-        "file:scopy_test_\(UUID().uuidString)?mode=memory&cache=shared"
-    }
-
-    private func makeContent(
-        _ text: String,
-        type: ClipboardItemType = .text,
-        app: String = "com.test.app"
-    ) -> ClipboardMonitor.ClipboardContent {
-        ClipboardMonitor.ClipboardContent(
-            type: type,
-            plainText: text,
-            payload: .none,
-            appBundleID: app,
-            contentHash: String(text.hashValue),
-            sizeBytes: text.utf8.count
-        )
-    }
-
-    private func highlightedText(_ fragment: SearchMatchFragment) -> [String] {
-        let characters = Array(fragment.text)
-        return fragment.highlightedRanges.map { range in
-            String(characters[range.offset..<(range.offset + range.length)])
-        }
     }
 }

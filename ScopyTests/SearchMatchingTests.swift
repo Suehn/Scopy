@@ -1,30 +1,10 @@
 import XCTest
 @testable import ScopyKit
 
-/// The pure matching and ranking units under search: the FTS query builder, the fuzzy
+/// The pure matching and ranking units under search: the fuzzy
 /// subsequence matcher, the lowered-text matcher and the in-memory full-index ranker.
 @MainActor
 final class SearchMatchingTests: XCTestCase {
-    // MARK: - FTSQuery Builder
-
-    func testBuildSingleTokenQuotesAsPhrase() {
-        XCTAssertEqual(FTSQueryBuilder.build(userQuery: "hello"), "\"hello\"")
-    }
-
-    func testBuildSplitsWhitespaceIntoAndTerms() {
-        XCTAssertEqual(FTSQueryBuilder.build(userQuery: "hello world"), "\"hello\" AND \"world\"")
-        XCTAssertEqual(FTSQueryBuilder.build(userQuery: "  hello   world  "), "\"hello\" AND \"world\"")
-        XCTAssertEqual(FTSQueryBuilder.build(userQuery: "hello\nworld"), "\"hello\" AND \"world\"")
-    }
-
-    func testBuildNormalizesHyphenIntoSpace() {
-        XCTAssertEqual(FTSQueryBuilder.build(userQuery: "hello-world"), "\"hello\" AND \"world\"")
-    }
-
-    func testBuildStripsWildcardForSafety() {
-        XCTAssertEqual(FTSQueryBuilder.build(userQuery: "hel*lo"), "\"hello\"")
-    }
-
     // MARK: - Fuzzy Subsequence
 
     /// Locks `FuzzySubsequence` to its definition, the better of the leftmost greedy match and the
