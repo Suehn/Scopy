@@ -1,6 +1,6 @@
 cask "scopy" do
-  version "0.87.0"
-  sha256 "e0198e571ccfcfcd8077f3366c7eb811e8b91fe3750d89c117cd60a442183f79"
+  version "0.87.1"
+  sha256 "6e26b9a2bf17e50dfeaa22ce2027c432d6af567f7b815cd601566c11394489f0"
 
   url "https://github.com/Suehn/Scopy/releases/download/v#{version}/Scopy-#{version}.dmg"
   name "Scopy"
