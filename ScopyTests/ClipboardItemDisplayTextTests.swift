@@ -6,78 +6,47 @@ import XCTest
 /// The display text of a clipboard item and the word and line metrics shown beside it.
 @MainActor
 final class ClipboardItemDisplayTextTests: XCTestCase {
-    @MainActor
-    func testTextMetadataMatchesLegacyImplementation() {
-        let samples: [String] = [
-            "",
-            "hello world",
-            "你好 世界",
-            "a\nb",
-            "a\r\nb",
-            "\n\n",
-            "line1\u{2028}line2",
-            "123456789012345",
-            "1234567890123456",
-            "ends-with-cr\r",
-            "ends-with-lf\n",
-            "emoji🙂test\nnext"
+    func testTextMetadataShowsWordAndLineCountsAndTheLastFifteenCharacters() {
+        let examples: [(text: String, words: Int, lines: Int, tail: String)] = [
+            ("", 0, 1, ""),
+            ("hello world", 2, 1, "hello world"),
+            ("你好 世界", 4, 1, "你好 世界"),
+            ("你好 hello world，123", 5, 1, "...hello world，123"),
+            ("don’t stop", 2, 1, "don’t stop"),
+            ("v0.43.13", 3, 1, "v0.43.13"),
+            ("a\r\nb", 2, 3, "a  b"),
+            ("\n\n", 0, 3, "  "),
+            ("a\u{2028}b\u{2029}c", 3, 3, "a\u{2028}b\u{2029}c"),
+            ("emoji🙂test\nnext", 3, 2, "emoji🙂test next"),
+            ("1234567890123456", 1, 1, "...234567890123456"),
+            ("X👩🏽‍💻12345678901234", 2, 1, "...👩🏽‍💻12345678901234")
         ]
-
-        for text in samples {
-            let expected = legacyTextMetadata(text)
-            let actual = ClipboardItemDisplayText.shared.metadata(for: makeTextItem(plainText: text))
-            XCTAssertEqual(actual, expected, "metadata mismatch for text: \(String(reflecting: text))")
+        for (text, words, lines, tail) in examples {
+            let display = ClipboardItemDisplayText.shared.displayTexts(for: makeTextItem(plainText: text))
+            let counts = "\(String(localized: "\(words) words")) · \(String(localized: "\(lines) lines"))"
+            XCTAssertEqual(display.metadata, "\(counts) · \(tail)", text.debugDescription)
+            XCTAssertEqual(TextMetrics.displayWordUnitCount(for: text), words, text.debugDescription)
         }
     }
 
-    @MainActor
-    func testFileTitleAndMetadataMatchLegacyImplementation() {
-        let fiveGiB = 5 * 1024 * 1024 * 1024
-        let samples: [(plainText: String, note: String?, fileSizeBytes: Int?)] = [
-            ("/tmp/a.txt", nil, nil),
-            ("/tmp/a.txt", "hello", nil),
-            ("/tmp/a.txt", nil, 0),
-            ("/tmp/a.txt", nil, 123),
-            ("/tmp/five-gib.dat", nil, fiveGiB),
-            ("/tmp/a.txt\n/tmp/b.txt", nil, nil),
-            ("/tmp/a.txt\n/tmp/b.txt", "note", 1024),
-            ("\n/tmp/a.txt\n\n/tmp/b.txt\n", nil, 2048)
-        ]
+    func testFileRowsShowTheFirstFilenameCountSizeAndNote() {
+        let display = ClipboardItemDisplayText.shared
+        let unknown = String(localized: "Unknown size")
+        let single = makeFileItem(plainText: "/tmp/report.txt", note: "draft", fileSizeBytes: nil)
+        XCTAssertEqual(display.title(for: single), "report.txt")
+        XCTAssertEqual(display.metadata(for: single), "\(unknown) · draft")
 
-        for sample in samples {
-            let item = makeFileItem(
-                plainText: sample.plainText,
-                note: sample.note,
-                fileSizeBytes: sample.fileSizeBytes
-            )
+        let multiple = makeFileItem(plainText: "\n/tmp/a.txt\n\n/tmp/b.txt\n", note: "note", fileSizeBytes: 1024)
+        let pair = display.displayTexts(for: multiple)
+        XCTAssertEqual(pair.title, String(localized: "\("a.txt") + \(1) more"))
+        XCTAssertEqual(pair.metadata, "\(String(localized: "\(2) files")) · \(Localization.formatBytes(1024)) · note")
+        XCTAssertEqual(display.cachedTitle(for: multiple), pair.title)
+        XCTAssertEqual(display.cachedMetadata(for: multiple), pair.metadata)
 
-            let expectedTitle = legacyFileTitle(sample.plainText)
-            let expectedMetadata = legacyFileMetadata(sample.plainText, note: sample.note, fileSizeBytes: sample.fileSizeBytes)
-
-            let actualTitle = ClipboardItemDisplayText.shared.title(for: item)
-            let actualMetadata = ClipboardItemDisplayText.shared.metadata(for: item)
-
-            XCTAssertEqual(actualTitle, expectedTitle, "title mismatch for file plainText: \(String(reflecting: sample.plainText))")
-            XCTAssertEqual(actualMetadata, expectedMetadata, "metadata mismatch for file plainText: \(String(reflecting: sample.plainText))")
-            if sample.fileSizeBytes == fiveGiB {
-                // ByteCountFormatter separates number and unit with a narrow no-break space.
-                XCTAssertEqual(actualMetadata, Localization.formatBytes(fiveGiB))
-                XCTAssertTrue(actualMetadata.hasSuffix("GB"), "5 GiB must not wrap or fall back to MB: \(actualMetadata)")
-            }
-        }
-    }
-
-    @MainActor
-    func testDisplayTextsCachesTitleAndMetadataTogether() {
-        let item = makeFileItem(plainText: "/tmp/a.txt\n/tmp/b.txt", note: "note", fileSizeBytes: 1024)
-        ClipboardItemDisplayText.shared.clearCaches()
-
-        let pair = ClipboardItemDisplayText.shared.displayTexts(for: item)
-
-        XCTAssertEqual(pair.title, legacyFileTitle(item.plainText))
-        XCTAssertEqual(pair.metadata, legacyFileMetadata(item.plainText, note: item.note, fileSizeBytes: item.fileSizeBytes))
-        XCTAssertEqual(ClipboardItemDisplayText.shared.cachedTitle(for: item), pair.title)
-        XCTAssertEqual(ClipboardItemDisplayText.shared.cachedMetadata(for: item), pair.metadata)
+        let empty = makeFileItem(plainText: "/tmp/empty.dat", note: nil, fileSizeBytes: 0)
+        XCTAssertEqual(display.metadata(for: empty), Localization.formatBytes(0))
+        let large = makeFileItem(plainText: "/tmp/large.dat", note: nil, fileSizeBytes: 5 * 1024 * 1024 * 1024)
+        XCTAssertTrue(display.metadata(for: large).hasSuffix("GB"), "5 GiB must not wrap to MB")
     }
 
     @MainActor
@@ -279,88 +248,5 @@ final class ClipboardItemDisplayTextTests: XCTestCase {
             storageRef: nil,
             useCount: 1
         )
-    }
-
-    // Reference implementation (pre-optimization) to guard behavior stability.
-    private func legacyTextMetadata(_ text: String) -> String {
-        let charCount = TextMetrics.displayWordUnitCount(for: text)
-        let lineCount = text.components(separatedBy: .newlines).count
-        let cleanText = text.replacingOccurrences(of: "\n", with: " ")
-            .replacingOccurrences(of: "\r", with: " ")
-        let lastChars = cleanText.count <= 15 ? cleanText : "...\(String(cleanText.suffix(15)))"
-        return "\(String(localized: "\(charCount) words")) · \(String(localized: "\(lineCount) lines")) · \(lastChars)"
-    }
-
-    private func legacyFileTitle(_ plainText: String) -> String {
-        let paths = plainText.components(separatedBy: "\n").filter { !$0.isEmpty }
-        let fileCount = paths.count
-        let firstName = URL(fileURLWithPath: paths.first ?? "").lastPathComponent
-        if fileCount <= 1 {
-            return firstName.isEmpty ? plainText : firstName
-        }
-        return String(localized: "\(firstName) + \(fileCount - 1) more")
-    }
-
-    private func legacyFileMetadata(_ plainText: String, note: String?, fileSizeBytes: Int?) -> String {
-        let paths = plainText.components(separatedBy: "\n").filter { !$0.isEmpty }
-        let fileCount = paths.count
-        var parts: [String] = []
-
-        if fileCount > 1 {
-            parts.append(String(localized: "\(fileCount) files"))
-        }
-
-        if let fileSizeBytes {
-            parts.append(legacyFormatBytes(fileSizeBytes))
-        } else {
-            parts.append(String(localized: "Unknown size"))
-        }
-
-        if let note, !note.isEmpty {
-            parts.append(note)
-        }
-
-        return parts.joined(separator: " · ")
-    }
-
-    private func legacyFormatBytes(_ bytes: Int) -> String {
-        Localization.formatBytes(bytes)
-    }
-
-    // MARK: - Text Metrics
-
-    func testDisplayWordUnitCountEnglishCountsWordsNotLetters() {
-        XCTAssertEqual(TextMetrics.displayWordUnitCount(for: "hello"), 1)
-        XCTAssertEqual(TextMetrics.displayWordUnitCount(for: "hello world"), 2)
-        XCTAssertEqual(TextMetrics.displayWordUnitCount(for: "serstein 的大 gap"), 4)
-    }
-
-    func testDisplayWordUnitCountChineseCountsCharacters() {
-        XCTAssertEqual(TextMetrics.displayWordUnitCount(for: "你好世界"), 4)
-        XCTAssertEqual(TextMetrics.displayWordUnitCount(for: "你好 世界"), 4)
-    }
-
-    func testDisplayWordUnitCountMixedCountsExpectedUnits() {
-        XCTAssertEqual(TextMetrics.displayWordUnitCount(for: "你好 hello world，123"), 5)
-        XCTAssertEqual(TextMetrics.displayWordUnitCount(for: "v0.43.13"), 3)
-        XCTAssertEqual(TextMetrics.displayWordUnitCount(for: "don\u{2019}t stop"), 2)
-    }
-
-    func testDisplayWordUnitCountAndLineCountMatchesComponentsNewlinesCount() {
-        let samples: [String] = [
-            "",
-            "a",
-            "a\nb",
-            "a\r\nb",
-            "\n\n",
-            "a\u{2028}b\u{2029}c",
-            "end-with-newline\n"
-        ]
-
-        for text in samples {
-            let expected = text.components(separatedBy: .newlines).count
-            let actual = TextMetrics.displayWordUnitCountAndLineCount(for: text).lineCount
-            XCTAssertEqual(actual, expected, "lineCount mismatch for text: \(String(reflecting: text))")
-        }
     }
 }

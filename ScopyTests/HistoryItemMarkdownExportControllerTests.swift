@@ -23,123 +23,58 @@ final class HistoryItemMarkdownExportControllerTests: XCTestCase {
         super.tearDown()
     }
 
-    func testCanExportPNGForMarkdownTextItem() {
-        let item = makeItem(type: .text, plainText: "# Title\n\n- bullet")
-
-        XCTAssertNil(HistoryItemPresentationCache.shared.cachedMarkdownExportCapability(for: item))
-        XCTAssertTrue(HistoryItemMarkdownExportController.canExportPNG(item: item, filePreviewInfo: nil))
-        XCTAssertEqual(HistoryItemPresentationCache.shared.cachedMarkdownExportCapability(for: item), true)
-    }
-
-    func testCanExportPNGRejectsPlainTextItem() {
-        let item = makeItem(type: .text, plainText: "just a plain sentence")
-
-        XCTAssertFalse(HistoryItemMarkdownExportController.canExportPNG(item: item, filePreviewInfo: nil))
-    }
-
-    func testCanOfferPNGMenuItemCachesFastSignalWithoutCachingMarkdownCapability() {
-        let item = makeItem(type: .text, plainText: "# Title\n\n- bullet")
-
-        XCTAssertNil(HistoryItemPresentationCache.shared.cachedMarkdownExportCapability(for: item))
-        XCTAssertNil(HistoryItemPresentationCache.shared.cachedMarkdownMenuSignal(for: item))
-        XCTAssertTrue(HistoryItemMarkdownExportController.canOfferPNGMenuItem(item: item, filePreviewInfo: nil))
-        XCTAssertNil(HistoryItemPresentationCache.shared.cachedMarkdownExportCapability(for: item))
-        XCTAssertEqual(HistoryItemPresentationCache.shared.cachedMarkdownMenuSignal(for: item), true)
-    }
-
-    func testCanOfferPNGMenuItemCachesNegativeFastSignalWithoutCachingMarkdownCapability() {
-        let item = makeItem(type: .text, plainText: "just a plain sentence")
-
-        XCTAssertFalse(HistoryItemMarkdownExportController.canOfferPNGMenuItem(item: item, filePreviewInfo: nil))
-        XCTAssertNil(HistoryItemPresentationCache.shared.cachedMarkdownExportCapability(for: item))
-        XCTAssertEqual(HistoryItemPresentationCache.shared.cachedMarkdownMenuSignal(for: item), false)
-    }
-
-    func testCanOfferPNGMenuItemExactTrueOverridesNegativeFastSignal() {
-        let item = makeItem(type: .text, plainText: "plain text after preview cache")
-        XCTAssertFalse(HistoryItemPresentationCache.shared.markdownMenuSignal(for: item))
-        HistoryItemPresentationCache.shared.storeMarkdownExportCapability(true, for: item)
-
-        XCTAssertTrue(HistoryItemMarkdownExportController.canOfferPNGMenuItem(item: item, filePreviewInfo: nil))
-    }
-
-    func testCanOfferPNGMenuItemExactFalseOverridesPositiveFastSignal() {
-        let item = makeItem(type: .text, plainText: "# heuristic signal")
-        XCTAssertTrue(HistoryItemPresentationCache.shared.markdownMenuSignal(for: item))
-        HistoryItemPresentationCache.shared.storeMarkdownExportCapability(false, for: item)
-
-        XCTAssertFalse(HistoryItemMarkdownExportController.canOfferPNGMenuItem(item: item, filePreviewInfo: nil))
-    }
-
-    func testCanOfferPNGMenuItemAcceptsPrecomputedContentRevision() {
-        let item = makeItem(type: .html, plainText: "**cached**")
-        let revision = ClipboardItemContentRevision(item: item)
-
-        XCTAssertTrue(
-            HistoryItemMarkdownExportController.canOfferPNGMenuItem(
-                item: item,
-                contentRevision: revision,
-                filePreviewInfo: nil
+    func testOpeningTheMenuDoesNotComputeExactExportEligibility() async {
+        let cache = HistoryItemPresentationCache.shared
+        for (type, text, expected) in [
+            (ClipboardItemType.text, "# Title\n\n- bullet", true),
+            (.html, "\n**cached**\n", true),
+            (.text, "just a plain sentence", false)
+        ] {
+            let item = makeItem(type: type, plainText: text)
+            let revision = ClipboardItemContentRevision(item: item)
+            let offered = HistoryItemMarkdownExportController.canOfferPNGMenuItem(
+                item: item, contentRevision: revision, filePreviewInfo: nil
             )
-        )
-        XCTAssertEqual(
-            HistoryItemPresentationCache.shared.cachedMarkdownMenuSignal(for: revision),
-            true
-        )
-        XCTAssertNil(HistoryItemPresentationCache.shared.cachedMarkdownExportCapability(for: revision))
+            XCTAssertEqual(offered, expected, text)
+            XCTAssertEqual(cache.cachedMarkdownMenuSignal(for: revision), expected, text)
+            XCTAssertNil(cache.cachedMarkdownExportCapability(for: revision), "Opening the menu must stay cheap")
+            XCTAssertEqual(HistoryItemMarkdownExportController.canExportPNG(item: item, filePreviewInfo: nil), expected, text)
+            XCTAssertEqual(cache.cachedMarkdownExportCapability(for: revision), expected, text)
+            if offered {
+                let source = await HistoryItemMarkdownExportController.loadMarkdownSource(item: item, filePreviewInfo: nil)
+                XCTAssertEqual(source, text, "Export must preserve the original whitespace")
+            }
+        }
     }
 
-    func testCanExportPNGForMarkdownFilePreview() throws {
-        let url = try createTemporaryFile(named: "note.md", contents: "# Title\n\nBody")
-        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
-
-        let item = makeItem(type: .file, plainText: url.path)
-        let previewInfo = try XCTUnwrap(FilePreviewSupport.previewInfo(from: url.path))
-
-        XCTAssertTrue(HistoryItemMarkdownExportController.canExportPNG(item: item, filePreviewInfo: previewInfo))
+    func testPreviewDecisionSupersedesTheInitialMenuHintInBothDirections() {
+        for (text, initial) in [("plain text", false), ("# Heading", true)] {
+            let item = makeItem(type: .text, plainText: text)
+            XCTAssertEqual(HistoryItemMarkdownExportController.canOfferPNGMenuItem(item: item, filePreviewInfo: nil), initial)
+            HistoryItemPresentationCache.shared.storeMarkdownExportCapability(!initial, for: item)
+            XCTAssertEqual(HistoryItemMarkdownExportController.canOfferPNGMenuItem(item: item, filePreviewInfo: nil), !initial)
+        }
     }
 
-    func testCanExportPNGRejectsNonMarkdownFilePreview() throws {
-        let url = try createTemporaryFile(named: "note.txt", contents: "# Title\n\nBody")
-        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
-
-        let item = makeItem(type: .file, plainText: url.path)
-        let previewInfo = try XCTUnwrap(FilePreviewSupport.previewInfo(from: url.path))
-
-        XCTAssertFalse(HistoryItemMarkdownExportController.canExportPNG(item: item, filePreviewInfo: previewInfo))
+    func testFileMenuEligibilityAndLoadedSourceAgree() async throws {
+        let text = "# 标题\n\n- bullet\n"
+        for (name, eligible) in [("note.md", true), ("note.txt", false)] {
+            let url = try createTemporaryFile(named: name, contents: text)
+            defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+            let item = makeItem(type: .file, plainText: url.path)
+            let preview = try XCTUnwrap(FilePreviewSupport.previewInfo(from: url.path))
+            XCTAssertEqual(HistoryItemMarkdownExportController.canOfferPNGMenuItem(item: item, filePreviewInfo: preview), eligible, name)
+            XCTAssertEqual(HistoryItemMarkdownExportController.canExportPNG(item: item, filePreviewInfo: preview), eligible, name)
+            let source = await HistoryItemMarkdownExportController.loadMarkdownSource(item: item, filePreviewInfo: preview)
+            XCTAssertEqual(source, eligible ? text : nil, name)
+        }
     }
 
-    func testLoadMarkdownSourceReturnsTextPayloadForMarkdownTextItem() async {
-        let item = makeItem(type: .html, plainText: "# Title\n\nParagraph")
-
-        let source = await HistoryItemMarkdownExportController.loadMarkdownSource(item: item, filePreviewInfo: nil)
-
-        XCTAssertEqual(source, "# Title\n\nParagraph")
-    }
-
-    func testLoadMarkdownSourceReadsMarkdownFileContents() async throws {
-        let expected = "# Heading\n\n- bullet"
-        let url = try createTemporaryFile(named: "fixture.md", contents: expected)
-        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
-
-        let item = makeItem(type: .file, plainText: url.path)
-        let previewInfo = try XCTUnwrap(FilePreviewSupport.previewInfo(from: url.path))
-
-        let source = await HistoryItemMarkdownExportController.loadMarkdownSource(item: item, filePreviewInfo: previewInfo)
-
-        XCTAssertEqual(source, expected)
-    }
-
-    func testDefaultResolutionScaleUsesStoredSetting() {
-        UserDefaults.standard.set(150, forKey: exportResolutionPercentUserDefaultsKey)
-
-        XCTAssertEqual(HistoryItemMarkdownExportController.defaultResolutionScale(), 1.5)
-    }
-
-    func testDefaultResolutionScaleFallsBackTo1xForInvalidStoredSetting() {
-        UserDefaults.standard.set(125, forKey: exportResolutionPercentUserDefaultsKey)
-
-        XCTAssertEqual(HistoryItemMarkdownExportController.defaultResolutionScale(), 1.0)
+    func testExportResolutionUsesStoredSelectionAndFallsBackForUnsupportedValues() {
+        for (percent, scale) in [(150, 1.5), (125, 1.0), (200, 2.0)] {
+            UserDefaults.standard.set(percent, forKey: exportResolutionPercentUserDefaultsKey)
+            XCTAssertEqual(HistoryItemMarkdownExportController.defaultResolutionScale(), CGFloat(scale), "\(percent)%")
+        }
     }
 
     private func makeItem(type: ClipboardItemType, plainText: String) -> ClipboardItemDTO {

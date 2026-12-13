@@ -92,38 +92,12 @@ final class SettingsStorePersistenceTests: XCTestCase {
         try? FileManager.default.removeItem(at: settingsDirectory)
     }
 
-    func testSaveAndLoadPollingIntervalPersists() async {
-        let suiteName = settingsDirectory.appendingPathComponent("settings").path
-
-        let store = SettingsStore(suiteName: suiteName)
-
+    func testSettingsSurviveReopeningTheStore() async {
+        let path = settingsDirectory.appendingPathComponent("settings").path
+        let store = SettingsStore(suiteName: path)
         var settings = await store.load()
         settings.clipboardPollingIntervalMs = 1200
-        await store.save(settings)
-
-        let loaded = await store.load()
-        XCTAssertEqual(loaded.clipboardPollingIntervalMs, 1200)
-    }
-
-    func testSaveAndLoadMarkdownLayoutScalePersists() async {
-        let suiteName = settingsDirectory.appendingPathComponent("settings").path
-
-        let store = SettingsStore(suiteName: suiteName)
-
-        var settings = await store.load()
         settings.markdownChatGPTLayoutScalePercent = 125
-        await store.save(settings)
-
-        let loaded = await store.load()
-        XCTAssertEqual(loaded.markdownChatGPTLayoutScalePercent, 125)
-    }
-
-    func testSaveAndLoadPngquantSettingsPersist() async {
-        let suiteName = settingsDirectory.appendingPathComponent("settings").path
-
-        let store = SettingsStore(suiteName: suiteName)
-
-        var settings = await store.load()
         settings.pngquantBinaryPath = "/tmp/pngquant"
         settings.pngquantMarkdownExportEnabled = false
         settings.pngquantMarkdownExportQualityMin = 60
@@ -137,78 +111,19 @@ final class SettingsStorePersistenceTests: XCTestCase {
         settings.pngquantCopyImageColors = 64
         await store.save(settings)
 
-        let loaded = await store.load()
-        XCTAssertEqual(loaded.pngquantBinaryPath, "/tmp/pngquant")
-        XCTAssertFalse(loaded.pngquantMarkdownExportEnabled)
-        XCTAssertEqual(loaded.pngquantMarkdownExportQualityMin, 60)
-        XCTAssertEqual(loaded.pngquantMarkdownExportQualityMax, 75)
-        XCTAssertEqual(loaded.pngquantMarkdownExportSpeed, 11)
-        XCTAssertEqual(loaded.pngquantMarkdownExportColors, 128)
-        XCTAssertTrue(loaded.pngquantCopyImageEnabled)
-        XCTAssertEqual(loaded.pngquantCopyImageQualityMin, 55)
-        XCTAssertEqual(loaded.pngquantCopyImageQualityMax, 70)
-        XCTAssertEqual(loaded.pngquantCopyImageSpeed, 1)
-        XCTAssertEqual(loaded.pngquantCopyImageColors, 64)
+        let reopened = await SettingsStore(suiteName: path).load()
+        XCTAssertEqual(reopened, settings)
     }
 
-    func testPollingIntervalClampedWhenDecoding() async {
-        let suiteName = settingsDirectory.appendingPathComponent("settings").path
-
-        let defaults = UserDefaults(suiteName: suiteName)!
-        let store = SettingsStore(suiteName: suiteName)
-
-        defaults.set(
-            [
-                "clipboardPollingIntervalMs": 10
-            ],
-            forKey: "ScopySettings"
-        )
-        let minLoaded = await store.load()
-        XCTAssertEqual(minLoaded.clipboardPollingIntervalMs, 100)
-
-        defaults.set(
-            [
-                "clipboardPollingIntervalMs": 99999
-            ],
-            forKey: "ScopySettings"
-        )
-        let maxLoaded = await store.load()
-        XCTAssertEqual(maxLoaded.clipboardPollingIntervalMs, 2000)
-    }
-
-    func testMarkdownLayoutScaleClampedWhenDecoding() async {
-        let suiteName = settingsDirectory.appendingPathComponent("settings").path
-
-        let defaults = UserDefaults(suiteName: suiteName)!
-        let store = SettingsStore(suiteName: suiteName)
-
-        defaults.set(
-            [
-                "markdownChatGPTLayoutScalePercent": 175
-            ],
-            forKey: "ScopySettings"
-        )
-
-        let loaded = await store.load()
-        XCTAssertEqual(loaded.markdownChatGPTLayoutScalePercent, 175)
-
-        defaults.set(
-            [
-                "markdownChatGPTLayoutScalePercent": 50
-            ],
-            forKey: "ScopySettings"
-        )
-        let minLoaded = await store.load()
-        XCTAssertEqual(minLoaded.markdownChatGPTLayoutScalePercent, 80)
-
-        defaults.set(
-            [
-                "markdownChatGPTLayoutScalePercent": 250
-            ],
-            forKey: "ScopySettings"
-        )
-        let maxLoaded = await store.load()
-        XCTAssertEqual(maxLoaded.markdownChatGPTLayoutScalePercent, 200)
+    func testOutOfRangeSettingsAreClampedOnRead() async throws {
+        let path = settingsDirectory.appendingPathComponent("settings").path
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: path))
+        for (interval, scale, expectedInterval, expectedScale) in [(10, 50, 100, 80), (1200, 175, 1200, 175), (99999, 250, 2000, 200)] {
+            defaults.set(["clipboardPollingIntervalMs": interval, "markdownChatGPTLayoutScalePercent": scale], forKey: "ScopySettings")
+            let loaded = await SettingsStore(suiteName: path).load()
+            XCTAssertEqual(loaded.clipboardPollingIntervalMs, expectedInterval)
+            XCTAssertEqual(loaded.markdownChatGPTLayoutScalePercent, expectedScale)
+        }
     }
 
     func testPngquantSettingsClampedWhenDecoding() async {
@@ -249,47 +164,25 @@ final class SearchHintTests: XCTestCase {
         return stack.makeViewModel()
     }
 
-    func testExactShortQueryShowsHint() async throws {
-        let viewModel = try await makeViewModel()
+    func testSearchHintFollowsTheActiveQueryAndDisappearsWhenCoverageIsComplete() async throws {
+        let model = try await makeViewModel()
+        model.searchMode = .exact
+        model.searchQuery = " ab "
+        let shortHint = try XCTUnwrap(model.searchCoverageHint)
+        XCTAssertTrue(shortHint.contains("2000"))
+        model.searchQuery = "abc"
+        XCTAssertNil(model.searchCoverageHint)
 
-        viewModel.searchMode = .exact
-        viewModel.searchQuery = "ab"
-
-        let hint = viewModel.searchCoverageHint
-        XCTAssertNotNil(hint)
-        XCTAssertTrue(hint?.contains("2000") ?? false)
-    }
-
-    func testExactLongQueryDoesNotShowHint() async throws {
-        let viewModel = try await makeViewModel()
-
-        viewModel.searchMode = .exact
-        viewModel.searchQuery = "abc"
-
-        XCTAssertNil(viewModel.searchCoverageHint)
-    }
-
-    func testRegexShowsHint() async throws {
-        let viewModel = try await makeViewModel()
-
-        viewModel.searchMode = .regex
-        viewModel.searchQuery = "Item \\\\d+"
-
-        let hint = viewModel.searchCoverageHint
-        XCTAssertNotNil(hint)
-        XCTAssertTrue(hint?.contains("2000") ?? false)
-    }
-
-    func testFuzzyStagedCoverageShowsProgressHint() async throws {
-        let viewModel = try await makeViewModel()
-
-        viewModel.searchMode = .fuzzyPlus
-        viewModel.searchQuery = "cmd"
-        viewModel.searchCoverage = .stagedRefine
-
-        let hint = viewModel.searchCoverageHint
-        XCTAssertNotNil(hint)
-        XCTAssertTrue(hint?.contains("full search") ?? false)
+        model.searchMode = .regex
+        let regexHint = try XCTUnwrap(model.searchCoverageHint)
+        XCTAssertTrue(regexHint.contains("2000"))
+        XCTAssertNotEqual(regexHint, shortHint)
+        model.searchMode = .fuzzyPlus
+        model.searchCoverage = .stagedRefine
+        let progress = try XCTUnwrap(model.searchCoverageHint)
+        XCTAssertNotEqual(progress, regexHint)
+        model.searchCoverage = .complete
+        XCTAssertNil(model.searchCoverageHint)
     }
 
     func testApplySettingsDoesNotOverrideManualSessionSearchMode() async throws {
