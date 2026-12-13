@@ -63,13 +63,12 @@ test-unit: markdown-assets-verify setup
 		-scheme Scopy \
 		-destination platform=macOS \
 		-only-testing:ScopyTests \
+		-parallel-testing-enabled YES -maximum-parallel-testing-workers 10 \
 		-derivedDataPath $(DERIVED_DATA_BASE)/Scopy-Tests \
 		SWIFT_TREAT_WARNINGS_AS_ERRORS=YES \
 		$(VERSION_ARGS) \
 		2>&1 | tee $(LOG_DIR)/test-unit.log'
-
-
-
+	@python3 scripts/verify-native-tests.py $(LOG_DIR)/test-unit.log
 
 # 运行 release 配置的快照性能校验（ScopyBench + 阈值断言）
 test-snapshot-perf-release: setup

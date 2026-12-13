@@ -144,38 +144,47 @@ def check_test_pasteboard(root: Path) -> list[dict]:
     ]
 
 
-def check_zero_assertion_tests(root: Path) -> list[dict]:
-    # Discover every declaration independently. A brace inside an HTML or LaTeX
-    # fixture must not swallow later methods, or let one borrow the next assertion.
+def native_cases(root: Path):
+    """Read the XCTest source inventory independently of Xcode's generated project."""
     method = re.compile(r"^([ \t]*)(?:override\s+)?func\s+(test\w*)\s*\(\s*\)")
-    silent_guard = re.compile(r"guard\b.+\belse\s*{\s*return\s*}")
-    assertion = re.compile(r"\b(?:XCTAssert\w*|XCTFail|assert[A-Z]\w*|expectError)\s*\(")
-    findings = []
     for path in sorted((root / "ScopyTests").rglob("*.swift")):
         lines = path.read_text(encoding="utf-8").splitlines()
+        suite = None
         for index, line in enumerate(lines):
+            if declaration := re.match(r"^\s*(?:final\s+)?class (\w+)\s*:\s*XCTestCase\b", line):
+                suite = declaration[1]
             match = method.match(line)
             if not match:
                 continue
+            # A brace inside HTML or LaTeX must not hide the next test.
             indent, name = match.groups()
             body = [line.split("//", 1)[0]]
             for j in range(index + 1, len(lines)):
                 code = lines[j].split("//", 1)[0].rstrip()
                 if code.startswith(indent + "}") or method.match(code):
                     break
-                if silent_guard.match(code[len(indent) + 4:]) and code.startswith(indent + "    "):
-                    findings.append({
-                        "rule": "silent-test-return",
-                        "path": f"{path.relative_to(root)}:{j + 1}",
-                        "detail": f"{name}: use try XCTUnwrap for required fixtures or XCTFail on failure",
-                    })
-                body.append(code)
-            if not assertion.search("\n".join(body)):
+                body.append(code.removeprefix(indent))
+            yield path.relative_to(root), index + 1, suite, name, body
+
+
+def check_zero_assertion_tests(root: Path) -> list[dict]:
+    silent_guard = re.compile(r"    guard\b.+\belse\s*{\s*return\s*}")
+    assertion = re.compile(r"\b(?:XCTAssert\w*|XCTFail|assert[A-Z]\w*|expectError)\s*\(")
+    findings = []
+    for path, start, _, name, body in native_cases(root):
+        for number, line in enumerate(body, start):
+            if silent_guard.match(line):
                 findings.append({
-                    "rule": "zero-assertion-test",
-                    "path": f"{path.relative_to(root)}:{index + 1}",
-                    "detail": f"{name}: verify the outcome with XCTAssert or an assert helper, or remove the test",
+                    "rule": "silent-test-return",
+                    "path": f"{path}:{number}",
+                    "detail": f"{name}: use try XCTUnwrap for required fixtures or XCTFail on failure",
                 })
+        if not assertion.search("\n".join(body)):
+            findings.append({
+                "rule": "zero-assertion-test",
+                "path": f"{path}:{start}",
+                "detail": f"{name}: verify the outcome with XCTAssert or an assert helper, or remove the test",
+            })
     return findings
 
 
