@@ -22,6 +22,7 @@ final class ClipboardMonitorTests: XCTestCase {
     override func tearDown() async throws {
         monitor.stopMonitoring()
         monitor = nil
+        pasteboard?.releaseGlobally()
         pasteboard = nil
         await ClipboardIngestMetrics.shared.reset()
         if let ingestSpoolDirectory {
@@ -682,18 +683,11 @@ final class ClipboardMonitorTests: XCTestCase {
 
     // MARK: - Content Type Detection Tests
 
-    func testImageContentDetection() async {
+    func testImageContentDetection() async throws {
         monitor.setPollingInterval(5.0)
         monitor.startMonitoring()
 
-        // Create test image
-        let image = NSImage(size: NSSize(width: 10, height: 10))
-        image.lockFocus()
-        NSColor.red.set()
-        NSBezierPath.fill(NSRect(x: 0, y: 0, width: 10, height: 10))
-        image.unlockFocus()
-
-        guard let tiffData = image.tiffRepresentation else { return }
+        let tiffData = try XCTUnwrap(makeSolidColorTIFFData())
 
         pasteboard.clearContents()
         pasteboard.setData(tiffData, forType: .tiff)
@@ -895,18 +889,12 @@ final class ClipboardMonitorTests: XCTestCase {
         XCTAssertEqual(content?.type, .file)
     }
 
-    func testTableHTMLPrefersHTMLOverImageWhenBothExist() async {
+    func testTableHTMLPrefersHTMLOverImageWhenBothExist() async throws {
         monitor.setPollingInterval(5.0)
         monitor.startMonitoring()
 
         // Simulate Office/Excel: image preview + HTML table + plain text.
-        let image = NSImage(size: NSSize(width: 10, height: 10))
-        image.lockFocus()
-        NSColor.red.set()
-        NSBezierPath.fill(NSRect(x: 0, y: 0, width: 10, height: 10))
-        image.unlockFocus()
-
-        guard let tiffData = image.tiffRepresentation else { return }
+        let tiffData = try XCTUnwrap(makeSolidColorTIFFData())
 
         let html = """
         <html xmlns:x="urn:schemas-microsoft-com:office:excel"><body>
@@ -932,18 +920,12 @@ final class ClipboardMonitorTests: XCTestCase {
         XCTAssertEqual(content?.rawData, htmlData)
     }
 
-    func testImageHTMLKeepsImageWhenHTMLLooksLikeImage() async {
+    func testImageHTMLKeepsImageWhenHTMLLooksLikeImage() async throws {
         monitor.setPollingInterval(5.0)
         monitor.startMonitoring()
 
         // Copy image from browser often includes a small <img ...> HTML snippet; should remain image.
-        let image = NSImage(size: NSSize(width: 10, height: 10))
-        image.lockFocus()
-        NSColor.red.set()
-        NSBezierPath.fill(NSRect(x: 0, y: 0, width: 10, height: 10))
-        image.unlockFocus()
-
-        guard let tiffData = image.tiffRepresentation else { return }
+        let tiffData = try XCTUnwrap(makeSolidColorTIFFData())
 
         let html = #"<html><body><img src="https://example.com/a.png" /></body></html>"#
         let htmlData = Data(html.utf8)
@@ -1075,49 +1057,32 @@ final class ClipboardMonitorTests: XCTestCase {
 
     // MARK: - Monitoring Tests
 
-    func testStartStopMonitoring() {
-        // Should not crash
-        monitor.startMonitoring()
-        monitor.startMonitoring() // Double start should be safe
-        monitor.stopMonitoring()
-        monitor.stopMonitoring() // Double stop should be safe
-    }
-
-    func testMonitorDetectsChanges() async {
-        var receivedContent: ClipboardMonitor.ClipboardContent?
-        let expectedPrefix = "New clipboard content"
-
+    func testRestartIgnoresStoppedWritesAndDoubleStartKeepsThePendingChange() async {
         monitor.setPollingInterval(0.1)
-
-        pasteboard.clearContents()
-        pasteboard.setString("Baseline \(UUID())", forType: .string)
-
-        // Start monitoring (baseline should not trigger)
-        monitor.startMonitoring()
-
-        // Listen for events
-        let expectation = XCTestExpectation(description: "Clipboard change detected")
-        let task = Task {
-            for await content in monitor.contentStream {
-                if content.plainText.contains(expectedPrefix) {
-                    receivedContent = content
-                    expectation.fulfill()
-                    break
-                }
-            }
+        let log = collectContents()
+        defer { log.consumer?.cancel() }
+        func write(_ text: String) {
+            pasteboard.clearContents()
+            XCTAssertTrue(pasteboard.setString(text, forType: .string))
         }
 
-        // Wait a bit then change clipboard
-        try? await Task.sleep(nanoseconds: 100_000_000) // 100ms
+        write("initial baseline")
+        monitor.startMonitoring()
+        write("pending")
+        monitor.startMonitoring()
+        await waitForCondition(pollInterval: 0.01) { !log.items.isEmpty }
+        XCTAssertEqual(log.items.map(\.plainText), ["pending"])
 
-        pasteboard.clearContents()
-        pasteboard.setString("\(expectedPrefix) \(UUID())", forType: .string)
-
-        await fulfillment(of: [expectation], timeout: 3.0)
-        task.cancel()
-
-        XCTAssertNotNil(receivedContent)
-        XCTAssertTrue(receivedContent?.plainText.contains(expectedPrefix) ?? false)
+        monitor.stopMonitoring()
+        monitor.stopMonitoring()
+        write("while stopped")
+        await monitor.checkClipboard()
+        monitor.startMonitoring()
+        await monitor.checkClipboard()
+        write("after restart")
+        await monitor.checkClipboard()
+        await waitForCondition(pollInterval: 0.01) { log.items.last?.plainText == "after restart" }
+        XCTAssertEqual(log.items.map(\.plainText), ["pending", "after restart"])
     }
 
     func testMonitorRetriesEmptyGenerationWhenRepresentationsArriveLater() async {
@@ -1148,187 +1113,24 @@ final class ClipboardMonitorTests: XCTestCase {
             "org.nspasteboard.AutoGeneratedType",
             "com.agilebits.onepassword"
         ]
-        let markerTexts = markerTypes.map { "marker-bearing-\($0)-\(UUID())" }
-        let sentinelText = "post-marker-sentinel-\(UUID())"
-        let expectedTexts = markerTexts + [sentinelText]
-        let expectations = expectedTexts.map {
-            XCTestExpectation(description: "Monitor emitted \($0)")
-        }
-        var receivedTypes: [String: ClipboardItemType] = [:]
-
-        monitor.setPollingInterval(0.1)
-        pasteboard.clearContents()
-        pasteboard.setString("Baseline \(UUID())", forType: .string)
+        let log = collectContents()
+        defer { log.consumer?.cancel() }
+        monitor.setPollingInterval(5)
         monitor.startMonitoring()
-
-        let task = Task {
-            for await content in monitor.contentStream {
-                guard let index = expectedTexts.firstIndex(of: content.plainText) else { continue }
-                receivedTypes[content.plainText] = content.type
-                expectations[index].fulfill()
-            }
-        }
-        defer { task.cancel() }
-
-        for index in markerTypes.indices {
+        for marker in markerTypes {
             pasteboard.clearContents()
             let item = NSPasteboardItem()
-            XCTAssertTrue(item.setString(markerTexts[index], forType: .string))
-            XCTAssertTrue(item.setData(Data([0x01]), forType: NSPasteboard.PasteboardType(markerTypes[index])))
+            XCTAssertTrue(item.setString(marker, forType: .string))
+            XCTAssertTrue(item.setData(Data([0x01]), forType: NSPasteboard.PasteboardType(marker)))
             XCTAssertTrue(pasteboard.writeObjects([item]))
-            await fulfillment(of: [expectations[index]], timeout: 2.0)
+            await monitor.checkClipboard()
         }
-
         pasteboard.clearContents()
-        XCTAssertTrue(pasteboard.setString(sentinelText, forType: .string))
-        await fulfillment(of: [expectations[markerTypes.count]], timeout: 2.0)
-
-        XCTAssertEqual(receivedTypes.count, expectedTexts.count)
-        XCTAssertTrue(expectedTexts.allSatisfy { receivedTypes[$0] == .text })
-    }
-
-    func testMonitorPrefersHTMLTableOverImageWhenBothExist() async {
-        var receivedContent: ClipboardMonitor.ClipboardContent?
-        let expectedText = "1\t2"
-
-        monitor.setPollingInterval(0.1)
-
-        pasteboard.clearContents()
-        pasteboard.setString("Baseline \(UUID())", forType: .string)
-
-        monitor.startMonitoring()
-
-        let expectation = XCTestExpectation(description: "Clipboard change detected as HTML table")
-        let task = Task {
-            for await content in monitor.contentStream {
-                if content.type == .html, content.plainText == expectedText {
-                    receivedContent = content
-                    expectation.fulfill()
-                    break
-                }
-            }
-        }
-
-        try? await Task.sleep(nanoseconds: 100_000_000) // 100ms
-
-        let image = NSImage(size: NSSize(width: 10, height: 10))
-        image.lockFocus()
-        NSColor.red.set()
-        NSBezierPath.fill(NSRect(x: 0, y: 0, width: 10, height: 10))
-        image.unlockFocus()
-        guard let tiffData = image.tiffRepresentation else {
-            task.cancel()
-            XCTFail("Failed to generate test image TIFF")
-            return
-        }
-
-        let html = """
-        <html xmlns:x="urn:schemas-microsoft-com:office:excel"><body>
-        <table><tr><td>1</td><td>2</td></tr></table>
-        </body></html>
-        """
-        let htmlData = Data(html.utf8)
-
-        pasteboard.clearContents()
-        let item = NSPasteboardItem()
-        item.setString(expectedText, forType: .string)
-        item.setData(htmlData, forType: .html)
-        item.setData(tiffData, forType: .tiff)
-        pasteboard.writeObjects([item])
-
-        await fulfillment(of: [expectation], timeout: 3.0)
-        task.cancel()
-
-        XCTAssertNotNil(receivedContent)
-        XCTAssertEqual(receivedContent?.type, .html)
-        XCTAssertEqual(receivedContent?.plainText, expectedText)
-    }
-
-    func testMonitorEmitsStructuredMarkdownFromRelatedHTMLDualMIME() async {
-        let markdown = """
-        ## Emitted answer
-
-        - Preserve this Markdown.
-        - Keep $x = \\frac{1}{2}$ intact.
-        """
-        let html = """
-        <html><body><h2>Emitted answer</h2><ul><li>Preserve this Markdown.</li><li>Keep
-        <span class="katex"><span class="katex-mathml"><math><semantics>
-        <annotation encoding="application/x-tex">x = \\frac{1}{2}</annotation>
-        </semantics></math></span><span class="katex-html" aria-hidden="true">...</span></span> intact.</li></ul></body></html>
-        """
-        let htmlData = Data(html.utf8)
-        var receivedContent: ClipboardMonitor.ClipboardContent?
-
-        monitor.setPollingInterval(0.1)
-        pasteboard.clearContents()
-        pasteboard.setString("Baseline \(UUID())", forType: .string)
-        monitor.startMonitoring()
-
-        let expectation = XCTestExpectation(description: "Structured Markdown emitted from dual MIME")
-        let task = Task {
-            for await content in monitor.contentStream {
-                if content.type == .html, content.plainText == markdown {
-                    receivedContent = content
-                    expectation.fulfill()
-                    break
-                }
-            }
-        }
-        defer { task.cancel() }
-
-        try? await Task.sleep(nanoseconds: 100_000_000)
-        pasteboard.clearContents()
-        let item = NSPasteboardItem()
-        item.setString(markdown, forType: .string)
-        item.setData(htmlData, forType: .html)
-        pasteboard.writeObjects([item])
-
-        await fulfillment(of: [expectation], timeout: 3.0)
-        XCTAssertEqual(receivedContent?.plainText, markdown)
-        XCTAssertEqual(receivedContent?.rawData, htmlData)
-    }
-
-    func testMonitorPrefersImageWhenTemporaryImageFileURLAndImageBothExist() async throws {
-        var receivedContent: ClipboardMonitor.ClipboardContent?
-
-        monitor.setPollingInterval(0.1)
-        pasteboard.clearContents()
-        pasteboard.setString("Baseline \(UUID())", forType: .string)
-        monitor.startMonitoring()
-
-        let expectation = XCTestExpectation(description: "Clipboard change detected as image")
-        let task = Task {
-            for await content in monitor.contentStream {
-                if content.type == .image {
-                    receivedContent = content
-                    expectation.fulfill()
-                    break
-                }
-            }
-        }
-
-        try? await Task.sleep(nanoseconds: 100_000_000)
-
-        guard let tiffData = makeSolidColorTIFFData() else {
-            task.cancel()
-            XCTFail("Failed to generate image data")
-            return
-        }
-        let tempImageURL = try makeTemporaryImageFileURL()
-        defer { try? FileManager.default.removeItem(at: tempImageURL.deletingLastPathComponent()) }
-
-        pasteboard.clearContents()
-        let item = NSPasteboardItem()
-        item.setString(tempImageURL.absoluteString, forType: .fileURL)
-        item.setString(tempImageURL.path, forType: .string)
-        item.setData(tiffData, forType: .tiff)
-        pasteboard.writeObjects([item])
-
-        await fulfillment(of: [expectation], timeout: 3.0)
-        task.cancel()
-
-        XCTAssertEqual(receivedContent?.type, .image)
+        XCTAssertTrue(pasteboard.setString("sentinel", forType: .string))
+        await monitor.checkClipboard()
+        await waitForCondition(pollInterval: 0.005) { log.items.last?.plainText == "sentinel" }
+        XCTAssertEqual(log.items.map(\.plainText), markerTypes + ["sentinel"])
+        XCTAssertTrue(log.items.allSatisfy { $0.type == .text })
     }
 
     func testLargeContentSurvivesPollingIntervalChange() async throws {

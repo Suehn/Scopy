@@ -322,7 +322,7 @@ final class ClipboardServiceCopyToClipboardTests: XCTestCase {
         let urls = try await service.fileURLs(itemID: insertedStandardPNGImageItemID)
 
         XCTAssertEqual(urls.count, 1)
-        guard let url = urls.first else { return }
+        let url = try XCTUnwrap(urls.first)
         XCTAssertTrue(FileManager.default.fileExists(atPath: url.path))
         XCTAssertTrue(url.path.contains("/Scopy/AirDrop/"))
         XCTAssertEqual(url.pathExtension, "png")

@@ -145,46 +145,37 @@ def check_test_pasteboard(root: Path) -> list[dict]:
 
 
 def check_zero_assertion_tests(root: Path) -> list[dict]:
+    # Discover every declaration independently. A brace inside an HTML or LaTeX
+    # fixture must not swallow later methods, or let one borrow the next assertion.
+    method = re.compile(r"^([ \t]*)(?:override\s+)?func\s+(test\w*)\s*\(\s*\)")
+    silent_guard = re.compile(r"guard\b.+\belse\s*{\s*return\s*}")
+    assertion = re.compile(r"\b(?:XCTAssert\w*|XCTFail|assert[A-Z]\w*|expectError)\s*\(")
     findings = []
-    assert_re = re.compile(r"\b(XCTAssert\w*|XCTFail|XCTUnwrap|XCTExpectFailure|#expect|#require|assert\w*\(|expect\w*\()")
-    tests_dir = root / "ScopyTests"
-    if not tests_dir.exists():
-        return findings
-    for path in sorted(tests_dir.rglob("*.swift")):
-        rel = str(path.relative_to(root))
-        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
-        i = 0
-        while i < len(lines):
-            m = re.match(r"^\s*(?:override\s+)?func\s+(test[A-Z0-9_][A-Za-z0-9_]*)\s*\(\s*\)", lines[i])
-            if not m:
-                i += 1
+    for path in sorted((root / "ScopyTests").rglob("*.swift")):
+        lines = path.read_text(encoding="utf-8").splitlines()
+        for index, line in enumerate(lines):
+            match = method.match(line)
+            if not match:
                 continue
-            start_line = i + 1
-            func_name = m.group(1)
-            brace_depth = 0
-            seen_brace = False
-            body_lines = []
-            while i < len(lines):
-                line = lines[i]
-                body_lines.append(line)
-                for ch in line:
-                    if ch == "{":
-                        brace_depth += 1
-                        seen_brace = True
-                    elif ch == "}":
-                        brace_depth -= 1
-                i += 1
-                if seen_brace and brace_depth <= 0:
+            indent, name = match.groups()
+            body = [line.split("//", 1)[0]]
+            for j in range(index + 1, len(lines)):
+                code = lines[j].split("//", 1)[0].rstrip()
+                if code.startswith(indent + "}") or method.match(code):
                     break
-            body = "\n".join(body_lines)
-            if not assert_re.search(body) and "XCTSkip" not in body:
-                # Ignore helpers that clearly delegate to an assertion helper method (`verify*`, `assert*`, `check*`, `run*`)
-                if not re.search(r"\b(?:verify|assert|check|expect|run)[A-Z][A-Za-z0-9_]*\s*\(", body):
+                if silent_guard.match(code[len(indent) + 4:]) and code.startswith(indent + "    "):
                     findings.append({
-                        "rule": "zero-assertion-test",
-                        "path": f"{rel}:{start_line}",
-                        "detail": f"{func_name} has no XCTAssert/XCTFail/verification helper",
+                        "rule": "silent-test-return",
+                        "path": f"{path.relative_to(root)}:{j + 1}",
+                        "detail": f"{name}: use try XCTUnwrap for required fixtures or XCTFail on failure",
                     })
+                body.append(code)
+            if not assertion.search("\n".join(body)):
+                findings.append({
+                    "rule": "zero-assertion-test",
+                    "path": f"{path.relative_to(root)}:{index + 1}",
+                    "detail": f"{name}: verify the outcome with XCTAssert or an assert helper, or remove the test",
+                })
     return findings
 
 

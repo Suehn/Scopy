@@ -54,17 +54,21 @@ class StructureLintTests(unittest.TestCase):
             (root / "ScopyTests/SampleTests.swift").write_text(
                 'import XCTest\n'
                 'final class SampleTests: XCTestCase {\n'
+                '    func testUnbalancedInput() {\n'
+                '        XCTAssertNotNil(render("{"))\n'
+                '    }\n'
                 '    func testNoAssertions() {\n'
-                '        let x = 1 + 1\n'
-                '        _ = x\n'
+                '        monitor.startMonitoring() // should not crash\n'
+                '        monitor.stopMonitoring()\n'
                 '    }\n'
                 '    func testWithAssertion() {\n'
-                '        XCTAssertEqual(1 + 1, 2)\n'
+                '        guard let bytes = image.tiffRepresentation else { return }\n'
+                '        XCTAssertFalse(bytes.isEmpty)\n'
                 '    }\n'
                 '}\n'
             )
             findings = structure.check_zero_assertion_tests(root)
-            self.assertEqual(len(findings), 1)
+            self.assertEqual([f["rule"] for f in findings], ["zero-assertion-test", "silent-test-return"])
             self.assertIn("testNoAssertions", findings[0]["detail"])
 
     def test_module_partition_passes_on_repo(self):
