@@ -1,286 +1,205 @@
 import AppKit
+import UniformTypeIdentifiers
 import XCTest
 @testable import ScopyKit
 
-/// The contract that makes "copy succeeded" observable to the caller.
-///
-/// A failed pasteboard write leaves the previous clipboard content in place. If copy reports
-/// success anyway, the panel closes over an unchanged clipboard and the Codex path pastes the
-/// *previous* content into the frontmost app, so failure has to be an error, usage stats must not
-/// advance, and the pasteboard must be left exactly as it was.
+/// Observe what other applications can read and what the user sees in history.
 @MainActor
 final class ClipboardCopyContractTests: XCTestCase {
-    private var service: (any ClipboardServiceProtocol)!
-    private var storage: StorageService!
-    private var pasteboard: NSPasteboard!
-    private var settingsStore: SettingsStore!
-    private var baseURL: URL!
-    private var databasePath: String!
+    private var stack: RealStack!
+    private var board: NSPasteboard { stack.pasteboard }
 
     override func setUp() async throws {
-        pasteboard = NSPasteboard.withUniqueName()
-
-        baseURL = FileManager.default.temporaryDirectory
-            .appendingPathComponent("scopy-copy-contract-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: baseURL, withIntermediateDirectories: true)
-        settingsStore = SettingsStore(suiteName: baseURL.appendingPathComponent("settings").path)
-        databasePath = baseURL.appendingPathComponent("clipboard.db").path
+        stack = try await RealStack.service(start: false)
     }
 
     override func tearDown() async throws {
-        if let service {
-            await service.stopAndWait()
+        await stack?.tearDown()
+        stack = nil
+    }
+
+    func testFailedCopyPreservesPreviousPasteAndUsage() async throws {
+        let external = Data(repeating: 65, count: ScopyThresholds.externalStorageBytes)
+        let html = try await stack.insert("external", type: .html, payload: external)
+        let image = try await stack.insert("[Image]", type: .image, payload: external)
+        let invalid = try await stack.insert("[Image]", type: .image, payload: Data([0, 1, 2, 3]))
+        try await stack.start()
+        for item in [html, image] {
+            try FileManager.default.removeItem(atPath: XCTUnwrap(item.storageRef))
         }
-        service = nil
-        storage = nil
-        if let baseURL {
-            try? FileManager.default.removeItem(at: baseURL)
+        let service = stack.client
+        let before = try await service.fetchRecent(limit: 3, offset: 0)
+        XCTAssertEqual(Set(before.map(\.id)), [html.id, image.id, invalid.id])
+        board.clearContents()
+        XCTAssertTrue(board.setString("previous copy", forType: .string))
+        let revision = board.changeCount
+
+        let unknown = UUID()
+        await assertFails(.itemNotFound(unknown)) { try await service.copyToClipboard(itemID: unknown) }
+        await assertFails(.payloadUnavailable(html.id)) { try await service.copyToClipboard(itemID: html.id) }
+        await assertFails(.payloadUnavailable(image.id)) { try await service.copyToClipboardOptimizedForCodex(itemID: image.id) }
+        await assertFails(.imageNotRenderable(invalid.id)) { try await service.copyToClipboard(itemID: invalid.id) }
+
+        XCTAssertEqual(board.changeCount, revision)
+        XCTAssertEqual(board.string(forType: .string), "previous copy")
+        let after = try await service.fetchRecent(limit: 3, offset: 0)
+        XCTAssertEqual(after.map(\.id), before.map(\.id))
+        XCTAssertEqual(after.map(\.useCount), before.map(\.useCount))
+    }
+
+    func testLegacyHTMLWithoutPlainTextPastesIntoRichAndPlainEditors() async throws {
+        let data = try XCTUnwrap("<html><body>你好 Hello</body></html>".data(using: .utf16))
+        let item = try await stack.insert("", type: .html, payload: data)
+        try await stack.start()
+        try await stack.client.copyToClipboard(itemID: item.id)
+        XCTAssertEqual(board.data(forType: .html), data)
+        XCTAssertEqual(board.string(forType: .string)?.trimmingCharacters(in: .whitespacesAndNewlines), "你好 Hello")
+    }
+
+    func testOnlyOptimizedPaletteReplayOffersExplicitTIFFAndNormalCopyClearsIt() async throws {
+        let screenshot = try TestFixture.data("history-replay-real-screenshot-paletted.png")
+        let palette = try await stack.insert("[Image]", type: .image, payload: screenshot)
+        let original = try XCTUnwrap(solidImage().representation(using: .png, properties: [:]))
+        let standard = try await stack.insert("[Image]", type: .image, payload: original)
+        try await stack.start()
+        let service = stack.client
+
+        // AppKit can synthesize TIFF for data(forType:) even when only PNG was published.
+        // Inspect the native item, which is what the narrow reader needs.
+        board.clearContents()
+        XCTAssertTrue(board.setString("stale text", forType: .string))
+        try await service.copyToClipboardOptimizedForCodex(itemID: palette.id)
+        XCTAssertNil(board.string(forType: .string))
+        let optimized = try XCTUnwrap(board.pasteboardItems?.first)
+        XCTAssertEqual(optimized.data(forType: .png), screenshot)
+        let tiff = try XCTUnwrap(optimized.data(forType: .tiff))
+        let decoded = try decode(tiff, as: .tiff)
+        let source = try decode(screenshot, as: .png)
+        XCTAssertEqual(decoded.width, source.width)
+        XCTAssertEqual(decoded.height, source.height)
+        XCTAssertEqual(decoded.colorSpace?.model, .rgb)
+        XCTAssertEqual(decoded.bitsPerComponent, 8)
+
+        try await service.copyToClipboard(itemID: palette.id)
+        let normal = try XCTUnwrap(board.pasteboardItems?.first)
+        XCTAssertEqual(normal.data(forType: .png), screenshot)
+        XCTAssertFalse(normal.types.contains(.tiff))
+        XCTAssertNotNil(NSImage(pasteboard: board))
+
+        try await service.copyToClipboardOptimizedForCodex(itemID: standard.id)
+        let trueColor = try XCTUnwrap(board.pasteboardItems?.first)
+        XCTAssertEqual(trueColor.data(forType: .png), original)
+        XCTAssertFalse(trueColor.types.contains(.tiff))
+    }
+
+    func testLegacyTIFFPastesAsPNGAndInlinePNGCanBeSharedWithoutReencoding() async throws {
+        let image = try solidImage()
+        let stored = try XCTUnwrap(image.representation(using: .png, properties: [:]))
+        let legacy = try await stack.insert("[Image]", type: .image, payload: XCTUnwrap(image.tiffRepresentation))
+        let inline = try await stack.insert("[Image]", type: .image, payload: stored)
+        try await stack.start()
+
+        try await stack.client.copyToClipboard(itemID: legacy.id)
+        let png = try XCTUnwrap(board.pasteboardItems?.first?.data(forType: .png))
+        let converted = try decode(png, as: .png)
+        XCTAssertEqual(converted.width, image.pixelsWide)
+        XCTAssertEqual(converted.height, image.pixelsHigh)
+        XCTAssertNotNil(NSImage(pasteboard: board))
+
+        try await stack.client.copyToClipboard(itemID: inline.id)
+        XCTAssertEqual(board.data(forType: .png), stored)
+        let urls = try await stack.client.fileURLs(itemID: inline.id)
+        let url = try XCTUnwrap(urls.first)
+        defer { try? FileManager.default.removeItem(at: url) }
+        XCTAssertEqual(urls.count, 1)
+        XCTAssertEqual(url.pathExtension, "png")
+        XCTAssertEqual(try Data(contentsOf: url), stored)
+    }
+
+    func testExternalImagePastesAsOriginalFileAndAsPNG() async throws {
+        let png = try TestFixture.data("history-replay-real-screenshot-paletted.png")
+        let item = try await stack.insert("[Image]", type: .image, payload: png, sizeBytes: ScopyThresholds.externalStorageBytes)
+        try await stack.start()
+        try await stack.client.copyToClipboard(itemID: item.id)
+        let file = URL(fileURLWithPath: try XCTUnwrap(item.storageRef))
+        assertPastedFiles([file])
+        XCTAssertEqual(try Data(contentsOf: file), png)
+        XCTAssertEqual(board.data(forType: .png), png)
+    }
+
+    func testTemporaryScreenshotPastesAsImageWhileFinderSelectionsKeepIdentityAndOrder() async throws {
+        let finderImage = try TestFixture.url("history-replay-real-screenshot-paletted.png")
+        let screenshot = stack.root.appendingPathComponent("temporary.png")
+        let bytes = try Data(contentsOf: finderImage)
+        try bytes.write(to: screenshot)
+        let temporary = try await insertFiles([screenshot])
+        let text = stack.root.appendingPathComponent("note.txt")
+        try Data("note".utf8).write(to: text)
+        let folder = stack.root.appendingPathComponent("folder", isDirectory: true)
+        let bundle = stack.root.appendingPathComponent("Demo.app", isDirectory: true)
+        for directory in [folder, bundle.appendingPathComponent("Contents")] {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         }
-        baseURL = nil
-        databasePath = nil
-        pasteboard = nil
-        settingsStore = nil
-    }
+        var selections: [(UUID, [URL])] = []
+        for files in [[finderImage], [text], [folder], [bundle], [text, folder]] {
+            selections.append((try await insertFiles(files), files))
+        }
+        try await stack.start()
+        try await stack.client.copyToClipboard(itemID: temporary)
+        XCTAssertEqual(board.data(forType: .png), bytes)
+        XCTAssertNil(board.propertyList(forType: .init("NSFilenamesPboardType")))
+        XCTAssertNil(board.data(forType: .fileURL))
 
-    // MARK: - Failure reporting
-
-    func testCopyToClipboardThrowsItemNotFoundForUnknownID() async throws {
-        try await startService(seed: { _ in })
-        writeBaselineClipboard()
-
-        let missingID = UUID()
-        await assertThrowsCopyError(.itemNotFound(missingID)) {
-            try await self.service.copyToClipboard(itemID: missingID)
+        for (id, files) in selections {
+            try await stack.client.copyToClipboard(itemID: id)
+            assertPastedFiles(files)
+            XCTAssertNil(board.data(forType: .png))
         }
 
-        XCTAssertEqual(pasteboard.string(forType: .string), "baseline")
+        try FileManager.default.removeItem(at: folder)
+        let folderID = try XCTUnwrap(selections.first { $0.1 == [folder] }?.0)
+        try await stack.client.copyToClipboard(itemID: folderID)
+        XCTAssertEqual(board.string(forType: .string), folder.path)
+        XCTAssertNil(board.propertyList(forType: .init("NSFilenamesPboardType")))
     }
 
-    func testCopyToClipboardThrowsWhenExternalPayloadIsGoneAndLeavesClipboardAndUsageUntouched() async throws {
-        var itemID = UUID()
-        try await startService(seed: { storage in
-            let payload = Data(repeating: 0xAB, count: ScopyThresholds.externalStorageBytes)
-            let item = try await storage.upsertItem(
-                ClipboardMonitor.ClipboardContent(
-                    type: .html,
-                    plainText: "external payload",
-                    payload: .data(payload),
-                    appBundleID: "com.test.app",
-                    contentHash: UUID().uuidString,
-                    sizeBytes: payload.count
-                )
-            )
-            itemID = item.id
-            // The row survives; only its external file is lost.
-            let storageRef = try XCTUnwrap(item.storageRef)
-            try FileManager.default.removeItem(atPath: storageRef)
-        })
-        writeBaselineClipboard()
+    private func insertFiles(_ urls: [URL]) async throws -> UUID {
+        let paths = urls.map(\.path)
+        return try await stack.insert(
+            paths.joined(separator: "\n"), type: .file, payload: JSONEncoder().encode(paths), appBundleID: "com.apple.finder"
+        ).id
+    }
 
-        let useCountBefore = try await useCount(of: itemID)
-        await assertThrowsCopyError(.payloadUnavailable(itemID)) {
-            try await self.service.copyToClipboard(itemID: itemID)
+    private func assertPastedFiles(_ files: [URL], file: StaticString = #filePath, line: UInt = #line) {
+        let urls = board.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL]
+        XCTAssertEqual(urls?.map(\.standardizedFileURL), files.map(\.standardizedFileURL), file: file, line: line)
+        XCTAssertEqual(board.propertyList(forType: .init("NSFilenamesPboardType")) as? [String], files.map(\.path), file: file, line: line)
+    }
+
+    private func solidImage() throws -> NSBitmapImageRep {
+        let image = NSImage(size: NSSize(width: 16, height: 16), flipped: false) { rect in
+            NSColor.systemPurple.setFill()
+            rect.fill()
+            return true
         }
-
-        XCTAssertEqual(pasteboard.string(forType: .string), "baseline")
-        XCTAssertNil(pasteboard.data(forType: .html))
-        let useCountAfter = try await useCount(of: itemID)
-        XCTAssertEqual(useCountAfter, useCountBefore, "A copy that never reached the pasteboard must not count as a use")
+        return try XCTUnwrap(NSBitmapImageRep(data: XCTUnwrap(image.tiffRepresentation)))
     }
 
-    func testCodexOptimizedCopyThrowsWhenExternalImagePayloadIsGone() async throws {
-        var itemID = UUID()
-        try await startService(seed: { storage in
-            let payload = Data(repeating: 0x7F, count: ScopyThresholds.externalStorageBytes)
-            let item = try await storage.upsertItem(
-                ClipboardMonitor.ClipboardContent(
-                    type: .image,
-                    plainText: "[Image]",
-                    payload: .data(payload),
-                    appBundleID: "com.test.app",
-                    contentHash: UUID().uuidString,
-                    sizeBytes: payload.count
-                )
-            )
-            itemID = item.id
-            let storageRef = try XCTUnwrap(item.storageRef)
-            try FileManager.default.removeItem(atPath: storageRef)
-        })
-        writeBaselineClipboard()
-
-        await assertThrowsCopyError(.payloadUnavailable(itemID)) {
-            try await self.service.copyToClipboardOptimizedForCodex(itemID: itemID)
-        }
-
-        XCTAssertEqual(pasteboard.string(forType: .string), "baseline")
+    private func decode(_ data: Data, as type: UTType) throws -> CGImage {
+        let source = try XCTUnwrap(CGImageSourceCreateWithData(data as CFData, nil))
+        XCTAssertEqual(CGImageSourceGetType(source) as String?, type.identifier)
+        return try XCTUnwrap(CGImageSourceCreateImageAtIndex(source, 0, nil))
     }
 
-    func testCopyToClipboardThrowsWhenStoredImageBytesAreNotRenderable() async throws {
-        var itemID = UUID()
-        try await startService(seed: { storage in
-            let item = try await storage.upsertItem(
-                ClipboardMonitor.ClipboardContent(
-                    type: .image,
-                    plainText: "[Image]",
-                    payload: .data(Data([0x00, 0x01, 0x02, 0x03])),
-                    appBundleID: "com.test.app",
-                    contentHash: UUID().uuidString,
-                    sizeBytes: 4
-                )
-            )
-            itemID = item.id
-        })
-        writeBaselineClipboard()
-
-        await assertThrowsCopyError(.imageNotRenderable(itemID)) {
-            try await self.service.copyToClipboard(itemID: itemID)
-        }
-
-        XCTAssertEqual(pasteboard.string(forType: .string), "baseline")
-        XCTAssertNil(pasteboard.data(forType: .png))
-    }
-
-    // MARK: - Directory replay
-
-    func testCopyToClipboardFolderReplaysAsFileURLNotPathText() async throws {
-        let folderURL = baseURL.appendingPathComponent("copied-folder", isDirectory: true)
-        try FileManager.default.createDirectory(at: folderURL, withIntermediateDirectories: true)
-
-        var itemID = UUID()
-        try await startService(seed: { storage in
-            itemID = try await Self.insertFileItem(paths: [folderURL.path], into: storage)
-        })
-
-        try await service.copyToClipboard(itemID: itemID)
-
-        let pastedURLs = pastedFileURLs()
-        XCTAssertEqual(pastedURLs, [folderURL.standardizedFileURL])
-        XCTAssertEqual(
-            pasteboard.propertyList(forType: .init("NSFilenamesPboardType")) as? [String],
-            [folderURL.path]
-        )
-    }
-
-    func testCopyToClipboardMixedFileAndFolderReplaysBothInCopyOrder() async throws {
-        let fileURL = baseURL.appendingPathComponent("document.txt")
-        try Data("hello".utf8).write(to: fileURL, options: .atomic)
-        let folderURL = baseURL.appendingPathComponent("nested-folder", isDirectory: true)
-        try FileManager.default.createDirectory(at: folderURL, withIntermediateDirectories: true)
-
-        var itemID = UUID()
-        try await startService(seed: { storage in
-            itemID = try await Self.insertFileItem(paths: [fileURL.path, folderURL.path], into: storage)
-        })
-
-        try await service.copyToClipboard(itemID: itemID)
-
-        XCTAssertEqual(
-            pastedFileURLs(),
-            [fileURL.standardizedFileURL, folderURL.standardizedFileURL],
-            "A mixed selection must replay every node, in the order it was copied"
-        )
-    }
-
-    func testCopyToClipboardApplicationBundleReplaysAsFileURL() async throws {
-        let bundleURL = baseURL.appendingPathComponent("Demo.app", isDirectory: true)
-        try FileManager.default.createDirectory(
-            at: bundleURL.appendingPathComponent("Contents", isDirectory: true),
-            withIntermediateDirectories: true
-        )
-
-        var itemID = UUID()
-        try await startService(seed: { storage in
-            itemID = try await Self.insertFileItem(paths: [bundleURL.path], into: storage)
-        })
-
-        try await service.copyToClipboard(itemID: itemID)
-
-        XCTAssertEqual(pastedFileURLs(), [bundleURL.standardizedFileURL])
-    }
-
-    func testCopyToClipboardFallsBackToPathTextWhenEveryRecordedNodeIsGone() async throws {
-        let removedURL = baseURL.appendingPathComponent("deleted-folder", isDirectory: true)
-
-        var itemID = UUID()
-        try await startService(seed: { storage in
-            itemID = try await Self.insertFileItem(paths: [removedURL.path], into: storage)
-        })
-
-        try await service.copyToClipboard(itemID: itemID)
-
-        XCTAssertEqual(pasteboard.string(forType: .string), removedURL.path)
-        XCTAssertNil(pasteboard.propertyList(forType: .init("NSFilenamesPboardType")))
-    }
-
-    // MARK: - Helpers
-
-    private func startService(
-        seed: (StorageService) async throws -> Void
-    ) async throws {
-        let seedStorage = StorageService(databasePath: databasePath)
-        try await seedStorage.open()
-        try await seed(seedStorage)
-        await seedStorage.close()
-
-        service = ClipboardServiceFactory.create(
-            databasePath: databasePath,
-            settingsStore: settingsStore,
-            monitorPasteboardName: pasteboard.name.rawValue,
-            monitorPollingInterval: 0.1
-        )
-        try await service.start()
-    }
-
-    private static func insertFileItem(paths: [String], into storage: StorageService) async throws -> UUID {
-        let plainText = paths.joined(separator: "\n")
-        let serialized = try JSONEncoder().encode(paths)
-        let item = try await storage.upsertItem(
-            ClipboardMonitor.ClipboardContent(
-                type: .file,
-                plainText: plainText,
-                payload: .data(serialized),
-                appBundleID: "com.apple.finder",
-                contentHash: UUID().uuidString,
-                sizeBytes: plainText.utf8.count + serialized.count
-            )
-        )
-        return item.id
-    }
-
-    private func useCount(of itemID: UUID) async throws -> Int {
-        let readStorage = StorageService(databasePath: databasePath)
-        try await readStorage.open()
-        defer { Task { await readStorage.close() } }
-        let item = try await readStorage.findByID(itemID)
-        return try XCTUnwrap(item).useCount
-    }
-
-    private func writeBaselineClipboard() {
-        pasteboard.clearContents()
-        pasteboard.setString("baseline", forType: .string)
-    }
-
-    private func pastedFileURLs() -> [URL] {
-        let urls = pasteboard.readObjects(
-            forClasses: [NSURL.self],
-            options: [.urlReadingFileURLsOnly: true]
-        ) as? [URL]
-        return (urls ?? []).map { $0.standardizedFileURL }
-    }
-
-    private func assertThrowsCopyError(
-        _ expected: ClipboardCopyError,
-        file: StaticString = #filePath,
-        line: UInt = #line,
-        _ body: () async throws -> Void
+    private func assertFails(
+        _ expected: ClipboardCopyError, file: StaticString = #filePath, line: UInt = #line,
+        _ copy: () async throws -> Void
     ) async {
         do {
-            try await body()
-            XCTFail("Expected \(expected) but the copy reported success", file: file, line: line)
-        } catch let error as ClipboardCopyError {
-            XCTAssertEqual(error, expected, file: file, line: line)
+            try await copy()
+            XCTFail("Expected \(expected) but copy reported success", file: file, line: line)
         } catch {
-            XCTFail("Expected \(expected) but got \(error)", file: file, line: line)
+            XCTAssertEqual(error as? ClipboardCopyError, expected, file: file, line: line)
         }
     }
 }

@@ -122,6 +122,8 @@ final class RealStack {
     func insert(
         _ text: String,
         type: ClipboardItemType = .text,
+        payload: Data? = nil,
+        sizeBytes: Int? = nil,
         appBundleID: String? = "com.test.app",
         note: String? = nil,
         pinned: Bool = false,
@@ -131,10 +133,10 @@ final class RealStack {
         var item = try await storage.upsertItem(ClipboardMonitor.ClipboardContent(
             type: type,
             plainText: text,
-            payload: .none,
+            payload: payload.map { .data($0) } ?? .none,
             appBundleID: appBundleID,
             contentHash: "real-stack-\(UUID().uuidString)",
-            sizeBytes: text.utf8.count,
+            sizeBytes: sizeBytes ?? payload?.count ?? text.utf8.count,
             capturedAt: lastUsedAt
         ))
         if let note {

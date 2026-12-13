@@ -16,7 +16,8 @@ final class ClipboardMonitorTests: XCTestCase {
             .appendingPathComponent("scopy-clipboard-monitor-ingest-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: ingestSpoolDirectory, withIntermediateDirectories: true)
         await ClipboardIngestMetrics.shared.reset()
-        monitor = ClipboardMonitor(pasteboard: pasteboard, ingestSpoolDirectory: ingestSpoolDirectory)
+        // Tests drive real polls at known pasteboard revisions unless exercising the timer itself.
+        monitor = ClipboardMonitor(pasteboard: pasteboard, pollingInterval: 5, ingestSpoolDirectory: ingestSpoolDirectory)
     }
 
     override func tearDown() async throws {
@@ -59,18 +60,14 @@ final class ClipboardMonitorTests: XCTestCase {
 
     // MARK: - Configuration Tests
 
-    func testPollingIntervalConfiguration() {
-        // Test setting valid interval
-        monitor.setPollingInterval(1.0)
-        XCTAssertEqual(monitor.pollingInterval, 1.0)
-
-        // Test clamping to minimum
+    func testLiveTimerClampsUnsafeIntervalsAndStopsWithTheMonitor() {
+        monitor.startMonitoring()
         monitor.setPollingInterval(0.01)
-        XCTAssertEqual(monitor.pollingInterval, 0.1)
-
-        // Test clamping to maximum
-        monitor.setPollingInterval(10.0)
-        XCTAssertEqual(monitor.pollingInterval, 5.0)
+        XCTAssertEqual(monitor.scheduledIntervalForTesting, 0.1)
+        monitor.setPollingInterval(10)
+        XCTAssertEqual(monitor.scheduledIntervalForTesting, 5)
+        monitor.stopMonitoring()
+        XCTAssertNil(monitor.scheduledIntervalForTesting)
     }
 
     func testIdlePollingWakesForFirstInteractionAndReturnsToUserCadence() {
@@ -82,11 +79,9 @@ final class ClipboardMonitorTests: XCTestCase {
         XCTAssertTrue(monitor.shouldPoll(at: 12) { false })
         XCTAssertFalse(monitor.shouldPoll(at: 12.1) { false })
         XCTAssertTrue(monitor.shouldPoll(at: 12.5) { false })
-        XCTAssertEqual(monitor.pollingInterval, 0.5)
     }
 
     func testLargeLFAndMixedSeparatorTextStoreTheSameCanonicalContent() async {
-        monitor.setPollingInterval(5)
         monitor.startMonitoring()
         let line = "中文，𠮷 e\u{301} 👩🏽‍💻"
         let expected = Array(repeating: line, count: 1200).joined(separator: "\n")
@@ -121,20 +116,9 @@ final class ClipboardMonitorTests: XCTestCase {
 
     // MARK: - Clipboard Read Tests
 
-    func testReadEmptyClipboard() async {
-        monitor.setPollingInterval(5.0)
-        monitor.startMonitoring()
-
-        // Clear clipboard
-        pasteboard.clearContents()
-
-        let content = await captureClipboard(expectContent: false)
-        // Empty clipboard returns nil
-        XCTAssertNil(content)
-    }
-
     func testPasteboardLeftWithoutTypesIsSettledOnTheSecondPoll() async {
-        monitor.setPollingInterval(5.0)
+        let log = collectContents()
+        defer { log.consumer?.cancel() }
         monitor.startMonitoring()
         pasteboard.clearContents()
         let cleared = pasteboard.changeCount
@@ -146,10 +130,14 @@ final class ClipboardMonitorTests: XCTestCase {
         await monitor.checkClipboard()
         XCTAssertEqual(monitor.handledChangeCountForTesting, cleared,
                        "A pasteboard still empty at the same count must not be reread forever")
+        pasteboard.clearContents()
+        XCTAssertTrue(pasteboard.setString("next copy", forType: .string))
+        await monitor.checkClipboard()
+        await waitForCondition { log.items.last?.plainText == "next copy" }
+        XCTAssertEqual(log.items.map(\.plainText), ["next copy"])
     }
 
     func testStopDropsAFailedDurableCaptureRetryFromThePreviousSession() async throws {
-        monitor.setPollingInterval(5.0)
         monitor.startMonitoring()
         // A regular file where the spool directory belongs makes the durable write fail.
         try FileManager.default.removeItem(at: ingestSpoolDirectory)
@@ -162,14 +150,18 @@ final class ClipboardMonitorTests: XCTestCase {
         try FileManager.default.removeItem(at: ingestSpoolDirectory)
         try FileManager.default.createDirectory(at: ingestSpoolDirectory, withIntermediateDirectories: true)
         monitor.startMonitoring()
-        let content = await captureClipboard(expectContent: false)
-
-        XCTAssertNil(content, "A new session starts from the current changeCount")
+        let log = collectContents()
+        defer { log.consumer?.cancel() }
+        await monitor.checkClipboard()
+        pasteboard.clearContents()
+        XCTAssertTrue(pasteboard.setString("new session", forType: .string))
+        await monitor.checkClipboard()
+        await waitForCondition { log.items.last?.plainText == "new session" }
+        XCTAssertEqual(log.items.map(\.plainText), ["new session"])
         XCTAssertTrue(IngestSpool.discoverPendingEnvelopeURLs(in: ingestSpoolDirectory).isEmpty)
     }
 
     func testCaptureDiscardsRepresentationsChangedByLazyProvider() async {
-        monitor.setPollingInterval(5.0)
         monitor.startMonitoring()
         let log = collectContents()
         defer { log.consumer?.cancel() }
@@ -194,7 +186,6 @@ final class ClipboardMonitorTests: XCTestCase {
     }
 
     func testCaptureClipboardHTMLNonUTF8ProvidesPlainTextFallback() async {
-        monitor.setPollingInterval(5.0)
         monitor.startMonitoring()
 
         let html = "<html><body>你好 Hello</body></html>"
@@ -214,7 +205,6 @@ final class ClipboardMonitorTests: XCTestCase {
     }
 
     func testCaptureClipboardHTMLUsesRichPayloadPlainTextEvenWhenStringIsCorrupted() async {
-        monitor.setPollingInterval(5.0)
         monitor.startMonitoring()
 
         let expected = #"[\mathbf{e}^L_i = \mathbf{e}_i + \sum_{u\in\mathcal{N}_i} \frac{1}{\sqrt{|\mathcal{N}_i|}\sqrt{|\mathcal{N}_u|}} \mathbf{e}_u]"#
@@ -245,7 +235,6 @@ final class ClipboardMonitorTests: XCTestCase {
     }
 
     func testCaptureClipboardHTMLKaTeXUsesAnnotationTeXForPlainText() async {
-        monitor.setPollingInterval(5.0)
         monitor.startMonitoring()
 
         let html = """
@@ -287,7 +276,6 @@ final class ClipboardMonitorTests: XCTestCase {
     }
 
     func testCaptureClipboardHTMLPrefersRelatedStructuredMarkdownPlainTextAndKeepsHTMLPayload() async {
-        monitor.setPollingInterval(5.0)
         monitor.startMonitoring()
 
         let markdown = """
@@ -339,7 +327,6 @@ final class ClipboardMonitorTests: XCTestCase {
         公式：$x$。
         """
         let html = "<h1>估值结果</h1><p>这是<strong>需要保留的加粗</strong>结论。</p><table><tr><th>情景</th><th>世界</th><th>判断</th></tr><tr><td>悲观</td><td>利润回落</td><td>等待</td></tr><tr><td>基准</td><td>持续扩张</td><td>积极</td></tr></table><p>公式：<span class=\"katex\"><annotation encoding=\"application/x-tex\">x</annotation></span>。</p>"
-        monitor.setPollingInterval(5.0)
         monitor.startMonitoring()
         pasteboard.clearContents()
         let item = NSPasteboardItem()
@@ -355,7 +342,6 @@ final class ClipboardMonitorTests: XCTestCase {
     func testCaptureClipboardRejectsUnrelatedChineseMarkdown() async {
         let markdown = "# 园艺记录\n\n这是**花卉种植**计划，明天修剪枝叶并检查灌溉系统。"
         let html = "<meta charset=\"utf-8\"><h1>估值结果</h1><p>公司收入增长，利润率提升，资本回报改善。</p>"
-        monitor.setPollingInterval(5.0)
         monitor.startMonitoring()
         pasteboard.clearContents()
         let item = NSPasteboardItem()
@@ -374,7 +360,6 @@ final class ClipboardMonitorTests: XCTestCase {
         let markdown = try String(contentsOf: fixtures.appendingPathComponent("chatgpt_copy_chinese_table.md"), encoding: .utf8)
             .trimmingCharacters(in: .newlines)
         let html = try Data(contentsOf: fixtures.appendingPathComponent("chatgpt_copy_chinese_table.html"))
-        monitor.setPollingInterval(5.0)
         monitor.startMonitoring()
         pasteboard.clearContents()
         let item = NSPasteboardItem()
@@ -390,7 +375,6 @@ final class ClipboardMonitorTests: XCTestCase {
     }
 
     func testCaptureClipboardHTMLPrefersRelatedSingleMarkdownLink() async {
-        monitor.setPollingInterval(5.0)
         monitor.startMonitoring()
 
         let markdown = "Read the [Open Codex community renderer](https://github.com/open-codex/opencode) for implementation details."
@@ -408,7 +392,6 @@ final class ClipboardMonitorTests: XCTestCase {
     }
 
     func testCaptureClipboardHTMLPrefersRelatedConsecutiveMarkdownImages() async {
-        monitor.setPollingInterval(5.0)
         monitor.startMonitoring()
 
         let markdown = """
@@ -431,7 +414,6 @@ final class ClipboardMonitorTests: XCTestCase {
     }
 
     func testCaptureClipboardHTMLRejectsStructuredMarkdownWithLargeUnrelatedTail() async {
-        monitor.setPollingInterval(5.0)
         monitor.startMonitoring()
 
         let shared = "Quarterly summary confirms stable demand and improving service quality."
@@ -454,7 +436,6 @@ final class ClipboardMonitorTests: XCTestCase {
     }
 
     func testCaptureClipboardHTMLDoesNotPreferUnrelatedStructuredMarkdownOverKaTeXHTML() async {
-        monitor.setPollingInterval(5.0)
         monitor.startMonitoring()
 
         let unrelatedMarkdown = """
@@ -484,7 +465,6 @@ final class ClipboardMonitorTests: XCTestCase {
     }
 
     func testCaptureClipboardHTMLKeepsKaTeXExtractionForRelatedNonMarkdownPlainText() async {
-        monitor.setPollingInterval(5.0)
         monitor.startMonitoring()
 
         let plainText = "Equation E equals m c squared"
@@ -509,7 +489,6 @@ final class ClipboardMonitorTests: XCTestCase {
     }
 
     func testCaptureClipboardHTMLWithoutPlainTextStillUsesHTMLExtraction() async {
-        monitor.setPollingInterval(5.0)
         monitor.startMonitoring()
 
         let html = """
@@ -528,7 +507,6 @@ final class ClipboardMonitorTests: XCTestCase {
     }
 
     func testCaptureClipboardRTFPrefersKaTeXAnnotationFromHTMLWhenAvailable() async throws {
-        monitor.setPollingInterval(5.0)
         monitor.startMonitoring()
 
         let html = """
@@ -568,7 +546,6 @@ final class ClipboardMonitorTests: XCTestCase {
     }
 
     func testCaptureClipboardRTFUsesRichPayloadPlainTextEvenWhenStringIsCorrupted() async throws {
-        monitor.setPollingInterval(5.0)
         monitor.startMonitoring()
 
         let expected = #"[\mathbf{e}^L_i = \mathbf{e}_i + \sum_{u\in\mathcal{N}_i} \frac{1}{\sqrt{|\mathcal{N}_i|}\sqrt{|\mathcal{N}_u|}} \mathbf{e}_u]"#
@@ -603,56 +580,6 @@ final class ClipboardMonitorTests: XCTestCase {
 
     // MARK: - Copy To Clipboard Tests
 
-    func testCopyTextToClipboard() throws {
-        try monitor.copyToClipboard(text: "Copied text")
-
-        XCTAssertEqual(pasteboard.string(forType: .string), "Copied text")
-    }
-
-    func testCopyDataToClipboard() throws {
-        let data = "Binary data".data(using: .utf8)!
-        try monitor.copyToClipboard(data: data, type: .string)
-
-        let retrieved = pasteboard.data(forType: .string)
-        XCTAssertEqual(retrieved, data)
-    }
-
-    /// An unrenderable payload must report failure, not return as if the clipboard had been
-    /// replaced: the caller would otherwise close the panel and paste the previous content.
-    func testCopyInvalidPNGDataThrowsAndKeepsPreviousClipboardContent() {
-        pasteboard.clearContents()
-        pasteboard.setString("baseline", forType: .string)
-
-        XCTAssertThrowsError(try monitor.copyToClipboard(data: Data([0x00, 0x01, 0x02]), type: .png)) { error in
-            XCTAssertEqual(
-                error as? ClipboardMonitor.PasteboardWriteFailure,
-                .imageNotRenderable
-            )
-        }
-
-        XCTAssertEqual(pasteboard.string(forType: .string), "baseline")
-        XCTAssertNil(pasteboard.data(forType: .png))
-    }
-
-    func testCopyPNGDataProducesCodexReadableImagePayload() throws {
-        let pngData = try makeSolidColorPNGData()
-
-        pasteboard.clearContents()
-        pasteboard.setString("baseline", forType: .string)
-
-        try monitor.copyToClipboard(data: pngData, type: .png, imageWriteMode: .codexOptimized)
-
-        guard let copiedPNGData = pasteboard.data(forType: .png) else {
-            XCTFail("Expected PNG payload on pasteboard")
-            return
-        }
-
-        XCTAssertTrue(isLikelyPNG(copiedPNGData))
-        XCTAssertNotNil(pasteboard.data(forType: .tiff))
-        XCTAssertNil(pasteboard.string(forType: .string))
-        XCTAssertNotNil(NSImage(pasteboard: pasteboard))
-    }
-
     func testCopyRichTextProvidesPlainTextFallback() throws {
         let attributed = NSAttributedString(string: "Rich text")
         let range = NSRange(location: 0, length: attributed.length)
@@ -667,24 +594,9 @@ final class ClipboardMonitorTests: XCTestCase {
         XCTAssertEqual(pasteboard.data(forType: .rtf), rtfData)
     }
 
-    func testCopyHTMLProvidesPlainTextFallback() throws {
-        let attributed = NSAttributedString(string: "Hello <World>")
-        let range = NSRange(location: 0, length: attributed.length)
-        let htmlData = try attributed.data(
-            from: range,
-            documentAttributes: [.documentType: NSAttributedString.DocumentType.html]
-        )
-
-        try monitor.copyToClipboard(text: "Hello <World>", data: htmlData, type: .html)
-
-        XCTAssertEqual(pasteboard.string(forType: .string), "Hello <World>")
-        XCTAssertEqual(pasteboard.data(forType: .html), htmlData)
-    }
-
     // MARK: - Content Type Detection Tests
 
     func testImageContentDetection() async throws {
-        monitor.setPollingInterval(5.0)
         monitor.startMonitoring()
 
         let tiffData = try XCTUnwrap(makeSolidColorTIFFData())
@@ -698,7 +610,6 @@ final class ClipboardMonitorTests: XCTestCase {
     }
 
     func testJPEGOnlyPasteboardImageProducesPNG() async throws {
-        monitor.setPollingInterval(5.0)
         monitor.startMonitoring()
 
         let tiffData = try XCTUnwrap(makeSolidColorTIFFData())
@@ -717,7 +628,6 @@ final class ClipboardMonitorTests: XCTestCase {
     }
 
     func testImageWithTemporaryImageFileURLPrefersImageContent() async throws {
-        monitor.setPollingInterval(5.0)
         monitor.startMonitoring()
 
         guard let tiffData = makeSolidColorTIFFData() else {
@@ -739,89 +649,40 @@ final class ClipboardMonitorTests: XCTestCase {
         XCTAssertNotNil(content?.rawData)
     }
 
-    func testTemporaryImageFileURLWithoutImageTypesButDecodableFileStillPrefersImage() async throws {
-        monitor.setPollingInterval(5.0)
+    func testTemporaryImagesFromFinderAndWeChatCanBeCapturedWithoutAnImageFlavor() async throws {
+        // Keep the WeChat path outside the system temp and cache directories, so it cannot
+        // pass by matching the generic temporary-file rule.
+        let root = try FileManager.default.url(
+            for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true
+        ).appendingPathComponent("ScopyTests-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let weChat = root.appendingPathComponent(
+            "Library/Containers/com.tencent.xinWeChat/Data/Documents/xwechat_files/wxid_test/temp/RWTemp"
+        )
+        try FileManager.default.createDirectory(at: weChat, withIntermediateDirectories: true)
+        let png = try TestFixture.data("history-replay-real-screenshot-paletted.png")
+        let source = try XCTUnwrap(NSBitmapImageRep(data: png))
         monitor.startMonitoring()
-
-        let tempImageURL = try makeTemporaryValidPNGFileURL()
-        defer { try? FileManager.default.removeItem(at: tempImageURL.deletingLastPathComponent()) }
-
-        pasteboard.clearContents()
-        let item = NSPasteboardItem()
-        item.setString(tempImageURL.absoluteString, forType: .fileURL)
-        item.setString(tempImageURL.path, forType: .string)
-        pasteboard.writeObjects([item])
-
-        let content = await captureClipboard()
-        XCTAssertEqual(content?.type, .image)
-        guard let rawData = content?.rawData else {
-            XCTFail("Expected image payload data")
-            return
+        for directory in [FileManager.default.temporaryDirectory, weChat] {
+            let url = directory.appendingPathComponent("scopy-\(UUID()).png")
+            defer { try? FileManager.default.removeItem(at: url) }
+            try png.write(to: url)
+            pasteboard.clearContents()
+            let item = NSPasteboardItem()
+            item.setString(url.absoluteString, forType: .fileURL)
+            item.setString(url.path, forType: .string)
+            XCTAssertTrue(pasteboard.writeObjects([item]))
+            let content = await captureClipboard()
+            XCTAssertEqual(content?.type, .image, url.path)
+            let captured = try XCTUnwrap(content?.rawData, url.path)
+            XCTAssertTrue(isLikelyPNG(captured), url.path)
+            let decoded = try XCTUnwrap(NSBitmapImageRep(data: captured))
+            XCTAssertEqual(decoded.pixelsWide, source.pixelsWide, url.path)
+            XCTAssertEqual(decoded.pixelsHigh, source.pixelsHigh, url.path)
         }
-        XCTAssertTrue(isLikelyPNG(rawData))
-    }
-
-    func testWeChatContainerImageFileURLWithoutImageTypesStillPrefersImage() async throws {
-        monitor.setPollingInterval(5.0)
-        monitor.startMonitoring()
-
-        let rootDirectory = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("scopy-wechat-path-\(UUID().uuidString)", isDirectory: true)
-        let weChatTempDirectory = rootDirectory
-            .appendingPathComponent(
-                "Library/Containers/com.tencent.xinWeChat/Data/Documents/xwechat_files/wxid_test/temp/RWTemp/2026-03",
-                isDirectory: true
-            )
-        try FileManager.default.createDirectory(at: weChatTempDirectory, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: rootDirectory) }
-
-        let image = NSImage(size: NSSize(width: 12, height: 12))
-        image.lockFocus()
-        NSColor.systemTeal.setFill()
-        NSBezierPath(rect: NSRect(x: 0, y: 0, width: 12, height: 12)).fill()
-        image.unlockFocus()
-        guard let tiffData = image.tiffRepresentation,
-              let rep = NSBitmapImageRep(data: tiffData),
-              let pngData = rep.representation(using: .png, properties: [:]) else {
-            XCTFail("Failed to generate PNG data")
-            return
-        }
-
-        let imageURL = weChatTempDirectory.appendingPathComponent("wechat-\(UUID().uuidString).png")
-        try pngData.write(to: imageURL, options: .atomic)
-
-        pasteboard.clearContents()
-        let item = NSPasteboardItem()
-        item.setString(imageURL.absoluteString, forType: .fileURL)
-        item.setString(imageURL.path, forType: .string)
-        pasteboard.writeObjects([item])
-
-        let content = await captureClipboard()
-        XCTAssertEqual(content?.type, .image)
-        guard let rawData = content?.rawData else {
-            XCTFail("Expected image payload data")
-            return
-        }
-        XCTAssertTrue(isLikelyPNG(rawData))
-    }
-
-    func testTemporaryNonImageFileURLStillDetectedAsFile() async throws {
-        monitor.setPollingInterval(5.0)
-        monitor.startMonitoring()
-
-        let tempTextURL = try makeTemporaryTextFileURL()
-        defer { try? FileManager.default.removeItem(at: tempTextURL.deletingLastPathComponent()) }
-
-        pasteboard.clearContents()
-        pasteboard.writeObjects([tempTextURL as NSURL])
-
-        let content = await captureClipboard()
-        XCTAssertEqual(content?.type, .file)
-        XCTAssertTrue(content?.plainText.contains(tempTextURL.path) ?? false)
     }
 
     func testFileCaptureRemainsDistinctFromEqualPathText() async throws {
-        monitor.setPollingInterval(5.0)
         monitor.startMonitoring()
 
         let fileURL = try makeTemporaryTextFileURL()
@@ -839,6 +700,7 @@ final class ClipboardMonitorTests: XCTestCase {
 
         XCTAssertEqual(textContent.type, .text)
         XCTAssertEqual(fileContent.type, .file)
+        XCTAssertTrue(fileContent.plainText.contains(fileURL.path))
         XCTAssertNotEqual(textContent.contentHash, fileContent.contentHash)
 
         let storageRoot = ingestSpoolDirectory.appendingPathComponent("dedup-storage", isDirectory: true)
@@ -867,15 +729,13 @@ final class ClipboardMonitorTests: XCTestCase {
     }
 
     func testNonTemporaryImageFileURLWithFileListTypeStillDetectedAsFile() async throws {
-        monitor.setPollingInterval(5.0)
         monitor.startMonitoring()
 
         guard let tiffData = makeSolidColorTIFFData() else {
             XCTFail("Failed to generate image data")
             return
         }
-        let imageURL = try makeNonTemporaryImageFileURL()
-        defer { try? FileManager.default.removeItem(at: imageURL.deletingLastPathComponent()) }
+        let imageURL = try TestFixture.url("history-replay-real-screenshot-paletted.png")
 
         pasteboard.clearContents()
         let item = NSPasteboardItem()
@@ -890,7 +750,6 @@ final class ClipboardMonitorTests: XCTestCase {
     }
 
     func testTableHTMLPrefersHTMLOverImageWhenBothExist() async throws {
-        monitor.setPollingInterval(5.0)
         monitor.startMonitoring()
 
         // Simulate Office/Excel: image preview + HTML table + plain text.
@@ -921,7 +780,6 @@ final class ClipboardMonitorTests: XCTestCase {
     }
 
     func testImageHTMLKeepsImageWhenHTMLLooksLikeImage() async throws {
-        monitor.setPollingInterval(5.0)
         monitor.startMonitoring()
 
         // Copy image from browser often includes a small <img ...> HTML snippet; should remain image.
@@ -948,7 +806,6 @@ final class ClipboardMonitorTests: XCTestCase {
     /// Text hashes ignore surrounding whitespace, NBSP/BOM padding and the line-ending spelling,
     /// and nothing else.
     func testTextContentHashNormalizesPaddingAndLineEndingsOnly() async {
-        monitor.setPollingInterval(5.0)
         monitor.startMonitoring()
 
         let pairs: [(String, String, sameHash: Bool)] = [
@@ -972,7 +829,6 @@ final class ClipboardMonitorTests: XCTestCase {
     }
 
     func testRTFContentHashUsesNormalizedPlainTextNotRawPayload() async throws {
-        monitor.setPollingInterval(5.0)
         monitor.startMonitoring()
 
         let plainText = "Duplicate rich text"
@@ -1009,7 +865,6 @@ final class ClipboardMonitorTests: XCTestCase {
     }
 
     func testHTMLContentHashUsesNormalizedPlainTextNotRawPayload() async {
-        monitor.setPollingInterval(5.0)
         monitor.startMonitoring()
 
         let plainText = "Hello <World>"
@@ -1036,7 +891,6 @@ final class ClipboardMonitorTests: XCTestCase {
 
     /// Plain strings are captured as text, unchanged, with their UTF-8 size.
     func testTextCaptureKeepsTheStringAndCountsUTF8Bytes() async {
-        monitor.setPollingInterval(5.0)
         monitor.startMonitoring()
 
         let texts = [
@@ -1086,7 +940,6 @@ final class ClipboardMonitorTests: XCTestCase {
     }
 
     func testMonitorRetriesEmptyGenerationWhenRepresentationsArriveLater() async {
-        monitor.setPollingInterval(5.0)
         monitor.startMonitoring()
         pasteboard.clearContents()
         let pendingChangeCount = pasteboard.changeCount
@@ -1115,7 +968,6 @@ final class ClipboardMonitorTests: XCTestCase {
         ]
         let log = collectContents()
         defer { log.consumer?.cancel() }
-        monitor.setPollingInterval(5)
         monitor.startMonitoring()
         for marker in markerTypes {
             pasteboard.clearContents()
@@ -1326,9 +1178,8 @@ final class ClipboardMonitorTests: XCTestCase {
     }
 
     /// Drive one production poll and observe its emitted content, including durable image work.
-    private func captureClipboard(expectContent: Bool = true) async -> ClipboardMonitor.ClipboardContent? {
+    private func captureClipboard() async -> ClipboardMonitor.ClipboardContent? {
         let received = XCTestExpectation(description: "Production capture emitted content")
-        received.isInverted = !expectContent
         var result: ClipboardMonitor.ClipboardContent?
         let stream = monitor.contentStream
         let consumer = Task {
@@ -1338,7 +1189,7 @@ final class ClipboardMonitorTests: XCTestCase {
         }
         defer { consumer.cancel() }
         await monitor.checkClipboard()
-        await fulfillment(of: [received], timeout: expectContent ? 3.0 : 0.15)
+        await fulfillment(of: [received], timeout: 3)
         return result
     }
 
@@ -1349,22 +1200,6 @@ final class ClipboardMonitorTests: XCTestCase {
         NSBezierPath(rect: NSRect(x: 0, y: 0, width: 12, height: 12)).fill()
         image.unlockFocus()
         return image.tiffRepresentation
-    }
-
-    private func makeSolidColorPNGData() throws -> Data {
-        let image = NSImage(size: NSSize(width: 12, height: 12))
-        image.lockFocus()
-        NSColor.systemPurple.setFill()
-        NSBezierPath(rect: NSRect(x: 0, y: 0, width: 12, height: 12)).fill()
-        image.unlockFocus()
-
-        guard let tiffData = image.tiffRepresentation,
-              let rep = NSBitmapImageRep(data: tiffData),
-              let pngData = rep.representation(using: .png, properties: [:]) else {
-            throw NSError(domain: "ClipboardMonitorTests", code: 3)
-        }
-
-        return pngData
     }
 
     private func makeLargeSolidColorTIFFData() -> Data? {
@@ -1411,56 +1246,12 @@ final class ClipboardMonitorTests: XCTestCase {
         return url
     }
 
-    private func makeTemporaryValidPNGFileURL() throws -> URL {
-        let directory = FileManager.default.temporaryDirectory
-            .appendingPathComponent("scopy-clipboard-monitor-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        let url = directory.appendingPathComponent("image-\(UUID().uuidString).png")
-
-        let image = NSImage(size: NSSize(width: 12, height: 12))
-        image.lockFocus()
-        NSColor.systemOrange.setFill()
-        NSBezierPath(rect: NSRect(x: 0, y: 0, width: 12, height: 12)).fill()
-        image.unlockFocus()
-
-        guard let tiffData = image.tiffRepresentation,
-              let rep = NSBitmapImageRep(data: tiffData),
-              let pngData = rep.representation(using: .png, properties: [:]) else {
-            throw NSError(domain: "ClipboardMonitorTests", code: 1)
-        }
-
-        try pngData.write(to: url, options: .atomic)
-        return url
-    }
-
     private func makeTemporaryTextFileURL() throws -> URL {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("scopy-clipboard-monitor-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let url = directory.appendingPathComponent("note-\(UUID().uuidString).txt")
         try Data("not-image".utf8).write(to: url, options: .atomic)
-        return url
-    }
-
-    private func makeNonTemporaryImageFileURL() throws -> URL {
-        let directory = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("scopy-clipboard-monitor-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        let url = directory.appendingPathComponent("image-\(UUID().uuidString).png")
-
-        let image = NSImage(size: NSSize(width: 12, height: 12))
-        image.lockFocus()
-        NSColor.systemBlue.setFill()
-        NSBezierPath(rect: NSRect(x: 0, y: 0, width: 12, height: 12)).fill()
-        image.unlockFocus()
-
-        guard let tiffData = image.tiffRepresentation,
-              let rep = NSBitmapImageRep(data: tiffData),
-              let pngData = rep.representation(using: .png, properties: [:]) else {
-            throw NSError(domain: "ClipboardMonitorTests", code: 2)
-        }
-
-        try pngData.write(to: url, options: .atomic)
         return url
     }
 

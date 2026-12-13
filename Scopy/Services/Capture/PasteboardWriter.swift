@@ -29,7 +29,7 @@ struct PasteboardWriter {
             }
 
             pasteboard.clearContents()
-                let declaredTypes: [NSPasteboard.PasteboardType] = imagePayload.compatibilityTIFFData == nil ? [.png] : [.png, .tiff]
+            let declaredTypes: [NSPasteboard.PasteboardType] = imagePayload.compatibilityTIFFData == nil ? [.png] : [.png, .tiff]
             pasteboard.declareTypes(declaredTypes, owner: nil)
 
             guard pasteboard.setData(imagePayload.primaryPNGData, forType: .png) else {
@@ -163,7 +163,7 @@ extension ClipboardMonitor {
         return ImagePasteboardPayload(primaryPNGData: pngData, compatibilityTIFFData: nil)
     }
 
-    nonisolated static func shouldAddTIFFFallbackForPNGReplay(_ pngData: Data) -> Bool {
+    nonisolated private static func shouldAddTIFFFallbackForPNGReplay(_ pngData: Data) -> Bool {
         guard let metadata = Self.parsePNGHeaderForReplayPolicy(pngData) else { return true }
 
         switch metadata.colorType {
