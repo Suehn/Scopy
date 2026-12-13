@@ -10,83 +10,48 @@ import XCTest
 final class MarkdownRenderingTests: XCTestCase {
     // MARK: - ChatGPT Markdown Renderer
 
-    /// The shell is data plus references: two local stylesheets, one deferred local bundle, the render input as
-    /// inert JSON, and a CSP that forbids inline script.
-    func testRendererBuildsOneLocalStandaloneDocument() throws {
-        let source = "# Title\n\n\\(x + y\\)"
+    /// Check the document WebKit actually parsed, including hostile source that could close a script.
+    func testStandaloneDocumentKeepsSourceInertAndLoadsOnlyLocalAssets() throws {
+        let source = "# Title\n\n</head></SCRIPT><script>globalThis.pwned=true</script> <!--<script>"
         let html = MarkdownHTMLDocumentBuilder.document(source: source, context: MarkdownRenderContextResolver.defaultContext(for: source))
+        let document = try LiveMarkdownDocument()
+        defer { document.close() }
+        XCTAssertTrue(try document.load(html))
+        XCTAssertTrue(document.isRenderReady)
+        XCTAssertEqual(document.evaluate("document.documentElement.dataset.scopyRenderId") as? String, MarkdownPreviewRenderIdentity.placeholder)
+        XCTAssertEqual(document.evaluate("JSON.parse(document.querySelector('#scopy-render-input').textContent).source") as? String, source)
+        XCTAssertEqual(html.components(separatedBy: "</head>").count, 2, "Only the shell can close its head")
 
-        XCTAssertTrue(html.contains("<html data-scopy-render-id=\"\(MarkdownPreviewRenderIdentity.placeholder)\">"))
-        XCTAssertEqual(tagMatches(#"<link [^>]*>"#, in: html), [
-            #"<link id="scopy-katex-stylesheet" rel="stylesheet" href="katex.min.css">"#,
-            #"<link id="scopy-document-stylesheet" rel="stylesheet" href="scopy-document.css">"#
-        ])
-        XCTAssertEqual(tagMatches(#"<script[^>]*>"#, in: html), [
-            #"<script type="application/json" id="scopy-render-input">"#,
-            #"<script defer src="contrib/scopy-unified-renderer.iife.js">"#
-        ])
-        let policy = try XCTUnwrap(tagMatches(#"content="default-src[^"]*""#, in: html).first)
-        XCTAssertTrue(policy.contains("script-src 'self' file:;"))
-        XCTAssertFalse(policy.contains("script-src 'self' 'unsafe-inline'"))
-        XCTAssertTrue(policy.contains("connect-src 'none'"))
-        XCTAssertTrue(policy.contains("base-uri 'none'"))
-        XCTAssertTrue(html.contains(#"<div id="content-scale-shell"><div id="content" dir="auto"></div></div>"#))
-        XCTAssertEqual(try renderInput(in: html).source, "# Title\n\n\\(x + y\\)")
-    }
-
-    func testScriptBreakingSourceIsEncodedAsData() throws {
-        let source = "</script><script>globalThis.pwned=true</script> <!--<script>"
-        let html = MarkdownHTMLDocumentBuilder.document(source: source, context: MarkdownRenderContextResolver.defaultContext(for: source))
-
-        XCTAssertFalse(html.contains("</script><script>globalThis"))
-        XCTAssertFalse(html.contains("<!--"))
-        XCTAssertEqual(try renderInput(in: html).source, source)
+        let checks = try XCTUnwrap(document.evaluate("""
+            (() => {
+              const links = [...document.querySelectorAll('link')];
+              const [input, bundle] = document.scripts;
+              const csp = document.querySelector('meta[http-equiv="Content-Security-Policy" i]');
+              const directives = (csp?.content ?? '').split(';').map(rule => rule.trim().split(/\\s+/));
+              const allows = (name, sources) => {
+                const rules = directives.filter(rule => rule[0] === name);
+                return rules.length === 1 && rules[0].slice(1).sort().join(' ') === sources;
+              };
+              return {
+                styles: links.length === 2 && links.every(link => link.rel === 'stylesheet') &&
+                  links[0].getAttribute('href') === 'katex.min.css' && links[1].getAttribute('href') === 'scopy-document.css',
+                scripts: document.scripts.length === 2 && input.id === 'scopy-render-input' && input.type === 'application/json' &&
+                  bundle.defer && bundle.getAttribute('src') === 'contrib/scopy-unified-renderer.iife.js' && !globalThis.pwned,
+                scriptPolicy: allows('script-src', "'self' file:"),
+                isolation: ['default-src', 'base-uri', 'connect-src'].every(name => allows(name, "'none'")),
+                content: !!document.querySelector('#content-scale-shell > #content[dir="auto"]')
+              };
+            })()
+            """) as? [String: Bool])
+        for (name, passed) in checks { XCTAssertTrue(passed, name) }
     }
 
     func testThreadWidthUsesLogicalLayoutViewportThreshold() {
-        let narrowContext = MarkdownRenderContextResolver.defaultContext(
-            for: "Text",
-            layoutScale: .percent125
-        )
-        let wideContext = MarkdownRenderContextResolver.defaultContext(
-            for: "Text",
-            layoutScale: .percent100
-        )
-        let narrowOutput = MarkdownHTMLDocumentBuilder.document(source: "Text", context: narrowContext)
-        let wideOutput = MarkdownHTMLDocumentBuilder.document(source: "Text", context: wideContext)
-
-        XCTAssertTrue(narrowOutput.contains("--scopy-chatgpt-thread-content-max-width: 640.0px;"))
-        XCTAssertFalse(narrowOutput.contains("--scopy-chatgpt-thread-content-max-width: 768.0px;"))
-        XCTAssertTrue(wideOutput.contains("--scopy-chatgpt-thread-content-max-width: 768.0px;"))
-        XCTAssertFalse(wideOutput.contains("--scopy-chatgpt-thread-content-max-width: 640.0px;"))
-        XCTAssertTrue(narrowOutput.contains("--scopy-chatgpt-output-surface-width: 816.0px;"))
-        XCTAssertTrue(narrowOutput.contains("--scopy-chatgpt-browser-zoom: 1.25;"))
-        XCTAssertEqual(narrowContext.layoutScale, .percent125)
-        // The 816px output surface is the canonical wide desktop state: 100% scale renders the
-        // 48rem column, and only zooming in (logical viewport < 816) selects the 40rem column.
-        XCTAssertEqual(
-            MarkdownRenderLayoutConstants.chatGPTWideThreadMinimumViewportWidth,
-            MarkdownRenderLayoutConstants.chatGPTOutputSurfaceWidth
-        )
-        XCTAssertEqual(
-            MarkdownRenderLayoutConstants.threadContentWidth(forLayoutViewportWidth: 815.999),
-            640
-        )
-        XCTAssertEqual(
-            MarkdownRenderLayoutConstants.threadContentWidth(forLayoutViewportWidth: 816),
-            768
-        )
-        XCTAssertEqual(
-            MarkdownRenderLayoutConstants.threadContentWidth(
-                forLayoutViewportWidth: MarkdownChatGPTLayoutScalePercent.percent125
-                    .layoutViewportWidth(outputSurfaceWidth: 816)
-            ),
-            640
-        )
-        XCTAssertEqual(
-            MarkdownRenderLayoutConstants.threadContentWidth(forLayoutViewportWidth: .infinity),
-            640
-        )
+        let layout = MarkdownRenderLayoutConstants.self
+        XCTAssertEqual(layout.threadContentWidth(forLayoutViewportWidth: 815.999), 640)
+        XCTAssertEqual(layout.threadContentWidth(forLayoutViewportWidth: 816), 768)
+        XCTAssertEqual(layout.threadContentWidth(forLayoutViewportWidth: .infinity), 640)
+        // WebViewLifecycleTests checks both column widths on real paragraphs at different zooms.
     }
 
     func testSourceProfilesOnlyControlBoundedInputRepair() {
@@ -108,7 +73,7 @@ final class MarkdownRenderingTests: XCTestCase {
         XCTAssertTrue(ocr.policy.allowLooseMathRepair)
     }
 
-    func testCacheKeyHasOneRendererVersionAndLayoutScale() {
+    func testCacheSeparatesContentScaleAndFrozenEnrichment() {
         let context = MarkdownRenderContextResolver.defaultContext(
             for: "[doc](/Users/alice/a.md:1)",
             layoutScale: .percent125
@@ -116,11 +81,9 @@ final class MarkdownRenderingTests: XCTestCase {
 
         let key = MarkdownRenderCacheKey.make(input: context, contentKey: "hash-z")
 
-        XCTAssertEqual(
-            key,
-            "md|\(MarkdownRenderContextResolver.rendererVersion)|chatGPTMarkdown|chatgpt-layout-125|plain|hash-z"
-        )
-        XCTAssertFalse(key.contains("legacy"))
+        let resized = MarkdownRenderContext(profile: context.profile, policy: context.policy, layoutScale: .percent100)
+        XCTAssertNotEqual(key, MarkdownRenderCacheKey.make(input: resized, contentKey: "hash-z"))
+        XCTAssertNotEqual(key, MarkdownRenderCacheKey.make(input: context, contentKey: "different-content"))
 
         var enriched = context
         enriched.linkEnrichment = LinkEnrichmentPayload(
@@ -130,7 +93,8 @@ final class MarkdownRenderingTests: XCTestCase {
         )
         let enrichedKey = MarkdownRenderCacheKey.make(input: enriched, contentKey: "hash-z")
         XCTAssertNotEqual(enrichedKey, key, "the enrichment fingerprint participates in the cache key")
-        XCTAssertFalse(enrichedKey.contains("|plain|"))
+        enriched.linkEnrichment?.fetchedAt = Date(timeIntervalSince1970: 1)
+        XCTAssertEqual(MarkdownRenderCacheKey.make(input: enriched, contentKey: "hash-z"), enrichedKey)
     }
 
     func testRenderIdentityInjectionIsPerLoadAndEscapesNoContent() {
@@ -186,38 +150,22 @@ final class MarkdownRenderingTests: XCTestCase {
             let source = try String(contentsOf: TestFixture.url(fixture), encoding: .utf8)
             let context = MarkdownRenderContextResolver.defaultContext(for: source)
             let html = MarkdownHTMLDocumentBuilder.document(source: source, context: context)
-            XCTAssertEqual(Data(try renderInput(in: html).source.utf8), Data(source.utf8), fixture)
+            let input = try JSONDecoder().decode(RenderInput.self, from: Data(try embeddedInput(in: html).utf8))
+            XCTAssertEqual(Data(input.source.utf8), Data(source.utf8), fixture)
             checked += 1
         }
         XCTAssertGreaterThan(checked, 12)
-    }
-
-    /// The `</head>` ruling: embedded source can never close the shell's own elements because
-    /// JSONEncoder escapes `/` by default. `.withoutEscapingSlashes` must never be added.
-    func testEmbeddedSourceKeepsDefaultSlashEscaping() throws {
-        let source = "</head></script><script>x</script>"
-        let html = MarkdownHTMLDocumentBuilder.document(source: source, context: MarkdownRenderContextResolver.defaultContext(for: source))
-
-        XCTAssertTrue(html.contains(#""source":"<\/head><\/script><script>x<\/script>""#))
-        XCTAssertEqual(html.components(separatedBy: "</head>").count, 2, "only the shell's own head closes")
     }
 
     private struct RenderInput: Decodable {
         let source: String
     }
 
-    private func renderInput(in html: String) throws -> RenderInput {
-        let open = #"<script type="application/json" id="scopy-render-input">"#
-        let start = try XCTUnwrap(html.range(of: open)).upperBound
-        let end = try XCTUnwrap(html.range(of: "</script>", range: start..<html.endIndex)).lowerBound
-        return try JSONDecoder().decode(RenderInput.self, from: Data(html[start..<end].utf8))
-    }
-
-    private func tagMatches(_ pattern: String, in html: String) -> [String] {
-        let regex = try! NSRegularExpression(pattern: pattern)
-        return regex.matches(in: html, range: NSRange(html.startIndex..., in: html)).compactMap {
-            Range($0.range, in: html).map { String(html[$0]) }
-        }
+    private func embeddedInput(in html: String) throws -> String {
+        let open = #"<script\b[^>]*\bid\s*=\s*["']scopy-render-input["'][^>]*>"#
+        let start = try XCTUnwrap(html.range(of: open, options: [.regularExpression, .caseInsensitive])).upperBound
+        let end = try XCTUnwrap(html.range(of: "</script>", options: .caseInsensitive, range: start..<html.endIndex)).lowerBound
+        return String(html[start..<end])
     }
 
     // MARK: - Markdown Rendering Corpus Contract
@@ -283,32 +231,9 @@ final class MarkdownRenderingTests: XCTestCase {
             }
 
             let document = MarkdownHTMLDocumentBuilder.document(source: "Text", context: context)
-            XCTAssertEqual(try embeddedPolicy(in: document), testCase.payload, testCase.name)
+            // The cross-language fixture explicitly fixes policy bytes, including slash escaping.
+            XCTAssertEqual(try embeddedInput(in: document), #"{"policy":\#(testCase.payload),"source":"Text"}"#, testCase.name)
         }
-    }
-
-    /// The exact bytes of the `policy` object in the document's render input (`{"policy":{…},"source":…}`).
-    private func embeddedPolicy(in document: String) throws -> String {
-        let open = #"<script type="application/json" id="scopy-render-input">{"policy":"#
-        let start = try XCTUnwrap(document.range(of: open)).upperBound
-        var depth = 0
-        var inString = false
-        var escaped = false
-        for index in document[start...].indices {
-            let character = document[index]
-            if inString {
-                if escaped { escaped = false } else if character == "\\" { escaped = true } else if character == "\"" { inString = false }
-                continue
-            }
-            if character == "\"" { inString = true }
-            if character == "{" { depth += 1 }
-            if character == "}" {
-                depth -= 1
-                if depth == 0 { return String(document[start...index]) }
-            }
-        }
-        XCTFail("unterminated policy object")
-        return ""
     }
 
     // MARK: - Markdown Computed Style

@@ -262,9 +262,10 @@ final class WebViewLifecycleTests: XCTestCase {
         let png = try Data(contentsOf: URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent().deletingLastPathComponent()
             .appendingPathComponent("ScopyTests/Fixtures/Markdown/Assets/chatgpt-rich/favicon-hsbc-hk-32.png"))
+        let icon = InterceptingClipboardService.Gate()
+        defer { icon.open() }
         let handler = SourceIconSchemeHandler(load: { _ in
-            // Longer than the font deadline: image loading must settle before that deadline starts.
-            try? await Task.sleep(nanoseconds: 3_200_000_000)
+            await icon.wait()
             return png
         })
         let configuration = WKWebViewConfiguration()
@@ -283,7 +284,21 @@ final class WebViewLifecycleTests: XCTestCase {
         """
         let mentions = "[PDF](/tmp/report.pdf) [Word](/tmp/report.docx) [Word again](/tmp/report.docx) [图片](/tmp/image.png) [视频](/tmp/movie.mp4) [音频](/tmp/audio.wav) [Google Sheets](app://google-sheets) [Google Sheets again](app://google-sheets)"
         let updatedSource = source + "\n\n" + mentions
-        try document.load(MarkdownHTMLDocumentBuilder.document(source: updatedSource, context: MarkdownRenderContextResolver.defaultContext(for: updatedSource)), timeout: 20)
+        document.controlDeadlines()
+        try document.beginLoad(MarkdownHTMLDocumentBuilder.document(
+            source: updatedSource, context: MarkdownRenderContextResolver.defaultContext(for: updatedSource)
+        ))
+        XCTAssertTrue(document.wait(until: """
+            window.testDeadlines?.has(10000) && window.ScopyDocument?.state.stylesheetReady &&
+            document.querySelectorAll('img.scopy-link-origin-icon[data-scopy-image-state="ready"]').length === 2
+            """, timeout: 5))
+        XCTAssertTrue(runMainLoopUntil(timeout: 5) { icon.entered > 0 })
+        // Cross the ordinary image and font budgets while the native icon is still loading.
+        XCTAssertEqual(document.evaluate("testDeadlines.has(3000)") as? Bool, false)
+        _ = document.evaluate("testDeadlines.fireThrough(3200)")
+        XCTAssertEqual(document.evaluate("window.ScopyDocument.state.renderComplete") as? Bool, false)
+        icon.open()
+        XCTAssertTrue(document.wait(until: "window.ScopyDocument.state.renderComplete", timeout: 5))
         guard document.isRenderReady else {
             XCTFail("Real WebKit document did not reach terminal success: \(document.evaluate("JSON.stringify(window.ScopyDocument.state)") ?? "no response")")
             return
@@ -336,7 +351,7 @@ final class WebViewLifecycleTests: XCTestCase {
         let source = "# Stable preview\n\n" + String(repeating: "窗口调整大小时保留原有排版与缩放规则，表格和代码只在自身范围滚动。", count: 15)
             + "\n\n```text\n" + String(repeating: "long_code_", count: 150) + "\n```"
         // Cover both overlay and space-reserving scrollbars independently of the host's preference.
-        for (scale, scrollbarWidth) in [(80, 15), (115, 0)] {
+        for (scale, scrollbarWidth, columnWidth) in [(80, 15, 768), (115, 0, 640)] {
             let context = MarkdownRenderContextResolver.defaultContext(for: source, layoutScale: MarkdownChatGPTLayoutScalePercent(settingsValue: scale))
             let html = MarkdownHTMLDocumentBuilder.document(source: source, context: context)
                 .replacingOccurrences(of: "</head>", with: "<style>html { overflow-y: scroll; } ::-webkit-scrollbar { width: \(scrollbarWidth)px; height: \(scrollbarWidth)px; }</style></head>")
@@ -346,7 +361,7 @@ final class WebViewLifecycleTests: XCTestCase {
             _ = document.evaluate("window.__scopyLayoutRegressionIdentity = document.getElementById('content'); true")
             for width in [360, 816, 900, 360] {
                 window.setContentSize(CGSize(width: width, height: 600))
-                RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+                XCTAssertTrue(document.wait(until: "innerWidth === \(width)", timeout: 5))
                 let checks = """
                 (() => {
                   const root = document.documentElement, content = document.getElementById('content');
@@ -365,6 +380,7 @@ final class WebViewLifecycleTests: XCTestCase {
                     scale: Math.abs(parseFloat(getComputedStyle(root).getPropertyValue('--scopy-chatgpt-preview-scale')) - \(Double(scale) / 100) * Math.min(1, viewport / 816)) < 0.001,
                     layoutWidth: Math.abs(content.offsetWidth - 816 / \(Double(scale) / 100)) < 1,
                     lineBreaks: content.querySelector('p').offsetHeight === \(initialParagraphHeight),
+                    columnWidth: content.querySelector('p').offsetWidth === \(columnWidth),
                     sameDocument: content === window.__scopyLayoutRegressionIdentity,
                     localOverflow: code.scrollWidth > code.clientWidth
                   };
@@ -387,11 +403,37 @@ final class WebViewLifecycleTests: XCTestCase {
         defer { document.close() }
         document.window.contentView = nil
         let source = "# Prewarmed\n\nBody"
-        XCTAssertFalse(try document.load(MarkdownHTMLDocumentBuilder.document(source: source, context: MarkdownRenderContextResolver.defaultContext(for: source)), timeout: 2.5))
+        document.controlDeadlines()
+        // Keep the second visibility transition inside the two-frame paint wait.
+        document.webView.configuration.userContentController.addUserScript(WKUserScript(source: """
+            (() => {
+              const paint = window.requestAnimationFrame.bind(window), frames = [];
+              window.requestAnimationFrame = callback => frames.push(callback);
+              window.resumePaint = () => {
+                window.requestAnimationFrame = paint;
+                frames.forEach(callback => paint(callback));
+              };
+            })();
+            """, injectionTime: .atDocumentStart, forMainFrameOnly: true))
+        try document.beginLoad(MarkdownHTMLDocumentBuilder.document(
+            source: source, context: MarkdownRenderContextResolver.defaultContext(for: source)
+        ))
+        XCTAssertTrue(document.wait(until: """
+            document.visibilityState === 'hidden' && window.ScopyDocument?.state.fontsReady &&
+            window.ScopyDocument.state.stylesheetReady && window.ScopyDocument.state.imagesReady
+            """, timeout: 5))
+        XCTAssertEqual(document.evaluate("testDeadlines.has(1500)") as? Bool, false)
+        document.window.contentView = document.webView
+        XCTAssertTrue(document.wait(until: "document.visibilityState === 'visible' && testDeadlines.has(1500)", timeout: 5))
+        document.window.contentView = nil
+        XCTAssertTrue(document.wait(until: "document.visibilityState === 'hidden'", timeout: 5))
+        _ = document.evaluate("testDeadlines.fireThrough(2500)")
+        XCTAssertFalse(document.isRenderReady)
         XCTAssertEqual(document.evaluate("window.ScopyDocument.state.renderFailed") as? Bool, false)
         XCTAssertEqual(document.evaluate("document.querySelector('#content h1').textContent") as? String, "Prewarmed")
 
         document.window.contentView = document.webView
+        _ = document.evaluate("resumePaint()")
         XCTAssertTrue(document.wait(until: "window.ScopyDocument.isRenderReady()", timeout: 5))
     }
 
@@ -400,8 +442,13 @@ final class WebViewLifecycleTests: XCTestCase {
         defer { document.close() }
         try FileManager.default.removeItem(at: document.assetRoot.appendingPathComponent("katex.min.css"))
         let source = "$$E=mc^2$$"
-        XCTAssertTrue(try document.load(MarkdownHTMLDocumentBuilder.document(source: source, context: MarkdownRenderContextResolver.defaultContext(for: source))))
-
+        document.controlDeadlines()
+        try document.beginLoad(MarkdownHTMLDocumentBuilder.document(
+            source: source, context: MarkdownRenderContextResolver.defaultContext(for: source)
+        ))
+        XCTAssertTrue(document.wait(until: "window.testDeadlines?.has(2500) || window.ScopyDocument?.state.renderComplete", timeout: 5))
+        _ = document.evaluate("testDeadlines.fireThrough(2500)")
+        XCTAssertTrue(document.wait(until: "window.ScopyDocument.state.renderComplete", timeout: 5))
         XCTAssertFalse(document.isRenderReady)
         XCTAssertEqual(document.evaluate("window.ScopyDocument.state.renderFailed") as? Bool, true)
         // Whether a missing file-URL stylesheet fires `error` depends on the WebKit build: macOS 15.7 waits for the

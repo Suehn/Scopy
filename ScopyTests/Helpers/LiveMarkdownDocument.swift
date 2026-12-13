@@ -34,14 +34,47 @@ final class LiveMarkdownDocument {
         try? FileManager.default.removeItem(at: assetRoot)
     }
 
-    /// Loads `html` as `name` beside the assets and waits until the document reaches a terminal render state
-    /// (success or failure). Returns false on timeout.
-    @discardableResult
-    func load(_ html: String, name: String = "document.html", timeout: TimeInterval = 15) throws -> Bool {
+    /// Control long JS deadlines in this WebView only. WebKit still loads the real assets,
+    /// runs the production callbacks and supplies visibility and paint frames.
+    func controlDeadlines() {
+        let script = """
+        (() => {
+          const schedule = window.setTimeout.bind(window), cancel = window.clearTimeout.bind(window);
+          const pending = new Map();
+          let token = 0;
+          window.setTimeout = (fn, delay, ...args) => {
+            if (!(delay >= 1000)) return schedule(fn, delay, ...args);
+            pending.set(--token, {delay, run: () => fn(...args)});
+            return token;
+          };
+          window.clearTimeout = id => { if (!pending.delete(id)) cancel(id); };
+          window.testDeadlines = {
+            has: ms => [...pending.values()].some(timer => timer.delay === ms),
+            fireThrough: ms => {
+              for (const [id, timer] of [...pending].sort((a,b) => a[1].delay - b[1].delay)) {
+                if (timer.delay <= ms && pending.delete(id)) timer.run();
+              }
+            }
+          };
+        })();
+        """
+        webView.configuration.userContentController.addUserScript(
+            WKUserScript(source: script, injectionTime: .atDocumentStart, forMainFrameOnly: true)
+        )
+    }
+
+    func beginLoad(_ html: String, name: String = "document.html") throws {
         let url = assetRoot.appendingPathComponent(name)
         try html.write(to: url, atomically: true, encoding: .utf8)
         webView.navigationDelegate = nil
         webView.loadFileURL(url, allowingReadAccessTo: assetRoot)
+    }
+
+    /// Loads `html` as `name` beside the assets and waits until the document reaches a terminal render state
+    /// (success or failure). Returns false on timeout.
+    @discardableResult
+    func load(_ html: String, name: String = "document.html", timeout: TimeInterval = 15) throws -> Bool {
+        try beginLoad(html, name: name)
         return wait(
             until: "Boolean(location.pathname.endsWith('\(name)') && window.ScopyDocument && window.ScopyDocument.state.renderComplete)",
             timeout: timeout
@@ -56,7 +89,7 @@ final class LiveMarkdownDocument {
         let deadline = Date().addingTimeInterval(timeout)
         while Date() < deadline {
             if evaluate(condition) as? Bool == true { return true }
-            RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
         }
         return false
     }
