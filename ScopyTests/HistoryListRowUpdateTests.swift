@@ -7,6 +7,8 @@ import ScopyKit
 
 @MainActor
 final class HistoryListRowUpdateTests: XCTestCase {
+    private var built: [UUID] = []
+
     /// A List update must not rebuild the rows whose inputs did not change (it used to rebuild every
     /// loaded row), and a change to what one row draws must still rebuild that row, a settings
     /// change every shown row.
@@ -24,31 +26,33 @@ final class HistoryListRowUpdateTests: XCTestCase {
         XCTAssertEqual(loadedCount, HistoryViewModel.initialPageSize + HistoryViewModel.loadMorePageSize)
 
         let host = makeHost(appState)
-        let shown = await rowsBuilt(in: host) {}
-        XCTAssertGreaterThan(shown, 0)
+        await render(host) { !built.isEmpty }
+        let table = try XCTUnwrap(findTable(in: host))
+        // SwiftUI can initialise one item more than once on first appearance. Use
+        // AppKit's actual viewport and exercise a full refresh before incremental updates.
+        let range = table.rows(in: table.visibleRect)
+        let visible = Set(viewModel.unpinnedItems.enumerated().compactMap { index, item in
+            NSLocationInRange(index + 1, range) ? item.id : nil
+        })
+        let target = try XCTUnwrap(viewModel.items.first { visible.contains($0.id) })
+        built.removeAll()
+        appState.settingsViewModel.settings.thumbnailHeight += 8
+        await render(host) { visible.isSubset(of: built) }
+        XCTAssertTrue(visible.isSubset(of: built), "Changing settings must refresh every visible item")
 
-        var captured: ClipboardItemDTO?
-        let afterCapture = await rowsBuilt(in: host) {
-            captured = try? await stack.capture("Captured")
-            await waitForCondition { viewModel.items.first?.plainText == "Captured" }
-        }
-        XCTAssertEqual(viewModel.items.first?.id, try XCTUnwrap(captured).id)
-        XCTAssertGreaterThanOrEqual(afterCapture, 1, "The captured row is built")
-        XCTAssertLessThanOrEqual(afterCapture, 2, "A capture rebuilt \(afterCapture) of \(loadedCount + 1) rows")
+        built.removeAll()
+        let captured = try await stack.capture("Captured")
+        await render(host) { built.contains(captured.id) }
+        XCTAssertEqual(viewModel.items.first?.id, captured.id)
+        XCTAssertEqual(Set(built), [captured.id], "A capture rebuilt unrelated rows")
+        XCTAssertLessThanOrEqual(built.count, 2)
 
-        let target = viewModel.items[10]
-        let afterNote = await rowsBuilt(in: host) {
-            try? await stack.client.updateNote(itemID: target.id, note: "noted")
-            await waitForCondition { viewModel.items[10].note == "noted" }
-        }
-        XCTAssertEqual(viewModel.items[10].note, "noted")
-        XCTAssertGreaterThanOrEqual(afterNote, 1, "The row whose note changed is rebuilt")
-        XCTAssertLessThanOrEqual(afterNote, 2, "A note change rebuilt \(afterNote) rows")
-
-        let afterSettings = await rowsBuilt(in: host) {
-            appState.settingsViewModel.settings.thumbnailHeight += 8
-        }
-        XCTAssertGreaterThanOrEqual(afterSettings, shown / 2, "A settings change rebuilds every shown row")
+        built.removeAll()
+        try await stack.client.updateNote(itemID: target.id, note: "noted")
+        await render(host) { built.contains(target.id) }
+        XCTAssertEqual(viewModel.itemForDisplay(id: target.id)?.note, "noted")
+        XCTAssertEqual(Set(built), [target.id], "A note change rebuilt unrelated rows")
+        XCTAssertLessThanOrEqual(built.count, 2)
     }
 
     func testPagingRequestsOnlyTheNewIDsRegardlessOfDepth() {
@@ -92,7 +96,7 @@ final class HistoryListRowUpdateTests: XCTestCase {
         let model = appState.historyViewModel
         await model.loadMore()
         let host = makeHost(appState)
-        _ = await rowsBuilt(in: host) {}
+        await render(host) { !built.isEmpty }
         let table = try XCTUnwrap(findTable(in: host))
         table.scrollRowToVisible(190)
         await render(host) { NSLocationInRange(190, table.rows(in: table.visibleRect)) }
@@ -103,7 +107,7 @@ final class HistoryListRowUpdateTests: XCTestCase {
         let other = try XCTUnwrap(model.items.last)
         let loadedCountBeforeAppend = model.loadedCount
         let generation = model.listStructure.replacementGeneration
-        let before = HistoryItemView.initCountForTesting
+        built.removeAll()
 
         await model.loadMore()
         await render(host) { table.numberOfRows == model.loadedCount + 2 }
@@ -112,7 +116,7 @@ final class HistoryListRowUpdateTests: XCTestCase {
         XCTAssertEqual(model.listStructure.replacementGeneration, generation)
         XCTAssertEqual(table.visibleRect, viewport)
         XCTAssertTrue(table.view(atColumn: 0, row: index, makeIfNecessary: false) === cell)
-        XCTAssertEqual(HistoryItemView.initCountForTesting, before, "A tail page rebuilt existing rows")
+        XCTAssertTrue(built.isEmpty, "A tail page rebuilt existing rows")
 
         func update(_ item: ClipboardItemDTO) async {
             await model.handleEvent(.thumbnailUpdated(
@@ -122,12 +126,12 @@ final class HistoryListRowUpdateTests: XCTestCase {
         }
         await update(other)
         await render(host) { model.itemForDisplay(id: other.id)?.thumbnailPath != nil }
-        XCTAssertEqual(HistoryItemView.initCountForTesting, before, "An offscreen derivative rebuilt a row")
+        XCTAssertTrue(built.isEmpty, "An offscreen derivative rebuilt a row")
         XCTAssertNotNil(model.itemForDisplay(id: other.id)?.thumbnailPath)
 
         await update(item)
-        await render(host) { HistoryItemView.initCountForTesting > before }
-        XCTAssertEqual(HistoryItemView.initCountForTesting, before + 1)
+        await render(host) { built.contains(item.id) }
+        XCTAssertEqual(built, [item.id])
         XCTAssertEqual(model.unpinnedItems[index - 1].thumbnailPath, "/tmp/\(item.id).png")
         XCTAssertEqual(model.listStructure.replacementGeneration, generation)
         XCTAssertEqual(table.visibleRect, viewport)
@@ -150,6 +154,7 @@ final class HistoryListRowUpdateTests: XCTestCase {
     }
 
     private func makeHost(_ appState: AppState) -> NSView {
+        HistoryItemView.onInitForTesting = { [weak self] id in self?.built.append(id) }
         let host = NSHostingView(
             rootView: ListHost()
                 .environment(appState.historyViewModel)
@@ -159,7 +164,10 @@ final class HistoryListRowUpdateTests: XCTestCase {
         let window = NSWindow(contentRect: host.frame, styleMask: [.titled], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         window.contentView = host
-        addTeardownBlock { window.close() }
+        addTeardownBlock { @MainActor in
+            HistoryItemView.onInitForTesting = nil
+            window.close()
+        }
         return host
     }
 
@@ -174,13 +182,6 @@ final class HistoryListRowUpdateTests: XCTestCase {
             RunLoop.main.perform { continuation.resume() }
         }
         host.layoutSubtreeIfNeeded()
-    }
-
-    private func rowsBuilt(in host: NSView, after change: () async -> Void) async -> Int {
-        let before = HistoryItemView.initCountForTesting
-        await change()
-        await render(host) { HistoryItemView.initCountForTesting > before }
-        return HistoryItemView.initCountForTesting - before
     }
 }
 

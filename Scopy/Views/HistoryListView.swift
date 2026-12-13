@@ -58,9 +58,9 @@ struct HistoryListView: View {
             hasMore: historyViewModel.canLoadMore,
             rowContext: rowContext,
             scrollGate: programmaticScrollGate
-        ) { row in
+        ) { row, item in
             AnyView(
-                tableContent(row, context: rowContext)
+                tableContent(row, item: item, context: rowContext)
                     // Match the previous plain list's outer insets and trailing gutter.
                     .padding(.horizontal, ScopySpacing.md)
                     .padding(.trailing, ScopySize.Stroke.normal)
@@ -331,7 +331,7 @@ struct HistoryListView: View {
     }
 
     @ViewBuilder
-    private func tableContent(_ row: HistoryTableView.Row, context: HistoryRowContext) -> some View {
+    private func tableContent(_ row: HistoryTableView.Row, item: ClipboardItemDTO?, context: HistoryRowContext) -> some View {
         switch row {
         case .pinnedHeader:
             PinnedSectionHeader()
@@ -340,14 +340,13 @@ struct HistoryListView: View {
         case .more:
             LoadMoreTriggerView()
                 .onAppear { Task { await historyViewModel.loadMore() } }
-        case .item(let id):
-            if let item = historyViewModel.itemForDisplay(id: id) {
+        case .item:
+            if let item {
                 HistoryLiveRow(item: item, context: context, fanout: historyViewModel.rowLiveState) { item, context, live in
                     historyRowContent(item: item, context: context, live: live)
                 }
-                .equatable()
                 // A recycled host must never hand its task, selection or preview state to another ID.
-                .id(id)
+                .id(item.id)
             }
         }
     }
@@ -502,9 +501,8 @@ struct HistoryRowContext: Equatable {
     }
 }
 
-/// Selection, evidence and hover presentation remain local to this row. Compare the
-/// inputs to the content closure so a replacement need not rebuild unchanged hosts.
-private struct HistoryLiveRow<Content: View>: View, Equatable {
+/// Selection, evidence and hover presentation remain local to this row.
+private struct HistoryLiveRow<Content: View>: View {
     @Environment(HistoryViewModel.self) private var historyViewModel
 
     let item: ClipboardItemDTO
@@ -525,10 +523,6 @@ private struct HistoryLiveRow<Content: View>: View, Equatable {
         self.fanout = fanout
         self.content = content
         _live = State(initialValue: fanout.state(for: item.id))
-    }
-
-    nonisolated static func == (lhs: HistoryLiveRow, rhs: HistoryLiveRow) -> Bool {
-        lhs.item == rhs.item && lhs.context == rhs.context && lhs.fanout === rhs.fanout
     }
 
     var body: some View {

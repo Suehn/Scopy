@@ -20,7 +20,24 @@ struct HistoryTableView: NSViewRepresentable {
     let hasMore: Bool
     let rowContext: HistoryRowContext
     let scrollGate: ListProgrammaticScrollGate
-    let content: (Row) -> AnyView
+    let content: (Row, ClipboardItemDTO?) -> AnyView
+
+    /// Only mounted cells retain a snapshot. SwiftUI may evaluate the body when a
+    /// hosting view's root is replaced, even for an unchanged EquatableView.
+    private struct ItemInputs: Equatable {
+        let item: ClipboardItemDTO
+        let context: HistoryRowContext
+        let fanout: ObjectIdentifier
+    }
+
+    private final class RowHost: NSHostingView<AnyView> {
+        var inputs: ItemInputs?
+    }
+
+    private func inputs(for row: Row) -> ItemInputs? {
+        guard case .item(let id) = row, let item = history.itemForDisplay(id: id) else { return nil }
+        return ItemInputs(item: item, context: rowContext, fanout: ObjectIdentifier(history.rowLiveState))
+    }
 
     func makeCoordinator() -> Coordinator { Coordinator() }
 
@@ -253,9 +270,12 @@ struct HistoryTableView: NSViewRepresentable {
 
         @discardableResult
         private func refresh(index: Int, in table: NSTableView) -> Bool {
-            guard let host = table.view(atColumn: 0, row: index, makeIfNecessary: false) as? NSHostingView<AnyView>,
+            guard let host = table.view(atColumn: 0, row: index, makeIfNecessary: false) as? RowHost,
                   let row = row(at: index), let source else { return false }
-            host.rootView = source.content(row)
+            let inputs = source.inputs(for: row)
+            if let inputs, inputs == host.inputs { return false }
+            host.inputs = inputs
+            host.rootView = source.content(row, inputs?.item)
             return true
         }
 
@@ -302,15 +322,19 @@ struct HistoryTableView: NSViewRepresentable {
 
         func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row index: Int) -> NSView? {
             guard let row = row(at: index), let source else { return nil }
-            let root = source.content(row)
-            if let host = tableView.makeView(withIdentifier: Self.cellID, owner: self) as? NSHostingView<AnyView> {
+            let inputs = source.inputs(for: row)
+            let root = source.content(row, inputs?.item)
+            let host: RowHost
+            if let recycled = tableView.makeView(withIdentifier: Self.cellID, owner: self) as? RowHost {
+                host = recycled
                 host.rootView = root
-                return host
+            } else {
+                host = RowHost(rootView: root)
+                host.identifier = Self.cellID
+                host.sizingOptions = []
+                host.autoresizingMask = [.width, .height]
             }
-            let host = NSHostingView(rootView: root)
-            host.identifier = Self.cellID
-            host.sizingOptions = []
-            host.autoresizingMask = [.width, .height]
+            host.inputs = inputs
             return host
         }
     }

@@ -62,8 +62,7 @@ struct HistoryItemView: View, Equatable {
     private static let inactivePopoverToken = UUID(uuidString: "00000000-0000-0000-0000-000000000000")!
 
     #if DEBUG
-    /// Rows built so far in this process.
-    static var initCountForTesting = 0
+    static var onInitForTesting: ((UUID) -> Void)?
     static var bodyCountForTesting = 0
     #endif
 
@@ -127,7 +126,7 @@ struct HistoryItemView: View, Equatable {
         self.contentRevision = ClipboardItemContentRevision.resolve(item: item)
         ScrollPerformanceProfile.incrementCounter(name: "row.init")
         #if DEBUG
-        Self.initCountForTesting += 1
+        Self.onInitForTesting?(item.id)
         #endif
     }
 
