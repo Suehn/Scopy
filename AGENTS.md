@@ -29,7 +29,7 @@
 
 ## Validation By Change Scope
 
-| Change | Local gate (must pass before commit) | CI (runs on push) | Extra evidence when claiming a behaviour or performance change |
+| Change | Local gate (must pass before commit) | CI (pull requests, main pushes, manual runs) | Extra evidence when claiming a behaviour or performance change |
 | --- | --- | --- | --- |
 | Documentation/metadata only | `make docs-validate`, `make release-validate` | release_policy | — |
 | Swift code outside views | `make build` + `make test-unit` (run the focused tests first) | build, unit_tests, tsan | — |
@@ -44,6 +44,14 @@
 | Build/test/release tooling | `make test-tooling`, plus `make test-release-policy` for release workflows/scripts/targets | release_policy | — |
 
 Complete the applicable gates above; broaden or repeat them only for changed inputs, failures, or unresolved risks. Prefer the smallest set of tests through real production entrypoints that detects independent regressions. Remove superseded tests and test-only interfaces in the same change; do not duplicate a production implementation or introduce an abstraction solely to test it. `make test-unit` is the single strict native correctness run; do not repeat the suite under ordinary flags. A host that never enters the requested scene is environment-blocked, not passed; on this machine XCUITest is blocked by system authentication and hangs `testmanagerd`, so UI evidence comes from the local UI path, never from `make test`-style scheme runs. Narrow failures before repeating broad suites. Build/test setup may install missing `xcodegen` or the renderer's npm dependencies; check availability and applicable network/installation authorization first. A performance claim needs an interleaved A/B with an A/A noise floor; a single run or a flag toggle inside one binary is exploratory, not evidence.
+
+### Native Test Rules
+
+| Rule | Enforcement |
+| --- | --- |
+| Give each test its own pasteboard and stop consumers before releasing it. | Service and monitor initializers require a destination. `RealStack` and `makeTestPasteboard()` use UUID names. `make test-tooling` flags shared boards and names known to collide across processes. |
+| A missing fixture must fail the case. Check an observable outcome that would change under a real regression. | `make test-tooling` flags silent guard exits and missing assertions. For meaning, replay a relevant failure during review. A harmless reformat or private cache rename should still pass. |
+| Keep the quick selection inside the full strict run. Every requested test must run and pass once. | `QUICK_SUITES` in the Makefile selects the development subset. `scripts/verify-native-tests.py` compares individual XCTest results with the source inventory in both targets. |
 
 ## Build And Release Entry Points
 

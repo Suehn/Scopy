@@ -12,7 +12,7 @@ Compact navigation guide for agents and maintainers verifying Scopy end to end. 
 
 ## Verification Entrypoints
 
-- **Native strict unit & integration tests**: `make test-unit` (`ScopyTestHost`, Swift 6, warnings as errors)
+- **Native tests** — `make test-quick` for selected workflows during development, `make test-unit` for the complete suite. Both use `ScopyTestHost`, Swift 6 and warnings as errors.
 - **Markdown renderer contract**: `make markdown-renderer-deps && npm test --prefix Tools/MarkdownRenderer && make markdown-assets-verify`
 - **Tooling, E2E safety & structural lint**: `make test-tooling` (`scripts/tests/`, `scripts/e2e/test_run.py`, `scripts/lint/structure.py`)
 - **Real-app differential E2E** (requires Accessibility trust + exclusive desktop slot):

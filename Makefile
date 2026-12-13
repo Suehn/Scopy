@@ -252,7 +252,7 @@ help:
 	@echo "  make xcode        - Generate and open the Xcode project"
 	@echo "  make clean        - Remove SwiftPM and DerivedData outputs (keeps the tracked project)"
 	@echo ""
-	@echo "Required gates:"
+	@echo "Feedback and verification:"
 	@echo "  make test-quick   - Short feedback loop for core workflows"
 	@echo "  make test-unit    - All native tests with strict concurrency"
 	@echo "  make test-tsan    - Hosted ThreadSanitizer test bundle"

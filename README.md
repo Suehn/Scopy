@@ -136,7 +136,8 @@ Download the latest `.dmg` from [GitHub Releases](https://github.com/Suehn/Scopy
 
 ```bash
 make build
-make test-unit   # native correctness tests; any Swift warning fails
+make test-quick  # selected workflows while editing
+make test-unit   # all native tests, including those workflows
 ```
 
 Release build:
