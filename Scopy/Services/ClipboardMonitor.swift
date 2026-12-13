@@ -30,6 +30,16 @@ public final class ClipboardMonitor {
             timer = nil
             return value
         }
+
+        #if DEBUG
+        @MainActor
+        var intervalForTesting: TimeInterval? {
+            lock.withLock {
+                guard let timer, timer.isValid else { return nil }
+                return timer.timeInterval
+            }
+        }
+        #endif
     }
 
     public struct ClipboardContent: Sendable {
@@ -190,6 +200,7 @@ public final class ClipboardMonitor {
     var beforeDurablePersistenceForTesting: (@Sendable () async -> Void)?
     var isShuttingDownForTesting: Bool { shutdownTask != nil }
     var handledChangeCountForTesting: Int { handledChangeCount }
+    var scheduledIntervalForTesting: TimeInterval? { timerBox.intervalForTesting }
     #endif
 
     private let contentQueue: AsyncBoundedQueue<ClipboardContent>

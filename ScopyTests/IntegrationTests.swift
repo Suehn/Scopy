@@ -4,61 +4,78 @@ import XCTest
 @testable import ScopyKit
 
 @MainActor
-final class PollingIntervalSettingTests: XCTestCase {
-
-    private var service: (any ClipboardServiceProtocol)!
-    private var tempDirectory: URL?
-    private var pasteboard: NSPasteboard!
-    private var settingsStore: SettingsStore!
-
-    override func setUp() async throws {
-        let baseURL = FileManager.default.temporaryDirectory.appendingPathComponent("scopy-polling-interval-\(UUID().uuidString)")
-        try FileManager.default.createDirectory(at: baseURL, withIntermediateDirectories: true)
-        tempDirectory = baseURL
-
-        settingsStore = SettingsStore(suiteName: baseURL.appendingPathComponent("settings").path)
-        var settings = await settingsStore.load()
+final class ScopyWorkflowTests: XCTestCase {
+    // Inspect the actual installed timer. Checking only a policy function misses a timer
+    // still wired to 500 ms, and a 700 ms negative wait accepts a mistaken 1 s setting.
+    func testSavedAndLiveIntervalsReachTheMonitor() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let store = SettingsStore(suiteName: root.appendingPathComponent("settings").path)
+        var settings = SettingsDTO.default
         settings.clipboardPollingIntervalMs = 2000
-        await settingsStore.save(settings)
-
-        pasteboard = NSPasteboard.withUniqueName()
-
-        let dbPath = baseURL.appendingPathComponent("clipboard.db").path
-        service = ClipboardServiceFactory.create(
-            databasePath: dbPath,
-            settingsStore: settingsStore,
-            monitorPasteboardName: pasteboard.name.rawValue,
-            monitorPollingInterval: nil
+        await store.save(settings)
+        let board = NSPasteboard.withUniqueName()
+        let backend = ClipboardBackend(
+            databasePath: root.appendingPathComponent("clipboard.db").path,
+            settingsStore: store,
+            monitorPasteboardName: board.name.rawValue
         )
-        try await service.start()
+        addTeardownBlock { @MainActor in
+            await backend.stop()
+            board.releaseGlobally()
+            try? FileManager.default.removeItem(at: root)
+        }
+        try await backend.start()
+
+        for (requested, expected) in [(2000, 2.0), (500, 0.1), (501, 0.501), (100, 0.1), (1000, 1.0)] {
+            if requested != settings.clipboardPollingIntervalMs {
+                var draft = settings
+                draft.clipboardPollingIntervalMs = requested
+                settings = try await backend.updateSettings(.from(baseline: settings, draft: draft))
+            }
+            let scheduled = await backend.scheduledIntervalForTesting()
+            XCTAssertEqual(settings.clipboardPollingIntervalMs, requested)
+            XCTAssertEqual(try XCTUnwrap(scheduled), expected, accuracy: 0.000_001, "\(requested) ms")
+        }
     }
 
-    override func tearDown() async throws {
-        if let service {
-            await service.stopAndWait()
-        }
-        if let tempDirectory {
-            try? FileManager.default.removeItem(at: tempDirectory)
-        }
-        service = nil
-        tempDirectory = nil
-        pasteboard = nil
-        settingsStore = nil
-    }
+    func testCaptureNotePinUndoAndRestartUseTheSameHistory() async throws {
+        let stack = try await RealStack.service(pollingInterval: nil)
+        addTeardownBlock { await stack.tearDown() }
+        let service = stack.client
+        let first = try await stack.capture("first 中文")
+        let second = try await stack.capture("second")
+        let recent = try await service.fetchRecent(limit: 3, offset: 0)
+        XCTAssertEqual(recent.map(\.id), [second.id, first.id])
+        try await service.updateNote(itemID: first.id, note: "唯一备注")
+        try await service.pin(itemID: first.id)
+        let query = SearchRequest(query: "唯一备注", mode: .exact, limit: 10, offset: 0)
+        let matches = try await service.search(query: query)
+        XCTAssertEqual(matches.hits.map(\.item.id), [first.id])
+        XCTAssertEqual(matches.hits.first?.matchContext?.fragments.map(\.source), [.note])
 
-    func testPollingInterval2000msDelaysCapture() async throws {
-        pasteboard.clearContents()
-        pasteboard.setString("Delayed capture item", forType: .string)
+        _ = try await service.delete(itemID: first.id)
+        let deleted = try await service.search(query: query)
+        XCTAssertTrue(deleted.hits.isEmpty)
+        let restored = try await service.undoDelete(itemID: first.id)
+        XCTAssertEqual(restored.items.map(\.id), [first.id])
+        _ = try await service.delete(itemID: second.id)
+        await service.stopAndWait()
 
-        try await Task.sleep(nanoseconds: 700_000_000) // 0.7s < 2.0s
-        let earlyItems = try await service.fetchRecent(limit: 10, offset: 0)
-        XCTAssertFalse(earlyItems.contains(where: { $0.plainText == "Delayed capture item" }))
-
-        await waitForConditionAsync(timeout: 4.0, pollInterval: 0.05) { [service] in
-            guard let service else { return false }
-            let items = try? await service.fetchRecent(limit: 20, offset: 0)
-            return items?.contains(where: { $0.plainText == "Delayed capture item" }) ?? false
-        }
+        // Reopen the same data with a new service and an empty in-memory search index.
+        let reopened = ClipboardServiceFactory.create(
+            databasePath: stack.databasePath, settingsStore: stack.settingsStore,
+            monitorPasteboardName: stack.pasteboard.name.rawValue
+        )
+        addTeardownBlock { @MainActor in await reopened.stopAndWait() }
+        try await reopened.start()
+        let rows = try await reopened.fetchRecent(limit: 3, offset: 0)
+        XCTAssertEqual(rows.map(\.id), [first.id])
+        XCTAssertEqual(rows.first?.isPinned, true)
+        let after = try await reopened.search(query: query)
+        XCTAssertEqual(after.hits.map(\.item.id), [first.id])
+        try await reopened.copyToClipboard(itemID: first.id)
+        XCTAssertEqual(stack.pasteboard.string(forType: .string), first.plainText)
     }
 }
 

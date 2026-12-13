@@ -1,7 +1,7 @@
 # Scopy Makefile: build, test, measurement, and release entry points (see doc/current/development-guide.md).
 
 .PHONY: all setup build release run clean xcode help stats format lint
-.PHONY: test-unit test-tsan test-snapshot-perf-release test-tooling
+.PHONY: test-unit test-quick test-tsan test-snapshot-perf-release test-tooling
 .PHONY: snapshot-perf-db bench-snapshot-search perf-search-warm-load perf-scroll-tools perf-scroll-wheel perf-search-type perf-capture
 .PHONY: tag-release push-release release-validate release-bump-patch test-release-policy docs-validate
 .PHONY: markdown-renderer-deps markdown-assets-sync markdown-assets-verify test-markdown-renderer-assets markdown-assets-gate
@@ -54,21 +54,24 @@ clean:
 # =================== 测试命令 ===================
 
 
-# Swift 6 enforces concurrency safety in every build; native tests also reject warnings.
-test-unit: markdown-assets-verify setup
-	@echo "Running native tests (Swift 6; any Swift warning fails)..."
+# Both use the same strict build. The short loop exercises real service, recovery, search and UI boundaries.
+test-quick: SUITES := ScopyWorkflowTests StorageCrashRecoveryTests SearchBackendConsistencyTests \
+	AppStateTests HistoryListStateTests HistoryListRowUpdateTests SettingsTests MarkdownRenderingTests
+test-unit: SUITES :=
+test-unit test-quick: markdown-assets-verify setup
+	@echo "Running $(if $(SUITES),selected,all) native tests (Swift 6; any Swift warning fails)..."
 	@mkdir -p $(LOG_DIR)
 	bash -o pipefail -c 'xcodebuild test \
 		-project Scopy.xcodeproj \
 		-scheme Scopy \
 		-destination platform=macOS \
-		-only-testing:ScopyTests \
+		$(if $(SUITES),$(addprefix -only-testing:ScopyTests/,$(SUITES)),-only-testing:ScopyTests) \
 		-parallel-testing-enabled YES -maximum-parallel-testing-workers 10 \
 		-derivedDataPath $(DERIVED_DATA_BASE)/Scopy-Tests \
 		SWIFT_TREAT_WARNINGS_AS_ERRORS=YES \
 		$(VERSION_ARGS) \
-		2>&1 | tee $(LOG_DIR)/test-unit.log'
-	@python3 scripts/verify-native-tests.py $(LOG_DIR)/test-unit.log
+		2>&1 | tee $(LOG_DIR)/$@.log'
+	@python3 scripts/verify-native-tests.py $(LOG_DIR)/$@.log $(SUITES)
 
 # 运行 release 配置的快照性能校验（ScopyBench + 阈值断言）
 test-snapshot-perf-release: setup
@@ -246,7 +249,8 @@ help:
 	@echo "  make clean        - Remove SwiftPM and DerivedData outputs (keeps the tracked project)"
 	@echo ""
 	@echo "Required gates:"
-	@echo "  make test-unit    - Native correctness with strict concurrency"
+	@echo "  make test-quick   - Short feedback loop for core workflows"
+	@echo "  make test-unit    - All native tests with strict concurrency"
 	@echo "  make test-tsan    - Hosted ThreadSanitizer test bundle"
 	@echo "  make test-tooling - Project generation, worktree isolation, and script checks"
 	@echo "  make docs-validate / make release-validate / make test-release-policy"

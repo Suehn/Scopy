@@ -157,6 +157,10 @@ actor ClipboardBackend {
     private var beforeHistoryPublicationForTesting: (@Sendable (Int64) async -> Void)?
     var isDrainingHistoryForTesting: Bool { !historyPublicationWaiters.isEmpty }
 
+    func scheduledIntervalForTesting() async -> TimeInterval? {
+        await monitor?.scheduledIntervalForTesting
+    }
+
     func setHistoryPublicationInterlockForTesting(_ interlock: (@Sendable (Int64) async -> Void)?) {
         beforeHistoryPublicationForTesting = interlock
     }
