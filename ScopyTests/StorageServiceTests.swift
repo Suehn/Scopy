@@ -152,38 +152,24 @@ final class StorageServiceTests: XCTestCase {
 
     // MARK: - Basic CRUD Tests
 
-    func testInsertAndRetrieve() async throws {
-        let content = makeTestContent(text: "Hello, World!")
-        let item = try await storage.upsertItem(content)
+    func testPinningAnOlderRowMovesItAcrossPagesAndUnpinningRestoresRecency() async throws {
+        let rows = try await insertTextHistory()
+        let oldest = try XCTUnwrap(rows.last)
+        let retrieved = try await storage.findByID(oldest.id)
+        XCTAssertEqual(retrieved?.plainText, "item 0")
+        XCTAssertEqual(retrieved?.type, .text)
+        XCTAssertEqual(retrieved?.isPinned, false)
 
-        XCTAssertEqual(item.plainText, "Hello, World!")
-        XCTAssertEqual(item.type, .text)
-        XCTAssertFalse(item.isPinned)
+        try await storage.setPin(oldest.id, pinned: true)
+        let first = try await storage.fetchRecent(limit: 5, offset: 0)
+        let second = try await storage.fetchRecent(limit: 5, offset: 5)
+        XCTAssertEqual(first.first?.isPinned, true)
+        XCTAssertEqual((first + second).map(\.id), [oldest.id] + rows.dropLast().map(\.id))
 
-        let retrieved = try await storage.findByID(item.id)
-        XCTAssertNotNil(retrieved)
-        XCTAssertEqual(retrieved?.plainText, "Hello, World!")
-    }
-
-    func testFetchRecent() async throws {
-        // Insert multiple items
-        for i in 0..<10 {
-            let content = makeTestContent(text: "Item \(i)")
-            _ = try await storage.upsertItem(content)
-            try await Task.sleep(nanoseconds: 10_000_000) // 10ms delay for ordering
-        }
-
-        // Fetch with pagination
-        let page1 = try await storage.fetchRecent(limit: 5, offset: 0)
-        XCTAssertEqual(page1.count, 5)
-
-        let page2 = try await storage.fetchRecent(limit: 5, offset: 5)
-        XCTAssertEqual(page2.count, 5)
-
-        // Items should be different
-        let ids1 = Set(page1.map { $0.id })
-        let ids2 = Set(page2.map { $0.id })
-        XCTAssertTrue(ids1.isDisjoint(with: ids2))
+        try await storage.setPin(oldest.id, pinned: false)
+        let restored = try await storage.fetchRecent(limit: rows.count, offset: 0)
+        XCTAssertEqual(restored.map(\.id), rows.map(\.id))
+        XCTAssertEqual(restored.last?.isPinned, false)
     }
 
     func testListFetchesReturnSummariesAndPayloadRemainsLoadableOnDemand() async throws {
@@ -404,107 +390,66 @@ final class StorageServiceTests: XCTestCase {
         XCTAssertNil(persisted)
     }
 
-    func testDeleteAllExceptPinned() async throws {
-        // Insert some items
-        for i in 0..<5 {
-            let content = makeTestContent(text: "Item \(i)")
-            _ = try await storage.upsertItem(content)
-        }
-
-        // Pin one item
-        let items = try await storage.fetchRecent(limit: 10, offset: 0)
-        let itemToPin = items[0]
-        try await storage.setPin(itemToPin.id, pinned: true)
-
-        // Clear all except pinned
-        try await storage.deleteAllExceptPinned()
-
-        // Should only have 1 item left
-        let remaining = try await storage.fetchRecent(limit: 10, offset: 0)
-        XCTAssertEqual(remaining.count, 1)
-        XCTAssertTrue(remaining[0].isPinned)
-    }
-
-    func testDeleteAllExceptPinnedDoesNotBlockMainActorAndIsBounded() async throws {
-        let baseURL = FileManager.default.temporaryDirectory.appendingPathComponent("scopy-clearall-\(UUID().uuidString)")
-        try FileManager.default.createDirectory(at: baseURL, withIntermediateDirectories: true)
-
-        let dbPath = baseURL.appendingPathComponent("clipboard.db").path
-        final class InFlightCounter: @unchecked Sendable {
+    func testClearingHistoryKeepsPinnedPayloadAndDeletesTheRestOffMain() async throws {
+        final class Removals: @unchecked Sendable {
             private let lock = NSLock()
-            private var inFlight = 0
-            private var maxInFlight = 0
-
-            func increment() {
-                lock.lock()
-                inFlight += 1
-                if inFlight > maxInFlight {
-                    maxInFlight = inFlight
+            private var started = 0
+            private var active = 0
+            private var peak = 0
+            func begin() -> Bool {
+                lock.withLock {
+                    started += 1
+                    active += 1
+                    peak = max(peak, active)
+                    return started == 1
                 }
-                lock.unlock()
             }
-
-            func decrement() {
-                lock.lock()
-                inFlight -= 1
-                lock.unlock()
-            }
-
-            var max: Int {
-                lock.lock()
-                let value = maxInFlight
-                lock.unlock()
-                return value
-            }
+            func finish() { lock.withLock { active -= 1 } }
+            var totals: (calls: Int, peak: Int) { lock.withLock { (started, peak) } }
         }
 
-        let counter = InFlightCounter()
-        let fileOps = StorageService.StorageFileOps(removeFile: { url in
-            counter.increment()
-
-            usleep(50_000) // 50ms
-            try? FileManager.default.removeItem(at: url)
-
-            counter.decrement()
-        })
-
-        let storage = StorageService(databasePath: dbPath, fileOps: fileOps)
-        try await storage.open()
-
+        let removals = Removals()
+        let started = expectation(description: "The first file is being removed")
+        let proceed = DispatchSemaphore(value: 0)
+        let fileOps = StorageService.StorageFileOps { url in
+            XCTAssertFalse(Thread.isMainThread)
+            let first = removals.begin()
+            defer { removals.finish() }
+            if first {
+                started.fulfill()
+                XCTAssertEqual(proceed.wait(timeout: .now() + 3), .success, "Main actor blocked during file removal")
+            }
+            try FileManager.default.removeItem(at: url)
+        }
+        let (store, root) = try await makeTemporaryStorage(prefix: "scopy-clearall", fileOps: fileOps)
+        addTeardownBlock {
+            await store.close()
+            try? FileManager.default.removeItem(at: root)
+        }
         let payload = Data(repeating: 0xB, count: ScopyThresholds.externalStorageBytes)
-        for i in 0..<40 {
-            let content = ClipboardMonitor.ClipboardContent(
-                type: .image,
-                plainText: "large \(i)",
-                payload: .data(payload),
-                appBundleID: "com.test.app",
-                contentHash: "large-\(i)-\(UUID().uuidString)",
-                sizeBytes: payload.count
-            )
-            _ = try await storage.upsertItem(content)
+        var files: [String] = []
+        // Enough real external files for more than one cleanup batch.
+        for i in 0..<130 {
+            let row = try await store.upsertItem(ClipboardMonitor.ClipboardContent(
+                type: .image, plainText: "large \(i)", payload: .data(payload),
+                appBundleID: "com.test.app", contentHash: "large-\(i)", sizeBytes: payload.count
+            ))
+            files.append(try XCTUnwrap(row.storageRef))
+            if i == 0 { try await store.setPin(row.id, pinned: true) }
         }
+        let deletion = Task { try await store.deleteAllExceptPinned() }
+        await fulfillment(of: [started], timeout: 3)
+        proceed.signal()
+        try await deletion.value
 
-        let tick = expectation(description: "Main actor remains responsive")
-        Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 20_000_000)
-            tick.fulfill()
-        }
-
-        let deletion = Task {
-            try await storage.deleteAllExceptPinned()
-        }
-
-        await fulfillment(of: [tick], timeout: 1.0)
-        _ = try await deletion.value
-
-        XCTAssertLessThanOrEqual(counter.max, StorageService.maxConcurrentFileDeletions)
-
-        let remaining = try await storage.fetchRecent(limit: 10, offset: 0)
-        XCTAssertTrue(remaining.allSatisfy(\.isPinned))
-
-        await storage.close()
-        try? FileManager.default.removeItem(at: baseURL)
+        let remaining = try await store.fetchRecent(limit: 10, offset: 0)
+        XCTAssertEqual(remaining.compactMap(\.storageRef), [files[0]])
+        XCTAssertEqual(remaining.map(\.isPinned), [true])
+        XCTAssertEqual(files.filter { FileManager.default.fileExists(atPath: $0) }, [files[0]])
+        XCTAssertEqual(removals.totals.calls, files.count - 1)
+        XCTAssertLessThanOrEqual(removals.totals.peak, StorageService.maxConcurrentFileDeletions)
     }
+
     func testClearThumbnailCacheWaitsForDirectoryReset() async throws {
         let fileManager = FileManager.default
         let thumbnailDirectory = storage.thumbnailCacheDirectoryPath
@@ -604,65 +549,36 @@ final class StorageServiceTests: XCTestCase {
         XCTAssertEqual(count, 2)
     }
 
-    // MARK: - Pin Tests
-
-    func testPinAndUnpin() async throws {
-        let content = makeTestContent(text: "Pinnable item")
-        let item = try await storage.upsertItem(content)
-
-        XCTAssertFalse(item.isPinned)
-
-        // Pin
-        try await storage.setPin(item.id, pinned: true)
-        var retrieved = try await storage.findByID(item.id)
-        XCTAssertTrue(retrieved?.isPinned ?? false)
-
-        // Unpin
-        try await storage.setPin(item.id, pinned: false)
-        retrieved = try await storage.findByID(item.id)
-        XCTAssertFalse(retrieved?.isPinned ?? true)
-    }
-
-    func testPinnedItemsFirst() async throws {
-        // Insert 5 items
-        for i in 0..<5 {
-            let content = makeTestContent(text: "Item \(i)")
-            _ = try await storage.upsertItem(content)
-        }
-
-        // Pin the third item
-        let items = try await storage.fetchRecent(limit: 10, offset: 0)
-        try await storage.setPin(items[2].id, pinned: true)
-
-        // Fetch again - pinned should be first
-        let fetched = try await storage.fetchRecent(limit: 10, offset: 0)
-        XCTAssertTrue(fetched[0].isPinned)
-    }
-
-    // MARK: - Statistics Tests
-
-    func testItemCount() async throws {
+    func testCountsAndBytesTrackTheRowsRetainedByCleanup() async throws {
         let initialCount = try await storage.getItemCount()
-        XCTAssertEqual(initialCount, 0)
-
-        for i in 0..<10 {
-            let content = makeTestContent(text: "Item \(i)")
-            _ = try await storage.upsertItem(content)
-        }
-
-        let finalCount = try await storage.getItemCount()
-        XCTAssertEqual(finalCount, 10)
-    }
-
-    func testTotalSize() async throws {
         let initialSize = try await storage.getTotalSize()
+        XCTAssertEqual(initialCount, 0)
         XCTAssertEqual(initialSize, 0)
-
-        let content = makeTestContent(text: "12345") // 5 bytes
-        _ = try await storage.upsertItem(content)
-
+        let rows = try await insertTextHistory()
+        let count = try await storage.getItemCount()
         let size = try await storage.getTotalSize()
-        XCTAssertEqual(size, 5)
+        XCTAssertEqual(count, 10)
+        XCTAssertEqual(size, 60)
+
+        // Pin the oldest rows. Pinning the newest two would also pass if cleanup ignored pins.
+        for row in rows.suffix(2) { try await storage.setPin(row.id, pinned: true) }
+        var policy = StorageService.CleanupPolicy()
+        policy.maxItems = 5
+        try await storage.performCleanup(policy: policy)
+
+        let remaining = try await storage.fetchRecent(limit: 10, offset: 0)
+        XCTAssertEqual(Set(remaining.filter(\.isPinned).map(\.id)), Set(rows.suffix(2).map(\.id)))
+        // The normal count limit applies to unpinned history. Pinned items still count toward disk usage.
+        XCTAssertEqual(remaining.filter { !$0.isPinned }.map(\.id), rows.prefix(5).map(\.id))
+        let remainingCount = try await storage.getItemCount()
+        let remainingSize = try await storage.getTotalSize()
+        XCTAssertEqual(remainingCount, 7)
+        XCTAssertEqual(remainingSize, 42)
+
+        for row in rows.suffix(2) { try await storage.setPin(row.id, pinned: false) }
+        try await storage.performCleanup(policy: policy)
+        let afterUnpin = try await storage.fetchRecent(limit: 10, offset: 0)
+        XCTAssertEqual(afterUnpin.map(\.id), rows.prefix(5).map(\.id))
     }
 
     func testLargeByteCountsPersistAcrossDiskReopenAndMetadataUpdates() async throws {
@@ -1067,28 +983,6 @@ final class StorageServiceTests: XCTestCase {
         XCTAssertFalse(resolvedStale.contains(unrelatedHiddenFile.resolvingSymlinksInPath()))
     }
 
-    func testCleanupByCount() async throws {
-        var cleanupPolicy = StorageService.CleanupPolicy()
-        cleanupPolicy.maxItems = 5
-
-        // Insert 10 items
-        for i in 0..<10 {
-            let content = makeTestContent(text: "Item \(i)")
-            _ = try await storage.upsertItem(content)
-            try await Task.sleep(nanoseconds: 10_000_000) // 10ms for ordering
-        }
-
-        let countBeforeCleanup = try await storage.getItemCount()
-        XCTAssertEqual(countBeforeCleanup, 10)
-
-        // Cleanup
-        try await storage.performCleanup(policy: cleanupPolicy)
-
-        // Should have max 5 items
-        let countAfterCleanup = try await storage.getItemCount()
-        XCTAssertLessThanOrEqual(countAfterCleanup, 5)
-    }
-
     func testCleanupCommitSkipsCandidatePinnedAfterPlanning() async throws {
         var cleanupPolicy = StorageService.CleanupPolicy()
         let directory = try makeTemporaryDirectory(prefix: "cleanup-pin-revalidation")
@@ -1290,30 +1184,6 @@ final class StorageServiceTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: sharedRef))
         let persistedSurvivor = try await diskStorage.findByID(survivor.id)
         XCTAssertEqual(persistedSurvivor?.storageRef, sharedRef)
-    }
-
-    func testCleanupPreservesPinned() async throws {
-        var cleanupPolicy = StorageService.CleanupPolicy()
-        cleanupPolicy.maxItems = 3
-
-        // Insert 5 items
-        for i in 0..<5 {
-            let content = makeTestContent(text: "Item \(i)")
-            _ = try await storage.upsertItem(content)
-        }
-
-        // Pin 2 items
-        let items = try await storage.fetchRecent(limit: 10, offset: 0)
-        try await storage.setPin(items[0].id, pinned: true)
-        try await storage.setPin(items[1].id, pinned: true)
-
-        // Cleanup
-        try await storage.performCleanup(policy: cleanupPolicy)
-
-        // All pinned items should survive
-        let remaining = try await storage.fetchRecent(limit: 10, offset: 0)
-        let pinnedCount = remaining.filter { $0.isPinned }.count
-        XCTAssertEqual(pinnedCount, 2)
     }
 
     /// Images-only cleanup removes images to meet a size or count limit and never deletes text,
@@ -1952,14 +1822,27 @@ final class StorageServiceTests: XCTestCase {
 
     // MARK: - Helpers
 
-    private func makeTestContent(text: String, type: ClipboardItemType = .text) -> ClipboardMonitor.ClipboardContent {
+    private func insertTextHistory() async throws -> [ClipboardStoredItem] {
+        let start = Date().addingTimeInterval(-10)
+        var rows: [ClipboardStoredItem] = []
+        for index in 0..<10 {
+            let content = makeTestContent(text: "item \(index)", capturedAt: start.addingTimeInterval(Double(index)))
+            rows.append(try await storage.upsertItem(content))
+        }
+        return rows.reversed()
+    }
+
+    private func makeTestContent(
+        text: String, type: ClipboardItemType = .text, capturedAt: Date? = nil
+    ) -> ClipboardMonitor.ClipboardContent {
         ClipboardMonitor.ClipboardContent(
             type: type,
             plainText: text,
             payload: .none,
             appBundleID: "com.test.app",
             contentHash: computeHash(text),
-            sizeBytes: text.utf8.count
+            sizeBytes: text.utf8.count,
+            capturedAt: capturedAt
         )
     }
 
