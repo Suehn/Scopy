@@ -20,9 +20,9 @@ This page is the human-facing index for current release state. Automation should
 ## Current Release
 
 <!-- release-current:start -->
-- Version: `v0.87.0`
+- Version: `v0.87.1`
 - Date: `2026-12-13`
-- Release note: [v0.87.0](./history/v0.87.0.md)
+- Release note: [v0.87.1](./history/v0.87.1.md)
 - Changelog: [CHANGELOG.md](./CHANGELOG.md)
 - Profile doc: [v0.87.0 profile](../perf/release-profiles/v0.87.0-profile.md)
 <!-- release-current:end -->
@@ -30,6 +30,7 @@ This page is the human-facing index for current release state. Automation should
 ## Recent Releases
 
 <!-- release-recent:start -->
+- `2026-12-13` [v0.87.1](./history/v0.87.1.md) - Ship a universal Intel and Apple silicon build of the history, search and capture improvements
 - `2026-12-13` [v0.87.0](./history/v0.87.0.md) - Keep deep scrolling smooth and reduce the wait for copied text, history and search results
 - `2026-10-28` [v0.86.0](./history/v0.86.0.md) - Synchronize history snapshots, preserve recopied items, and share frozen preview and export documents
 - `2026-10-25` [v0.85.0](./history/v0.85.0.md) - Clarify capture, history and preview ownership, streamline search and rendering, and adopt Swift 6 while keeping macOS 14 support
@@ -42,7 +43,6 @@ This page is the human-facing index for current release state. Automation should
 - `2026-09-11` [v0.80.7](./history/v0.80.7.md) - Restore preview typography and remove the reserved toolbar row
 - `2026-09-11` [v0.80.6](./history/v0.80.6.md) - Keep multiple resizable previews with quiet unified controls and responsive reading layout
 - `2026-09-11` [v0.80.5](./history/v0.80.5.md) - Discover and cache website icons across Markdown links, citations and source cards
-- `2026-09-05` [v0.80.3](./history/v0.80.3.md) - Preserve Chinese tables and emphasis when capturing ChatGPT copies
 <!-- release-recent:end -->
 
 ## Full History

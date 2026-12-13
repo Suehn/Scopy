@@ -1,6 +1,6 @@
-version: v0.87.0
+version: v0.87.1
 date: 2026-12-13
-release_doc: doc/releases/history/v0.87.0.md
+release_doc: doc/releases/history/v0.87.1.md
 release_index: doc/releases/README.md
 changelog_file: doc/releases/CHANGELOG.md
 profile_doc: doc/perf/release-profiles/v0.87.0-profile.md
@@ -8,8 +8,8 @@ runbook_doc: doc/current/release-runbook.md
 spec_doc: doc/current/product-spec.md
 development_doc: doc/current/development-guide.md
 architecture_doc: doc/current/architecture.md
-last_verified_at: 2026-12-13T18:50:40+08:00
-summary: Keep deep scrolling smooth and reduce the wait for copied text, history and search results
+last_verified_at: 2026-12-13T19:14:02+08:00
+summary: Ship a universal Intel and Apple silicon build of the history, search and capture improvements
 verification:
   release_status: candidate
   build: pass_local_debug_and_release

@@ -89,7 +89,8 @@ echo -e "${GREEN}✓ 项目生成完成${NC}"
 echo -e "${BLUE}[3/6]${NC} 构建 Release 版本..."
 mkdir -p "$XCODE_DERIVED_DATA"
 if ! xcodebuild -project Scopy.xcodeproj -scheme Scopy -configuration Release \
-    -derivedDataPath "$XCODE_DERIVED_DATA" build ${VERSION_ARGS} > "$BUILD_LOG" 2>&1; then
+    -destination 'generic/platform=macOS' -derivedDataPath "$XCODE_DERIVED_DATA" \
+    build ARCHS="arm64 x86_64" ONLY_ACTIVE_ARCH=NO ${VERSION_ARGS} > "$BUILD_LOG" 2>&1; then
     echo -e "${RED}✗ 构建失败${NC}"
     echo "    Log: $BUILD_LOG"
     echo "    Last 80 lines:"
@@ -134,6 +135,12 @@ mkdir -p "$DMG_DIR"
 # Preserve the versioned Sparkle framework links. BSD cp -r expands them,
 # which makes the copied framework fail macOS bundle signature verification.
 /usr/bin/ditto "${BUILD_DIR}/${APP_NAME}.app" "${DMG_DIR}/${APP_NAME}.app"
+# Verify the executable being shipped, independently of the runner architecture.
+STAGED_EXECUTABLE="${DMG_DIR}/${APP_NAME}.app/Contents/MacOS/${APP_NAME}"
+if ! /usr/bin/lipo "$STAGED_EXECUTABLE" -verify_arch arm64 x86_64; then
+    echo "Release requires both arm64 and x86_64. Found: $(/usr/bin/lipo -archs "$STAGED_EXECUTABLE")" >&2
+    exit 1
+fi
 /usr/bin/codesign --verify --deep --strict "${DMG_DIR}/${APP_NAME}.app"
 
 # 创建 DMG
