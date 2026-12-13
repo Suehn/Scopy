@@ -27,6 +27,7 @@ final class ClipboardServiceContentFilteringIntegrationTests: XCTestCase {
 
         service = nil
         tempDirectory = nil
+        pasteboard?.releaseGlobally()
         pasteboard = nil
         settingsStore = nil
     }

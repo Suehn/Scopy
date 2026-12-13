@@ -39,6 +39,24 @@ final class ScopyWorkflowTests: XCTestCase {
         }
     }
 
+    func testFailedStartCanRecoverAndCaptureOnTheSameService() async throws {
+        let stack = try await RealStack.service(start: false)
+        addTeardownBlock { await stack.tearDown() }
+        // A directory where SQLite needs a file blocks the first attempt.
+        try FileManager.default.createDirectory(atPath: stack.databasePath, withIntermediateDirectories: false)
+        do {
+            try await stack.start()
+            XCTFail("SQLite cannot use a directory as its database")
+        } catch {
+            try FileManager.default.removeItem(atPath: stack.databasePath)
+        }
+
+        try await stack.start()
+        let item = try await stack.capture("after recovery")
+        let history = try await stack.client.fetchRecent(limit: 2, offset: 0)
+        XCTAssertEqual(history.map(\.id), [item.id])
+    }
+
     func testCaptureNotePinUndoAndRestartUseTheSameHistory() async throws {
         let stack = try await RealStack.service(pollingInterval: nil)
         addTeardownBlock { await stack.tearDown() }

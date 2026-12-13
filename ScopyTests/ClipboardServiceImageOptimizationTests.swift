@@ -25,6 +25,7 @@ final class ClipboardServiceImageOptimizationTests: XCTestCase {
 
     private var service: ClipboardBackend?
     private var tempDirectory: URL?
+    private var pasteboard: NSPasteboard?
 
     override func tearDown() async throws {
         if let service {
@@ -34,6 +35,8 @@ final class ClipboardServiceImageOptimizationTests: XCTestCase {
             try? FileManager.default.removeItem(at: tempDirectory)
         }
 
+        pasteboard?.releaseGlobally()
+        pasteboard = nil
         service = nil
         tempDirectory = nil
     }
@@ -804,10 +807,12 @@ final class ClipboardServiceImageOptimizationTests: XCTestCase {
         )
         await seedStorage.close()
 
+        let board = NSPasteboard.withUniqueName()
+        pasteboard = board
         let clipboardService = ClipboardBackend(
             databasePath: databasePath,
             settingsStore: settingsStore,
-            monitorPasteboardName: NSPasteboard.withUniqueName().name.rawValue,
+            monitorPasteboardName: board.name.rawValue,
             monitorPollingInterval: 60,
             imageOptimizationInterlock: imageOptimizationInterlock
         )

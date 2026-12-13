@@ -7,32 +7,6 @@ import XCTest
 /// ClipboardBackend start, stop, publication and cleanup lifetimes on real storage.
 @MainActor
 final class ClipboardBackendLifecycleTests: XCTestCase {
-    func testStartFailureDoesNotPoisonServiceAndIsRetryable() async throws {
-        let invalidDBURL = FileManager.default.temporaryDirectory
-            .appendingPathComponent("scopy-start-invalid-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: invalidDBURL, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: invalidDBURL) }
-
-        let store = SettingsStore(suiteName: invalidDBURL.appendingPathComponent("settings").path)
-        let pasteboard = NSPasteboard.withUniqueName()
-        let service = ClipboardBackend(
-            databasePath: invalidDBURL.path,
-            settingsStore: store,
-            monitorPasteboardName: pasteboard.name.rawValue,
-            monitorPollingInterval: 0.1
-        )
-
-        do {
-            try await service.start()
-            XCTFail("Expected start() to throw for invalid database path")
-        } catch { }
-
-        do {
-            try await service.start()
-            XCTFail("Expected start() to throw again (retryable) for invalid database path")
-        } catch { }
-    }
-
     func testShutdownJoinsDurableWriteAndNextBackendReplaysItExactlyOnce() async throws {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("scopy-ingest-shutdown-\(UUID().uuidString)", isDirectory: true)
@@ -40,6 +14,7 @@ final class ClipboardBackendLifecycleTests: XCTestCase {
         try FileManager.default.createDirectory(at: spool, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
         let pasteboard = NSPasteboard.withUniqueName()
+        defer { pasteboard.releaseGlobally() }
         let monitor = ClipboardMonitor(pasteboard: pasteboard, pollingInterval: 60, ingestSpoolDirectory: spool)
         let gate = TestGate()
         monitor.beforeDurablePersistenceForTesting = { await gate.pauseFirst() }
@@ -372,9 +347,7 @@ final class ClipboardBackendLifecycleTests: XCTestCase {
             try? FileManager.default.removeItem(at: directory)
         }
         try await backend.start()
-        let fixtureURL = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
-            .deletingLastPathComponent().appendingPathComponent("Scopy/Assets.xcassets/AppIcon.appiconset/icon_16x16.png")
-        let data = try Data(contentsOf: fixtureURL)
+        let data = try TestFixture.data("history-replay-real-screenshot-paletted.png")
         XCTAssertLessThan(data.count, ScopyThresholds.ingestSpoolBytes)
         pasteboard.clearContents()
         XCTAssertTrue(pasteboard.setData(data, forType: .png))
@@ -447,18 +420,20 @@ final class ClipboardBackendLifecycleTests: XCTestCase {
         let databasePath = directory.appendingPathComponent("clipboard.db").path
         let seedStorage = StorageService(databasePath: databasePath)
         try await seedStorage.open()
-        let oldest = try await seedStorage.upsertItem(makeTextContent("oldest"))
-        try await Task.sleep(nanoseconds: 10_000_000)
-        _ = try await seedStorage.upsertItem(makeTextContent("newest"))
+        let now = Date()
+        let oldest = try await seedStorage.upsertItem(makeTextContent("oldest", at: now.addingTimeInterval(-60)))
+        _ = try await seedStorage.upsertItem(makeTextContent("newest", at: now))
         await seedStorage.close()
 
         let settingsStore = SettingsStore(suiteName: directory.appendingPathComponent("settings").path)
         await settingsStore.save(.default)
 
+        let pasteboard = NSPasteboard.withUniqueName()
+        defer { pasteboard.releaseGlobally() }
         let service = ClipboardBackend(
             databasePath: databasePath,
             settingsStore: settingsStore,
-            monitorPasteboardName: NSPasteboard.withUniqueName().name.rawValue,
+            monitorPasteboardName: pasteboard.name.rawValue,
             monitorPollingInterval: 60
         )
         try await service.start()
@@ -546,14 +521,15 @@ final class ClipboardBackendLifecycleTests: XCTestCase {
         XCTAssertEqual(remainingCount, 1)
     }
 
-    private func makeTextContent(_ text: String) -> ClipboardMonitor.ClipboardContent {
+    private func makeTextContent(_ text: String, at date: Date) -> ClipboardMonitor.ClipboardContent {
         ClipboardMonitor.ClipboardContent(
             type: .text,
             plainText: text,
             payload: .none,
             appBundleID: "com.scopy.tests",
             contentHash: "cleanup-\(text)-\(UUID().uuidString)",
-            sizeBytes: text.utf8.count
+            sizeBytes: text.utf8.count,
+            capturedAt: date
         )
     }
 }
