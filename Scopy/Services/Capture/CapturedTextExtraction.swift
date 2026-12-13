@@ -398,7 +398,16 @@ enum CapturedTextExtraction {
     /// separators, replaces NBSP, removes BOM, and trims surrounding whitespace. Replayed text
     /// therefore loses its surrounding whitespace (architecture-review-2026-09 §3.2).
     private static func normalizeText(_ text: String) -> String {
-        text
+        // Plain LF text only needs trimming. Inspect scalars rather than Characters so a
+        // CRLF grapheme or a separator next to a combining mark cannot escape replacement.
+        let needsReplacement = text.unicodeScalars.contains { scalar in
+            switch scalar.value {
+            case 0x0D, 0x85, 0xA0, 0x2028, 0x2029, 0xFEFF: true
+            default: false
+            }
+        }
+        guard needsReplacement else { return text.trimmingCharacters(in: .whitespacesAndNewlines) }
+        return text
             // Unicode line separators become '\n'.
             .replacingOccurrences(of: "\u{2028}", with: "\n") // LINE SEPARATOR
             .replacingOccurrences(of: "\u{2029}", with: "\n") // PARAGRAPH SEPARATOR

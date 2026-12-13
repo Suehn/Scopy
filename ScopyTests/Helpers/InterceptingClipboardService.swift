@@ -131,6 +131,10 @@ final class InterceptingClipboardService: ClipboardServiceProtocol {
         try await intercept(onFetchHistoryItems, itemIDs) { try await self.base.fetchHistoryItems(itemIDs: itemIDs) }
     }
 
+    func prepareSearchSession() async {
+        await base.prepareSearchSession()
+    }
+
     func search(query: SearchRequest) async throws -> SearchResultPage {
         searchRequests.append(query)
         return try await intercept(onSearch, query) { try await self.base.search(query: query) }

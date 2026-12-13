@@ -333,6 +333,7 @@ final class HistoryViewModel {
 
     func stop() {
         requests.cancel()
+        rowLiveState.replaceEvidence([:])
         captureReadBlocked = false
         cancelTask(&storageDetailsTask)
         cancelTask(&recentAppsRefreshTask)
@@ -453,9 +454,7 @@ final class HistoryViewModel {
                 $0.updateTotalCount(completeFilteredCount - removedCount, mutationSeq: mutationSeq)
             }
         }
-        var contexts = searchMatchContexts
-        for id in projected { contexts.removeValue(forKey: id) }
-        if contexts.count != searchMatchContexts.count { rowLiveState.replaceEvidence(contexts) }
+        rowLiveState.removeEvidence(for: projected)
         reconcileSelectionAfterProjectionReplacement()
         if hasActiveFilters { refreshSearchAfterHistoryChange() }
         return true
@@ -686,9 +685,20 @@ final class HistoryViewModel {
     static let loadMorePrefetchRows = 40
 
     func rowDidAppear(itemID: UUID) {
+        // Merely mounting the first panel can show 10+ of the first 50 rows. Keep the
+        // runway for live scrolling and keyboard navigation, and the footer as a fallback.
+        guard isScrolling else { return }
+        prefetchIfNearEnd(itemID: itemID)
+    }
+
+    private func prefetchIfNearEnd(itemID: UUID) {
         guard canLoadMore, !isLoading, !requests.hasPendingPage else { return }
         guard let index = indexOfItem(withID: itemID), index >= loadedCount - Self.loadMorePrefetchRows else { return }
-        Task { await loadMore() }
+        let version = requests.version
+        Task {
+            guard requests.isCurrent(version) else { return }
+            await loadMore()
+        }
     }
 
     /// Search can replace a staged ranking. Keep intermediate results usable and
@@ -714,7 +724,8 @@ final class HistoryViewModel {
                             typeFilters: typeFilters,
                             forceFullFuzzy: true,
                             limit: expectedLimit,
-                            offset: 0
+                            offset: 0,
+                            deferLargeMatchContexts: true
                         )
                         ScrollPerformanceProfile.shared.incrementCounter(
                             name: "list.pagination_request"
@@ -740,7 +751,8 @@ final class HistoryViewModel {
                         // mixes two result orders and forces a large replacement on the next page.
                         forceFullFuzzy: searchMode == .fuzzy || searchMode == .fuzzyPlus,
                         limit: Self.loadMorePageSize,
-                        offset: loadedCount
+                        offset: loadedCount,
+                        deferLargeMatchContexts: true
                     )
                     ScrollPerformanceProfile.shared.incrementCounter(
                         name: "list.pagination_request"
@@ -833,7 +845,8 @@ final class HistoryViewModel {
             typeFilter: typeFilter,
             typeFilters: typeFilters,
             limit: Self.initialPageSize,
-            offset: 0
+            offset: 0,
+            deferLargeMatchContexts: true
         )
         requests.replace { [self] currentVersion in
             let query = request.query.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -877,7 +890,8 @@ final class HistoryViewModel {
                             typeFilters: request.typeFilters,
                             forceFullFuzzy: true,
                             limit: Self.initialPageSize,
-                            offset: 0
+                            offset: 0,
+                            deferLargeMatchContexts: true
                         )
 
                         do {
@@ -938,7 +952,8 @@ final class HistoryViewModel {
             // The loaded rows past the first page carry the calibrated ranking.
             forceFullFuzzy: searchMode == .fuzzy || searchMode == .fuzzyPlus,
             limit: loadedCount,
-            offset: 0
+            offset: 0,
+            deferLargeMatchContexts: true
         )
         let debounceNs = effectiveSearchDebounceNs(for: searchQuery.trimmingCharacters(in: .whitespacesAndNewlines))
         requests.refresh { [self] currentVersion in
@@ -1230,6 +1245,7 @@ final class HistoryViewModel {
         } else {
             self.selectedID = rows.first?.id
         }
+        if let selectedID { prefetchIfNearEnd(itemID: selectedID) }
     }
 
     func highlightPrevious() {
@@ -1244,6 +1260,7 @@ final class HistoryViewModel {
         } else {
             self.selectedID = rows.last?.id
         }
+        if let selectedID { prefetchIfNearEnd(itemID: selectedID) }
     }
 
     func deleteSelectedItem() async {
@@ -1398,7 +1415,10 @@ final class HistoryViewModel {
                 return nil
             }
             let sameSearchContent = current.plainText == hit.item.plainText && current.note == hit.item.note
-            return SearchResultHit(item: current, matchContext: sameSearchContent ? hit.matchContext : nil)
+            return SearchResultHit(
+                item: current, matchContext: sameSearchContent ? hit.matchContext : nil,
+                deferredMatch: sameSearchContent ? hit.deferredMatch : nil
+            )
         }
     }
 
@@ -1431,16 +1451,20 @@ final class HistoryViewModel {
                 hit.matchContext.map { (hit.item.id, $0) }
             }
         )
+        let deferred = Dictionary(uniqueKeysWithValues: hits.compactMap { hit in
+            hit.deferredMatch.map { (hit.item.id, $0) }
+        })
         // A refine pass that reproduces the prefilter page must not rebuild the List.
-        if skippingIdenticalRefine,
-           resultItems == listState.items,
-           contexts == searchMatchContexts {
+        if skippingIdenticalRefine, resultItems == listState.items {
+            // A staged excerpt may already have arrived, or the full ranking can use
+            // a different witness. Neither changes the row order or its scroll anchor.
+            rowLiveState.replaceEvidence(contexts, deferred: deferred)
             mutateProjection { $0.updatePagination(total: result.total, hasMore: result.hasMore, mutationSeq: result.mutationSeq) }
             recordSearchVersions(resultItems, snapshotVersion: result.mutationSeq)
             return
         }
         // Evidence first: rows created for the new page read theirs when they are built.
-        rowLiveState.replaceEvidence(contexts)
+        rowLiveState.replaceEvidence(contexts, deferred: deferred)
         mutateProjection {
             $0.replacePage(items: resultItems, total: result.total, hasMore: result.hasMore, mutationSeq: result.mutationSeq)
         }
@@ -1521,11 +1545,7 @@ final class HistoryViewModel {
 
     @discardableResult
     private func removeItem(withID id: UUID, mutationSeq: Int64? = nil) -> Bool {
-        if searchMatchContexts[id] != nil {
-            var contexts = searchMatchContexts
-            contexts.removeValue(forKey: id)
-            rowLiveState.replaceEvidence(contexts)
-        }
+        rowLiveState.removeEvidence(for: id)
         if selectedID == id {
             selectedID = nil
             lastSelectionSource = .programmatic

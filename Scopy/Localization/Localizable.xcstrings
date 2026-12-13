@@ -458,12 +458,12 @@
     "64": {
       "shouldTranslate": false
     },
-    "A shorter interval captures changes sooner but uses more power.": {
+    "At 500 ms or less, Scopy checks every 100 ms while you type, click, or copy. Longer intervals stay fixed to save power.": {
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "采样间隔越小，捕获越及时，但更耗电。"
+            "value": "间隔设为 500 毫秒或更短时，打字、点击或连续复制期间每 100 毫秒检查一次。设为更长间隔时，按固定频率检查以节省电量。"
           }
         }
       }

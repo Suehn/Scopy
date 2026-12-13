@@ -1647,14 +1647,15 @@ final class SearchEngineTests: XCTestCase {
             let search = SearchEngineImpl(dbPath: dbPath)
             try await search.open()
             do {
+                await search.prepareSearchSession()
+                let onOpen = await search.debugFullIndexBuildGeneration()
+                XCTAssertGreaterThan(onOpen, 0)
+                await search.prepareSearchSession()
                 _ = try await search.search(
                     request: SearchRequest(query: "warm", mode: .fuzzy, limit: 50, offset: 0)
                 )
                 let generationAfterFirstQuery = await search.debugFullIndexBuildGeneration()
-                XCTAssertGreaterThan(
-                    generationAfterFirstQuery, 0,
-                    "First interactive fuzzy query must start the warm-up build"
-                )
+                XCTAssertEqual(generationAfterFirstQuery, onOpen, "Panel reopens and typing share one warmup")
 
                 _ = try await search.search(
                     request: SearchRequest(query: "warmi", mode: .fuzzy, limit: 50, offset: 0)

@@ -30,6 +30,9 @@ public protocol ClipboardServiceProtocol: AnyObject {
     /// Searches the clipboard history.
     func search(query: SearchRequest) async throws -> SearchResultPage
 
+    /// Begins a shared, cancellable fuzzy-index warmup without waiting for it to finish.
+    func prepareSearchSession() async
+
     /// Pins or unpins an item.
     func pin(itemID: UUID) async throws
     func unpin(itemID: UUID) async throws

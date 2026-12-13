@@ -521,6 +521,70 @@ final class HistoryViewModelRegressionTests: XCTestCase {
         XCTAssertEqual(viewModel.totalCount, 399)
     }
 
+    func testFirstPageMountDoesNotPrefetchUntilScrollingOrKeyboardNavigation() async throws {
+        let stack = try await makeStack { _ = try await $0.insertItems(120) }
+        let model = makeViewModel(stack)
+        try await search(model, stack, "item")
+        XCTAssertEqual(model.loadedCount, HistoryViewModel.initialPageSize)
+        let trigger = model.items[HistoryViewModel.initialPageSize - HistoryViewModel.loadMorePrefetchRows]
+        model.rowDidAppear(itemID: trigger.id)
+        for _ in 0..<10 { await Task.yield() }
+        XCTAssertEqual(stack.client.searchRequests.map(\.offset), [0])
+        model.scrollDidStart()
+        model.rowDidAppear(itemID: trigger.id)
+        model.scrollDidEnd()
+        await waitUntil(timeout: 3) { !model.isLoading && model.loadedCount == 120 }
+        XCTAssertEqual(stack.client.searchRequests.map(\.offset), [0, HistoryViewModel.initialPageSize])
+        try await search(model, stack, "item")
+        model.selectedID = model.items[9].id
+        model.highlightNext()
+        await waitUntil(timeout: 3) { !model.isLoading && model.loadedCount == 120 }
+        XCTAssertEqual(stack.client.searchRequests.last?.offset, HistoryViewModel.initialPageSize)
+        XCTAssertEqual(model.selectedID, trigger.id)
+    }
+
+    func testVisibleLongSearchMatchesUseOriginalTextAndNeverPublishSupersededEvidence() async throws {
+        let stack = try await makeStack { stack in
+            _ = try await stack.insert(String(repeating: "中文 👨‍👩‍👦 e\u{301} ", count: 2000) + "alpha", note: "beta")
+            _ = try await stack.insert("short alpha")
+        }
+        let model = makeViewModel(stack)
+        let reference = try await stack.client.base.search(query: SearchRequest(query: "alpha", mode: .exact))
+        let long = try XCTUnwrap(reference.hits.first { $0.item.note == "beta" })
+        let expected = try XCTUnwrap(long.matchContext)
+        let id = long.item.id
+        try await search(model, stack, "alpha")
+        XCTAssertEqual(model.items.map(\.id), reference.hits.map(\.item.id))
+        XCTAssertEqual(model.searchMatchContexts.count, 1)
+        XCTAssertNil(model.searchMatchContext(for: id))
+        var delivered: [SearchMatchContext] = []
+        let row = HistoryRowLiveStateFanout.RegistrationToken(itemID: id)
+        model.rowLiveState.register(row) { state in
+            if let context = state.evidence { delivered.append(context) }
+        }
+        model.rowLiveState.unregister(row)
+        model.rowLiveState.register(row) { state in
+            if let context = state.evidence { delivered.append(context) }
+        }
+        await waitUntil(timeout: 3) { delivered.count == 1 }
+        XCTAssertEqual(delivered, [expected])
+        try await search(model, stack, "beta")
+        let note = try await stack.client.base.search(query: SearchRequest(query: "beta", mode: .exact))
+        let expectedNote = try XCTUnwrap(note.hits.first?.matchContext)
+        await waitUntil(timeout: 3) { delivered.last == expectedNote }
+        XCTAssertEqual(delivered, [expected, expectedNote])
+        XCTAssertEqual(model.searchMatchContext(for: id), expectedNote)
+        model.rowLiveState.unregister(row)
+        try await search(model, stack, "alpha")
+        model.rowLiveState.register(row) { state in
+            if let context = state.evidence { delivered.append(context) }
+        }
+        model.rowLiveState.removeEvidence(for: id)
+        for _ in 0..<10 { await Task.yield() }
+        XCTAssertNil(model.searchMatchContext(for: id))
+        XCTAssertEqual(delivered, [expected, expectedNote])
+    }
+
     func testConcurrentLoadMoreCallsShareTheInFlightRequest() async throws {
         let stack = try await makeStack { _ = try await $0.insertItems(700) }
         let viewModel = makeViewModel(stack)
@@ -1523,7 +1587,8 @@ final class HistoryViewModelRegressionTests: XCTestCase {
     func testIdenticalRefinedPrefixUpdatesTotalsWithoutRebuildingRows() async throws {
         let stack = try await makeStack {
             _ = try await self.insertHeavyFiller($0)
-            _ = try await $0.insertItems(50, prefix: "needle")
+            _ = try await $0.insertItems(49, prefix: "needle")
+            _ = try await $0.insert("needle " + String(repeating: "long ", count: 2500))
         }
         let refine = Gate()
         stack.client.onSearch = { request, proceed in
@@ -1538,6 +1603,14 @@ final class HistoryViewModelRegressionTests: XCTestCase {
         await waitUntil(timeout: 5) { refine.entered == 1 && !viewModel.isLoading }
         XCTAssertEqual(viewModel.searchCoverage, .stagedRefine)
         XCTAssertEqual(viewModel.items.count, 50)
+        // Resolve the long, visible row before the full ranking arrives. Its evidence
+        // may change on refine, but the unchanged projection must keep its identity.
+        let long = try XCTUnwrap(viewModel.items.first { $0.plainText.hasPrefix("needle long") })
+        let token = HistoryRowLiveStateFanout.RegistrationToken(itemID: long.id)
+        viewModel.rowLiveState.register(token) { _ in }
+        defer { viewModel.rowLiveState.unregister(token) }
+        await waitUntil(timeout: 2) { viewModel.searchMatchContext(for: long.id) != nil }
+        XCTAssertNotNil(viewModel.searchMatchContext(for: long.id))
         let revision = viewModel.projectionGeneration
         let refined = expectation(description: "Refine completes")
         withObservationTracking {

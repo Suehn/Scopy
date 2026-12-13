@@ -138,6 +138,16 @@ public actor SearchEngineImpl {
         try openIfNeeded()
     }
 
+    /// A visible fuzzy-search panel can start loading the shared index before the first
+    /// keystroke. Reopens join existing work. The ordinary memory and idle limits still apply.
+    func prepareSearchSession() {
+        guard closeTask == nil, readStore.isOpen else { return }
+        lastSearchUptime = ProcessInfo.processInfo.systemUptime
+        startShortQueryIndexBuildIfNeeded()
+        startFullIndexBuildIfNeeded(trigger: .interactive)
+        armIdleTrim()
+    }
+
     /// Explicitly prepares the complete one- and two-character search index for callers that
     /// require steady-state readiness before issuing latency-sensitive work.
     public func prepareShortQueryIndex() async throws {
@@ -471,8 +481,12 @@ public actor SearchEngineImpl {
         }
 
         let elapsedMs = (CFAbsoluteTimeGetCurrent() - startTime) * 1000
+        let deferredCount = request.deferLargeMatchContexts ? result.items.count(where: {
+            request.defersContext(plainText: $0.plainText, note: $0.note)
+        }) : 0
+        perfContext?.addCounter("match_evidence_deferred_items", value: deferredCount)
         let missingEvidenceCount = request.hasSemanticQuery
-            ? max(0, result.items.count - result.matchContexts.count)
+            ? max(0, result.items.count - result.matchContexts.count - deferredCount)
             : 0
         perfContext?.addPhase("search_total", ms: elapsedMs)
         perfContext?.addCounter("returned_items", value: result.items.count)

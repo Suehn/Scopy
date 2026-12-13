@@ -13,6 +13,13 @@ public struct SearchRequest: Sendable {
     public let forceFullFuzzy: Bool
     public let limit: Int
     public let offset: Int
+    /// The history panel can resolve expensive excerpts as their rows become visible.
+    /// Other clients receive all evidence as part of the search.
+    public let deferLargeMatchContexts: Bool
+
+    func defersContext(plainText: String, note: String?) -> Bool {
+        deferLargeMatchContexts && hasSemanticQuery && plainText.utf8.count + (note?.utf8.count ?? 0) > 8192
+    }
 
     public var hasSemanticQuery: Bool {
         switch mode {
@@ -32,7 +39,8 @@ public struct SearchRequest: Sendable {
         typeFilters: Set<ClipboardItemType>? = nil,
         forceFullFuzzy: Bool = false,
         limit: Int = 50,
-        offset: Int = 0
+        offset: Int = 0,
+        deferLargeMatchContexts: Bool = false
     ) {
         self.query = query
         self.mode = mode
@@ -43,5 +51,6 @@ public struct SearchRequest: Sendable {
         self.forceFullFuzzy = forceFullFuzzy
         self.limit = limit
         self.offset = offset
+        self.deferLargeMatchContexts = deferLargeMatchContexts
     }
 }

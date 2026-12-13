@@ -307,6 +307,7 @@ actor ClipboardBackend {
         let loadedSettings = await settingsStore.load()
 
         let pasteboardName = monitorPasteboardName
+        let adaptivePolling = monitorPollingInterval == nil
         let pollingInterval = monitorPollingInterval ?? (TimeInterval(loadedSettings.clipboardPollingIntervalMs) / 1000.0)
         let storage = StorageService(databasePath: databasePath, storageRootURL: storageRoot)
         let ingestSpoolDirectory = URL(
@@ -340,7 +341,8 @@ actor ClipboardBackend {
                 pollingInterval: pollingInterval,
                 ingestSpoolDirectory: ingestSpoolDirectory,
                 legacyIngestSpoolDirectory: legacyIngestSpoolDirectory,
-                spoolAlreadyPrepared: true
+                spoolAlreadyPrepared: true,
+                adaptivePolling: adaptivePolling
             )
             monitor.onCaptureReadBlockedChanged = { [weak self] blocked, revision in
                 Task { [weak self] in
@@ -398,7 +400,11 @@ actor ClipboardBackend {
 
             await startBackgroundMediaQueuesIfNeeded()
             scheduleThumbnailCacheIndexBuildIfNeeded(thumbnailCacheRoot: storage.thumbnailCacheDirectoryPath)
-            orphanCleanupTask = Task { [storage] in
+            // Enumeration scans all storage references on the same repository as the
+            // first history page. Keep recovery off that path and cancel it on shutdown.
+            orphanCleanupTask = Task(priority: .background) { [storage] in
+                do { try await Task.sleep(for: .seconds(2)) } catch { return }
+                guard !Task.isCancelled else { return }
                 try? await storage.cleanupOrphanedFiles()
             }
 
@@ -583,6 +589,10 @@ actor ClipboardBackend {
         )
     }
 
+    func prepareSearchSession() async {
+        await search?.prepareSearchSession()
+    }
+
     func search(query: SearchRequest) async throws -> SearchResultPage {
         let storage = try beginStorageRequest()
         defer { endStorageRequest() }
@@ -596,7 +606,12 @@ actor ClipboardBackend {
             try Task.checkCancellation()
             let matchContext = result.matchContexts[item.id]
             let dto = await toDTO(item, storage: storage)
-            hits.append(SearchResultHit(item: dto, matchContext: matchContext))
+            let deferred = query.defersContext(plainText: item.plainText, note: item.note)
+                ? DeferredSearchMatch(
+                    plainText: item.plainText, note: item.note, query: query.query,
+                    mode: query.mode, coverage: result.coverage
+                ) : nil
+            hits.append(SearchResultHit(item: dto, matchContext: matchContext, deferredMatch: deferred))
         }
 
         return SearchResultPage(

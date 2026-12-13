@@ -58,14 +58,27 @@ public struct SearchMatchContext: Sendable, Equatable, Hashable {
     }
 }
 
-/// A result item and the backend-generated evidence that made it a candidate.
+/// Immutable input from the exact snapshot and query that supplied a large result.
+/// Retains the existing strings by value until this row needs a fragment.
+public struct DeferredSearchMatch: Sendable, Hashable {
+    let plainText: String
+    let note: String?
+    let query: String
+    let mode: SearchMode
+    let coverage: SearchCoverage
+}
+
+/// A result item and its ready or deferred match evidence.
 public struct SearchResultHit: Sendable, Equatable, Hashable {
     public let item: ClipboardItemDTO
     public let matchContext: SearchMatchContext?
 
-    public init(item: ClipboardItemDTO, matchContext: SearchMatchContext?) {
+    public let deferredMatch: DeferredSearchMatch?
+
+    public init(item: ClipboardItemDTO, matchContext: SearchMatchContext?, deferredMatch: DeferredSearchMatch? = nil) {
         self.item = item
         self.matchContext = matchContext
+        self.deferredMatch = deferredMatch
     }
 }
 

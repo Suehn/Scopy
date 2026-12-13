@@ -149,6 +149,12 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         ) {
             rootView
         }
+        panel.onOpen = { [weak self] in
+            guard let self else { return }
+            let mode = self.appState.historyViewModel.searchMode
+            guard mode == .fuzzy || mode == .fuzzyPlus else { return }
+            Task { [service = self.appState.service] in await service.prepareSearchSession() }
+        }
         panel.onClose = { [weak self] in
             // Hover bitmaps are only useful while the panel is open; pinned windows keep their own.
             HoverPreviewImageCache.shared.removeAll()

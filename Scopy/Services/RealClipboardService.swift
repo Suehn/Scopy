@@ -52,6 +52,10 @@ final class RealClipboardService: ClipboardServiceProtocol {
         try await backend.fetchHistoryItems(itemIDs: itemIDs)
     }
 
+    func prepareSearchSession() async {
+        await backend.prepareSearchSession()
+    }
+
     func search(query: SearchRequest) async throws -> SearchResultPage {
         try await backend.search(query: query)
     }

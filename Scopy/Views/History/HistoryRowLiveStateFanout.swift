@@ -13,6 +13,14 @@ struct HistoryRowLiveState: Equatable {
     var quickSlot: Int?
 }
 
+/// Serial execution bounds the cost of scrolling through many large results. The caller's
+/// cancellation reaches the matcher, including work waiting for this actor.
+private actor VisibleSearchMatcher {
+    func resolve(_ match: DeferredSearchMatch) -> SearchMatchContext? {
+        try? match.resolve()
+    }
+}
+
 /// Delivers selection, search evidence and the presented hover popover to the visible rows they
 /// concern.
 ///
@@ -42,6 +50,13 @@ final class HistoryRowLiveStateFanout {
     private(set) var evidence: [UUID: SearchMatchContext] = [:]
     private var quickSlots: [UUID: Int] = [:]
     private var registrations: [UUID: Registration] = [:]
+    private let matcher = VisibleSearchMatcher()
+    private var deferred: [UUID: DeferredSearchMatch] = [:]
+    private var work: [UUID: Task<Void, Never>] = [:]
+
+    deinit {
+        for task in work.values { task.cancel() }
+    }
 
     /// Runs after a selection change was fanned out. `follow` is true for keyboard navigation,
     /// where the list scrolls the selected row into view.
@@ -63,12 +78,37 @@ final class HistoryRowLiveStateFanout {
         sink: @escaping (HistoryRowLiveState) -> Void
     ) -> HistoryRowLiveState {
         registrations[token.itemID] = Registration(token: token, sink: sink)
+        resolveIfVisible(token.itemID)
         return state(for: token.itemID)
     }
 
     func unregister(_ token: RegistrationToken) {
         guard registrations[token.itemID]?.token == token else { return }
         registrations[token.itemID] = nil
+        work.removeValue(forKey: token.itemID)?.cancel()
+    }
+
+    private func resolveIfVisible(_ id: UUID) {
+        guard registrations[id] != nil, work[id] == nil, let match = deferred[id] else { return }
+        work[id] = Task { [weak self, matcher] in
+            let context = await matcher.resolve(match)
+            // Removal, replacement, and unmount cancel the exact task before another
+            // snapshot can claim this ID. Never clear a newer task or publish old text.
+            guard let self, !Task.isCancelled else { return }
+            self.work[id] = nil
+            self.deferred[id] = nil
+            guard let context else { return }
+            self.evidence[id] = context
+            self.registrations[id]?.sink(self.state(for: id))
+        }
+    }
+
+    func removeEvidence(for id: UUID) {
+        work.removeValue(forKey: id)?.cancel()
+        deferred[id] = nil
+        if evidence.removeValue(forKey: id) != nil {
+            registrations[id]?.sink(state(for: id))
+        }
     }
 
     func update(selectedID newID: UUID?, follow: Bool) {
@@ -103,14 +143,33 @@ final class HistoryRowLiveStateFanout {
     #endif
 
     /// Replaces the evidence map and notifies only registered rows whose evidence changed.
-    func replaceEvidence(_ next: [UUID: SearchMatchContext]) {
+    func replaceEvidence(_ next: [UUID: SearchMatchContext], deferred nextDeferred: [UUID: DeferredSearchMatch] = [:]) {
+        for task in work.values { task.cancel() }
+        work.removeAll()
+        deferred = nextDeferred
+        publishEvidence(next)
+    }
+
+    /// A deletion commit changes the evidence map atomically. Preserve work for surviving IDs.
+    func removeEvidence(for ids: Set<UUID>) {
+        var next = evidence
+        for id in ids {
+            work.removeValue(forKey: id)?.cancel()
+            deferred[id] = nil
+            next[id] = nil
+        }
+        if next.count != evidence.count { publishEvidence(next) }
+    }
+
+    private func publishEvidence(_ next: [UUID: SearchMatchContext]) {
         #if DEBUG
         evidenceReplacementCountForTesting += 1
         #endif
         let previous = evidence
         evidence = next
-        for (itemID, registration) in registrations where previous[itemID] != next[itemID] {
-            registration.sink(state(for: itemID))
+        for (itemID, registration) in registrations {
+            if previous[itemID] != next[itemID] { registration.sink(state(for: itemID)) }
+            resolveIfVisible(itemID)
         }
     }
 
@@ -119,9 +178,13 @@ final class HistoryRowLiveStateFanout {
     func appendEvidence(_ hits: [SearchResultHit]) {
         for hit in hits {
             let id = hit.item.id
-            guard let context = hit.matchContext, evidence[id] != context else { continue }
-            evidence[id] = context
-            registrations[id]?.sink(state(for: id))
+            work.removeValue(forKey: id)?.cancel()
+            deferred[id] = hit.deferredMatch
+            if evidence[id] != hit.matchContext {
+                evidence[id] = hit.matchContext
+                registrations[id]?.sink(state(for: id))
+            }
+            resolveIfVisible(id)
         }
     }
 

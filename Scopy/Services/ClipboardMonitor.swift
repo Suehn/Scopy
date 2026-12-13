@@ -198,7 +198,17 @@ public final class ClipboardMonitor {
 
     nonisolated private let ingestSpoolDirectory: URL
 
+    /// User-selected idle cadence. Explicit timer overrides (e.g. service clients) stay fixed.
     public private(set) var pollingInterval: TimeInterval = 0.5
+    private let adaptivePolling: Bool
+    /// Intervals slower than the standard 500 ms are an explicit power-saving choice.
+    private var usesRapidDetection: Bool {
+        adaptivePolling && pollingInterval > Self.rapidInterval && pollingInterval <= 0.5
+    }
+    private static let rapidInterval: TimeInterval = 0.1
+    private static let burstDuration: TimeInterval = 10
+    private var rapidUntil: TimeInterval = 0
+    private var lastPoll: TimeInterval = 0
 
     // MARK: - Lifecycle
 
@@ -222,8 +232,10 @@ public final class ClipboardMonitor {
         pollingInterval: TimeInterval?,
         ingestSpoolDirectory: URL?,
         legacyIngestSpoolDirectory: URL?,
-        spoolAlreadyPrepared: Bool
+        spoolAlreadyPrepared: Bool,
+        adaptivePolling: Bool = false
     ) {
+        self.adaptivePolling = adaptivePolling
         self.pasteboard = pasteboard
         self.writer = PasteboardWriter(pasteboard: pasteboard)
         self.timerBox = TimerBox()
@@ -324,6 +336,8 @@ public final class ClipboardMonitor {
         isMonitoring = true
         monitoringSessionID &+= 1
         handledChangeCount = pasteboard.changeCount
+        lastPoll = ProcessInfo.processInfo.systemUptime
+        rapidUntil = lastPoll + Self.burstDuration
         replayPendingLargeContentFromDisk()
         installMonitoringTimer()
     }
@@ -404,6 +418,7 @@ public final class ClipboardMonitor {
         let previousChangeCount = handledChangeCount
 
         guard currentChangeCount != previousChangeCount else { return }
+        rapidUntil = ProcessInfo.processInfo.systemUptime + Self.burstDuration
         let generation = ownWriteGeneration
         let delta = currentChangeCount - previousChangeCount
         if delta > 1 {
@@ -500,14 +515,38 @@ public final class ClipboardMonitor {
             timer.invalidate()
         }
 
-        let timer = Timer(timeInterval: pollingInterval, repeats: true) { [weak self] _ in
+        let interval = usesRapidDetection ? Self.rapidInterval : pollingInterval
+        let timer = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
-                await self?.checkClipboard()
+                guard let self, self.isMonitoring else { return }
+                if self.usesRapidDetection {
+                    let now = ProcessInfo.processInfo.systemUptime
+                    guard self.shouldPoll(at: now, recentInput: {
+                        // Elapsed time only. Never observe key codes, modifiers or event payloads.
+                        CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .keyDown) < 1 ||
+                            CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .leftMouseDown) < 1
+                    }) else { return }
+                }
+                await self.checkClipboard()
             }
         }
-        timer.tolerance = pollingInterval / 5
+        timer.tolerance = interval / 10
         RunLoop.main.add(timer, forMode: .common)
         timerBox.set(timer)
+    }
+
+    /// Notice the first copy after an idle spell, before a second one can overwrite it.
+    /// A timer tick during idle normally skips the cross-process pasteboard read entirely.
+    func shouldPoll(at now: TimeInterval, recentInput: () -> Bool) -> Bool {
+        if now >= rapidUntil {
+            if recentInput() {
+                rapidUntil = now + Self.burstDuration
+            } else if now - lastPoll + 0.01 < pollingInterval {
+                return false
+            }
+        }
+        lastPoll = now
+        return true
     }
 
     // MARK: - Ingest Orchestration

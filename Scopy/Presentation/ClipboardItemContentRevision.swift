@@ -38,18 +38,34 @@ struct ClipboardItemContentRevision: Hashable, Sendable {
     /// feeds the revision is unchanged. Rows are rebuilt on every list update during scrolling, and recomputing the
     /// digest each time measured at 11% of the main thread.
     static func resolve(item: ClipboardItemDTO) -> ClipboardItemContentRevision {
-        if let cached = memo.cache.object(forKey: item.id as NSUUID), cached.matches(item) {
+        let key = MemoKey(item.id)
+        if let cached = memo.cache.object(forKey: key), cached.matches(item) {
             return cached.revision
         }
         let revision = ClipboardItemContentRevision(item: item)
-        memo.cache.setObject(MemoEntry(item: item, revision: revision), forKey: item.id as NSUUID)
+        memo.cache.setObject(MemoEntry(item: item, revision: revision), forKey: key)
         return revision
+    }
+
+    /// NSUUID can place a run of IDs sharing a prefix in one NSCache bucket. Swift's
+    /// UUID hash mixes the whole value. Equality still compares the complete ID, and
+    /// only the stable content digest above is used outside the in-process memo.
+    private final class MemoKey: NSObject {
+        let id: UUID
+
+        init(_ id: UUID) { self.id = id }
+
+        override var hash: Int { id.hashValue }
+
+        override func isEqual(_ object: Any?) -> Bool {
+            (object as? MemoKey)?.id == id
+        }
     }
 
     /// NSCache is thread-safe and its entries are immutable, so the shared memo is Sendable.
     private final class Memo: @unchecked Sendable {
-        let cache: NSCache<NSUUID, MemoEntry> = {
-            let cache = NSCache<NSUUID, MemoEntry>()
+        let cache: NSCache<MemoKey, MemoEntry> = {
+            let cache = NSCache<MemoKey, MemoEntry>()
             cache.countLimit = 8192
             return cache
         }()

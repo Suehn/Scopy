@@ -1638,6 +1638,24 @@ public enum SearchMatchContextBuilder {
     }
 }
 
+extension DeferredSearchMatch {
+    /// Use the same scorer, grapheme boundaries and cancellation points as eager evidence.
+    public func resolve() throws -> SearchMatchContext? {
+        let matcher = try SearchMatchContextBuilder.prepare(
+            request: SearchRequest(query: query, mode: mode),
+            coverage: coverage,
+            cancellationCheck: { try Task.checkCancellation() }
+        )
+        let context = try matcher.makeContext(
+            plainText: plainText, note: note, cancellationCheck: { try Task.checkCancellation() }
+        )
+        if context == nil {
+            ScopyLog.search.warning("Search retained a result without renderable deferred match evidence")
+        }
+        return context
+    }
+}
+
 extension SearchMatchContextBuilder {
     /// `result` with renderable match evidence per item. An item whose evidence cannot be built
     /// keeps its place without evidence; only cancellation aborts.
@@ -1668,6 +1686,7 @@ extension SearchMatchContextBuilder {
 
         for item in result.items {
             try Task.checkCancellation()
+            if request.defersContext(plainText: item.plainText, note: item.note) { continue }
             do {
                 if let context = try matcher.makeContext(
                     plainText: item.plainText,

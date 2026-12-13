@@ -42,6 +42,7 @@ class FloatingPanel: NSPanel, NSWindowDelegate {
     var isPresented: Bool = false
     var statusBarButton: NSStatusBarButton?
     private(set) var lastClosedAt: Date?
+    var onOpen: (() -> Void)?
     /// Runs after every close, whatever triggered it (toggle, copy, focus loss).
     var onClose: (() -> Void)?
 
@@ -120,6 +121,7 @@ class FloatingPanel: NSPanel, NSWindowDelegate {
         isPresented = true
         lastClosedAt = nil
         statusBarButton?.isHighlighted = true
+        onOpen?()
     }
 
     func wasClosedLongerThan(_ interval: TimeInterval, now: Date = Date()) -> Bool {

@@ -72,6 +72,36 @@ final class ClipboardMonitorTests: XCTestCase {
         XCTAssertEqual(monitor.pollingInterval, 5.0)
     }
 
+    func testIdlePollingWakesForFirstInteractionAndReturnsToUserCadence() {
+        monitor.setPollingInterval(0.5)
+        XCTAssertFalse(monitor.shouldPoll(at: 0.1) { false })
+        XCTAssertTrue(monitor.shouldPoll(at: 0.5) { false })
+        XCTAssertTrue(monitor.shouldPoll(at: 0.6) { true })
+        XCTAssertTrue(monitor.shouldPoll(at: 0.7) { false })
+        XCTAssertTrue(monitor.shouldPoll(at: 12) { false })
+        XCTAssertFalse(monitor.shouldPoll(at: 12.1) { false })
+        XCTAssertTrue(monitor.shouldPoll(at: 12.5) { false })
+        XCTAssertEqual(monitor.pollingInterval, 0.5)
+    }
+
+    func testLargeLFAndMixedSeparatorTextStoreTheSameCanonicalContent() async {
+        monitor.setPollingInterval(5)
+        monitor.startMonitoring()
+        let line = "中文，𠮷 e\u{301} 👩🏽‍💻"
+        let expected = Array(repeating: line, count: 1200).joined(separator: "\n")
+        let raw = String(repeating: line + "\r\n" + line + "\u{85}" + line + "\u{2029}", count: 400)
+        var hashes: [String] = []
+        for text in ["  " + expected + "\n", "\u{FEFF}" + raw + "\u{00A0}"] {
+            pasteboard.clearContents()
+            pasteboard.setString(text, forType: .string)
+            let capture = await captureClipboard()
+            XCTAssertTrue(capture?.plainText.utf8.elementsEqual(expected.utf8) == true)
+            if let hash = capture?.contentHash { hashes.append(hash) }
+        }
+        XCTAssertEqual(hashes.count, 2)
+        XCTAssertEqual(hashes.first, hashes.last)
+    }
+
     func testSHA256HashVectors() {
         // NIST / FIPS 180-4 standard vectors (hex).
         XCTAssertEqual(

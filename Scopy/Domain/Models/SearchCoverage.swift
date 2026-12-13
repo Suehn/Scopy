@@ -1,6 +1,6 @@
 import Foundation
 
-public enum SearchCoverage: Sendable, Equatable {
+public enum SearchCoverage: Sendable, Hashable {
     case complete
     case stagedRefine
     case incomplete

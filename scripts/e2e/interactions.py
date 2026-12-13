@@ -340,7 +340,7 @@ def interaction(session, requested_checks=None):
         wait_for(lambda: next(row for row in rows(session.database) if row["id"] == alpha_id)["is_pinned"] == 0,
                  "unpin committed")
         session.observe("unpinned-row")
-    
+
         ui.context(alpha_id, "Delete")
         wait_for(lambda: alpha_id not in item_ids(ui.ax()), "optimistic deletion")
         assert any(row["id"] == alpha_id for row in rows(session.database)), "Delete bypassed undo window"

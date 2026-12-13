@@ -2,7 +2,7 @@
 doc_type: spec
 status: active
 owner: maintainers
-last_reviewed: 2026-10-28
+last_reviewed: 2026-12-13
 canonical: true
 related_versions:
   - v0.78.2
@@ -67,7 +67,7 @@ Scopy is a native macOS clipboard manager for users who need durable clipboard h
 - Support multi-type filtering for grouped categories such as rich text.
 - Keep result ordering user-relevant: pinned items stay prominent, with matching quality and recency driving the remainder.
 - A search, initial load, or page load that fails keeps the rows already on screen and reports the failure with a retry; a failure is never presented as an empty result.
-- Explain results from a non-empty text search with bounded, source-aware match evidence generated alongside the result rather than rescanning full item content in the row UI. If malformed or differently normalized source text makes evidence unrenderable for one candidate, retain that candidate with ordinary metadata and count and log the shortfall. Query-wide evidence preparation failures remain search failures rather than silently stripping evidence from every result.
+- For a non-empty query the panel shows ranked rows as soon as they are available. Small results carry their excerpts immediately. A large result retains the text and note from the same snapshot and shows ordinary metadata until its visible excerpt is ready. Missing evidence never hides a candidate. Cancelling or replacing a result must prevent a late highlight from reaching the new row.
 - Keep each result title stable. In search state, use the existing second line for an occurrence count and one or two short excerpts centered on the best matches; highlight every visible match with the adaptive system find color and a non-color emphasis cue.
 - Label evidence from notes and file paths explicitly. If matches are distant or span body and note, show at most two excerpts and keep the existing one-line secondary-row height; a capped count is shown as a lower bound.
 - Accessibility must announce the selected row, the match count, each visible excerpt's source and context, and its highlighted terms so candidates remain distinguishable without color or sight.
@@ -113,7 +113,7 @@ Scopy is a native macOS clipboard manager for users who need durable clipboard h
 | Fuzzy / Fuzzy+ | May return a staged first page, but must converge to complete full-history results |
 | Exact | The trimmed query, inner whitespace and punctuation included, matches as one case-insensitive literal substring of the content or note (canonically equivalent text matches; diacritics and width are not folded), for ASCII and non-ASCII alike: `ello` finds `hello`, `数学公式` finds `学习数学公式推导`. `>= 3` characters search complete history; `<= 2` characters intentionally search only the most recent `2000` items and must say so in the UI |
 | Regex | Intentionally searches only the most recent `2000` items and must say so in the UI |
-| Match evidence | Each candidate from a non-empty semantic query carries the real matched excerpt and source when it can be rendered. A candidate whose malformed or differently normalized source cannot produce evidence remains visible with normal row metadata; the engine counts and logs the per-item shortfall. A query whose evidence cannot be prepared (for example a staged fuzzy phrase split inside a character) keeps its results without evidence and logs the shortfall; only cancellation stops the search. Multiple matches show a count plus at most two excerpts; zero-width regex matches are described as positional evidence. Empty/filter-only searches preserve the normal row metadata. |
+| Match evidence | When a result’s text and note together exceed 8 KiB, the panel requests the excerpt as its row becomes visible. Each rendered match uses the same scoring rule and source as its search. A candidate whose malformed or differently normalized source cannot produce evidence remains visible with normal row metadata; the engine counts and logs the per-item shortfall. A query whose evidence cannot be prepared (for example a staged fuzzy phrase split inside a character) keeps its results without evidence and logs the shortfall; only cancellation stops the search. Multiple matches show a count plus at most two excerpts; zero-width regex matches are described as positional evidence. Empty/filter-only searches preserve the normal row metadata. |
 
 ## Current Settings Surface
 
@@ -126,7 +126,7 @@ Scopy is a native macOS clipboard manager for users who need durable clipboard h
 | Clipboard | Save files | `true` | Turning it off skips file history writes without mutating the live clipboard |
 | Clipboard | Auto-compress new images | `false` | Uses pngquant parameters before writing image history |
 | Clipboard | Compress exported PNG | `true` | Markdown/LaTeX PNG export should use pngquant when enabled |
-| Clipboard | Polling interval | `500 ms` | Adjustable within the supported range `100...2000 ms` |
+| Clipboard | Polling interval | `500 ms` | Choose `100...2000 ms`. At up to 500 ms, Scopy polls at 100 ms during a burst, then returns to the selected idle interval. Longer settings stay fixed. |
 | Appearance | Show image thumbnails | `true` | Users can hide thumbnails for a denser list |
 | Appearance | Thumbnail height | `40 px` | Users can pick supported thumbnail sizes |
 | Appearance | Hover preview delay | `1.0 s` | Users can slow down or speed up preview trigger timing |

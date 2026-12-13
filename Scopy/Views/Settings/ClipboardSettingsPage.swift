@@ -222,7 +222,7 @@ struct ClipboardSettingsPage: View {
             SettingsSection(
                 "Polling",
                 systemImage: "timer",
-                footer: "A shorter interval captures changes sooner but uses more power."
+                footer: "At 500 ms or less, Scopy checks every 100 ms while you type, click, or copy. Longer intervals stay fixed to save power."
             ) {
                 SettingsCardRow {
                     VStack(alignment: .leading, spacing: 8) {
