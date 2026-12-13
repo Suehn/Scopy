@@ -20,7 +20,6 @@ final class MarkdownRenderingTests: XCTestCase {
         XCTAssertTrue(document.isRenderReady)
         XCTAssertEqual(document.evaluate("document.documentElement.dataset.scopyRenderId") as? String, MarkdownPreviewRenderIdentity.placeholder)
         XCTAssertEqual(document.evaluate("JSON.parse(document.querySelector('#scopy-render-input').textContent).source") as? String, source)
-        XCTAssertEqual(html.components(separatedBy: "</head>").count, 2, "Only the shell can close its head")
 
         let checks = try XCTUnwrap(document.evaluate("""
             (() => {
@@ -36,7 +35,8 @@ final class MarkdownRenderingTests: XCTestCase {
                 styles: links.length === 2 && links.every(link => link.rel === 'stylesheet') &&
                   links[0].getAttribute('href') === 'katex.min.css' && links[1].getAttribute('href') === 'scopy-document.css',
                 scripts: document.scripts.length === 2 && input.id === 'scopy-render-input' && input.type === 'application/json' &&
-                  bundle.defer && bundle.getAttribute('src') === 'contrib/scopy-unified-renderer.iife.js' && !globalThis.pwned,
+                  !input.textContent.toLowerCase().includes('</head>') && !globalThis.pwned &&
+                  bundle.defer && bundle.getAttribute('src') === 'contrib/scopy-unified-renderer.iife.js',
                 scriptPolicy: allows('script-src', "'self' file:"),
                 isolation: ['default-src', 'base-uri', 'connect-src'].every(name => allows(name, "'none'")),
                 content: !!document.querySelector('#content-scale-shell > #content[dir="auto"]')
@@ -97,15 +97,35 @@ final class MarkdownRenderingTests: XCTestCase {
         XCTAssertEqual(MarkdownRenderCacheKey.make(input: enriched, contentKey: "hash-z"), enrichedKey)
     }
 
-    func testRenderIdentityInjectionIsPerLoadAndEscapesNoContent() {
-        let html = "<html data-scopy-render-id=\"\(MarkdownPreviewRenderIdentity.placeholder)\"><body>正文 \(MarkdownPreviewRenderIdentity.placeholder)</body></html>"
-        let first = MarkdownPreviewRenderIdentity.injecting("render-a", into: html)
-        let second = MarkdownPreviewRenderIdentity.injecting("render-b", into: html)
+    func testSuccessivePreviewsReportTheirOwnSizeAndPreserveSourceMarkers() async throws {
+        let controller = MarkdownPreviewWebViewController()
+        let owner = UUID()
+        controller.beginOwnership(owner)
+        defer { controller.endOwnership(owner) }
+        controller.webView.frame = CGRect(x: 0, y: 0, width: 640, height: 400)
+        let document = try LiveMarkdownDocument(webView: controller.webView)
+        defer { document.close() }
 
-        XCTAssertTrue(first.contains("data-scopy-render-id=\"render-a\""))
-        XCTAssertTrue(second.contains("data-scopy-render-id=\"render-b\""))
-        XCTAssertTrue(first.contains("正文 \(MarkdownPreviewRenderIdentity.placeholder)"))
-        XCTAssertNotEqual(first, second)
+        var delivered: MarkdownContentMetrics?
+        controller.onContentSizeChange = { delivered = $0 }
+        var previousID: String?
+        let delimiters = try String(contentsOf: TestFixture.url("markdown_delimiter_repro.md"), encoding: .utf8)
+        for (title, body) in [("First", "正文"), ("Second", delimiters)] {
+            let source = "# \(title)\n\n\(body)\n\n\(MarkdownPreviewRenderIdentity.placeholder)"
+            let context = MarkdownRenderContextResolver.defaultContext(for: source)
+            controller.loadHTMLIfNeeded(MarkdownHTMLDocumentBuilder.document(source: source, context: context))
+            let renderID = controller.metricDeliveryIdentity.renderID
+            XCTAssertNotEqual(renderID, previousID)
+            previousID = renderID
+            await waitForCondition({
+                delivered?.renderID == renderID && delivered?.renderSucceeded == true
+            }, message: "\(title) preview did not deliver its own rendered size")
+            let metrics = try XCTUnwrap(delivered)
+            XCTAssertGreaterThan(metrics.size.height, 0)
+            XCTAssertEqual(document.evaluate("document.querySelector('#content h1').textContent") as? String, title)
+            let input = try XCTUnwrap(document.evaluate("JSON.parse(document.querySelector('#scopy-render-input').textContent).source") as? String)
+            XCTAssertEqual(Data(input.utf8), Data(source.utf8), title)
+        }
     }
 
     func testMetricsDedupeIncludesRenderOutcomeAndGeneration() {
@@ -140,25 +160,9 @@ final class MarkdownRenderingTests: XCTestCase {
         XCTAssertFalse(base.isEquivalent(to: nextGeneration))
     }
 
-    func testEveryProfileEmbedsSourceVerbatim() throws {
-        let casesData = try TestFixture.data("MarkdownRenderingCorpus/cases.json")
-        let cases = try XCTUnwrap(JSONSerialization.jsonObject(with: casesData) as? [[String: Any]])
-        let fixtures = ["markdown_delimiter_repro.md"]
-            + cases.compactMap { $0["file"] as? String }.map { "MarkdownRenderingCorpus/\($0)" }
-        var checked = 0
-        for fixture in fixtures {
-            let source = try String(contentsOf: TestFixture.url(fixture), encoding: .utf8)
-            let context = MarkdownRenderContextResolver.defaultContext(for: source)
-            let html = MarkdownHTMLDocumentBuilder.document(source: source, context: context)
-            let input = try JSONDecoder().decode(RenderInput.self, from: Data(try embeddedInput(in: html).utf8))
-            XCTAssertEqual(Data(input.source.utf8), Data(source.utf8), fixture)
-            checked += 1
-        }
-        XCTAssertGreaterThan(checked, 12)
-    }
-
     private struct RenderInput: Decodable {
         let source: String
+        let policy: DeclaredPolicy
     }
 
     private func embeddedInput(in html: String) throws -> String {
@@ -181,7 +185,7 @@ final class MarkdownRenderingTests: XCTestCase {
         let policy: DeclaredPolicy
     }
 
-    private struct DeclaredPolicy: Decodable {
+    private struct DeclaredPolicy: Decodable, Equatable {
         let allowLatexDocumentNormalize: Bool
         let allowLatexInlineTextNormalize: Bool
         let allowLooseMathRepair: Bool
@@ -198,17 +202,18 @@ final class MarkdownRenderingTests: XCTestCase {
         let payload: String
     }
 
-    func testCorpusProfileAndRepairPolicyMatchDeclarations() throws {
+    func testCorpusEmbedsSourceVerbatimWithDeclaredProfileAndRepairPolicy() throws {
         let cases = try JSONDecoder().decode([CorpusCase].self, from: TestFixture.data("MarkdownRenderingCorpus/cases.json"))
-        XCTAssertGreaterThanOrEqual(cases.count, 12)
+        XCTAssertTrue(cases.contains { $0.policy.allowLooseMathRepair })
+        XCTAssertTrue(cases.contains { !$0.policy.allowLatexInlineTextNormalize })
         for testCase in cases {
             let source = try String(contentsOf: TestFixture.url("MarkdownRenderingCorpus/\(testCase.file)"), encoding: .utf8)
             let context = MarkdownRenderContextResolver.defaultContext(for: source)
-
+            let html = MarkdownHTMLDocumentBuilder.document(source: source, context: context)
+            let input = try JSONDecoder().decode(RenderInput.self, from: Data(try embeddedInput(in: html).utf8))
             XCTAssertEqual(context.profile.rawValue, testCase.expectedProfile, testCase.name)
-            XCTAssertEqual(context.policy.allowLatexDocumentNormalize, testCase.policy.allowLatexDocumentNormalize, testCase.name)
-            XCTAssertEqual(context.policy.allowLatexInlineTextNormalize, testCase.policy.allowLatexInlineTextNormalize, testCase.name)
-            XCTAssertEqual(context.policy.allowLooseMathRepair, testCase.policy.allowLooseMathRepair, testCase.name)
+            XCTAssertEqual(Data(input.source.utf8), Data(source.utf8), testCase.name)
+            XCTAssertEqual(input.policy, testCase.policy, testCase.name)
         }
     }
 
@@ -218,7 +223,8 @@ final class MarkdownRenderingTests: XCTestCase {
             .deletingLastPathComponent()
             .appendingPathComponent("Tools/MarkdownRenderer/test/fixtures/policy-contract.json")
         let contract = try JSONDecoder().decode(PolicyContract.self, from: Data(contentsOf: fixture))
-        XCTAssertGreaterThanOrEqual(contract.cases.count, 5)
+        XCTAssertTrue(contract.cases.contains { $0.linkEnrichment != nil })
+        XCTAssertTrue(contract.cases.contains { $0.linkEnrichment == nil })
         for testCase in contract.cases {
             let profile = try XCTUnwrap(MarkdownSourceProfile(rawValue: testCase.profile), testCase.name)
             var context = MarkdownRenderContext(

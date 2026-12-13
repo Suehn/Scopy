@@ -354,9 +354,15 @@ final class WebViewLifecycleTests: XCTestCase {
         for (scale, scrollbarWidth, columnWidth) in [(80, 15, 768), (115, 0, 640)] {
             let context = MarkdownRenderContextResolver.defaultContext(for: source, layoutScale: MarkdownChatGPTLayoutScalePercent(settingsValue: scale))
             let html = MarkdownHTMLDocumentBuilder.document(source: source, context: context)
-                .replacingOccurrences(of: "</head>", with: "<style>html { overflow-y: scroll; } ::-webkit-scrollbar { width: \(scrollbarWidth)px; height: \(scrollbarWidth)px; }</style></head>")
-            try document.load(html, name: "layout-\(scale)-\(scrollbarWidth).html")
+            XCTAssertTrue(try document.load(html, name: "layout-\(scale)-\(scrollbarWidth).html"))
             XCTAssertTrue(document.isRenderReady, "Live document at \(scale)% must render")
+            _ = document.evaluate("""
+                (() => {
+                  const style = document.createElement('style');
+                  style.textContent = 'html { overflow-y: scroll; } ::-webkit-scrollbar { width: \(scrollbarWidth)px; height: \(scrollbarWidth)px; }';
+                  document.head.appendChild(style);
+                })()
+                """)
             let initialParagraphHeight = try XCTUnwrap(document.evaluate("document.querySelector('#content p').offsetHeight") as? Double)
             _ = document.evaluate("window.__scopyLayoutRegressionIdentity = document.getElementById('content'); true")
             for width in [360, 816, 900, 360] {
