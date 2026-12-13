@@ -13,7 +13,7 @@ final class HistoryListRowUpdateTests: XCTestCase {
     func testAListUpdateRebuildsOnlyTheRowsWhoseInputsChanged() async throws {
         let stack = try await RealStack.service(start: false)
         addTeardownBlock { await stack.tearDown() }
-        try await stack.insertItems(400)
+        try await stack.seedHistory(400)
         try await stack.start()
         let appState = AppState.forTesting(service: stack.client)
         addTeardownBlock { await appState.stop() }
@@ -84,7 +84,7 @@ final class HistoryListRowUpdateTests: XCTestCase {
     func testAppendAndThumbnailKeepMountedRowsAndViewport() async throws {
         let stack = try await RealStack.service(start: false)
         addTeardownBlock { await stack.tearDown() }
-        try await stack.insertItems(675)
+        try await stack.seedHistory(675)
         try await stack.start()
         let appState = AppState.forTesting(service: stack.client)
         addTeardownBlock { await appState.stop() }

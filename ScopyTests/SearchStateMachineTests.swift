@@ -30,7 +30,7 @@ final class SearchStateMachineTests: XCTestCase {
 
     func testClearingSearchCancelsInFlightLoadMore() async throws {
         let (stack, viewModel) = try await makeViewModel { stack in
-            try await stack.insertItems(60, prefix: "alpha")
+            try await stack.seedHistory(60, prefix: "alpha")
             try await stack.insert("recent", lastUsedAt: Date().addingTimeInterval(60))
         }
         let paging = TestGate()
@@ -65,7 +65,7 @@ final class SearchStateMachineTests: XCTestCase {
 
     func testCancelledLoadMoreCannotClearLoadingOwnedByNewSearch() async throws {
         let (stack, viewModel) = try await makeViewModel { stack in
-            try await stack.insertItems(HistoryViewModel.initialPageSize + 1, prefix: "alpha")
+            try await stack.seedHistory(HistoryViewModel.initialPageSize + 1, prefix: "alpha")
             try await stack.insert("beta result")
         }
         let alphaMore = TestGate()
@@ -148,7 +148,7 @@ final class SearchStateMachineTests: XCTestCase {
     /// queries typed before any search started coalesce into the latest one.
     func testSearchVersionPreventsStaleResults() async throws {
         let (stack, viewModel) = try await makeViewModel { stack in
-            try await stack.insertItems(200, prefix: "Test item")
+            try await stack.seedHistory(200, prefix: "Test item")
         }
         let slow = TestGate()
         var finished: [String] = []
@@ -191,7 +191,7 @@ final class SearchStateMachineTests: XCTestCase {
     /// An older plain load does not replace a later search's result.
     func testLoadDoesNotOverwriteNewerSearchResults() async throws {
         let (stack, viewModel) = try await makeViewModel { stack in
-            try await stack.insertItems(200, prefix: "Test item")
+            try await stack.seedHistory(200, prefix: "Test item")
         }
         let load = TestGate()
         stack.client.onFetchHistoryPage = { _, proceed in
@@ -233,7 +233,7 @@ final class SearchStateMachineTests: XCTestCase {
     /// recent-only page instead of a full-history refine.
     private func assertRecentOnlyPagingStaysRecentOnly(mode: SearchMode, query: String) async throws {
         let (stack, viewModel) = try await makeViewModel { stack in
-            try await stack.insertItems(HistoryViewModel.initialPageSize + 10, prefix: "ab")
+            try await stack.seedHistory(HistoryViewModel.initialPageSize + 10, prefix: "ab")
         }
         search(viewModel, query, mode: mode)
         await waitForCondition(timeout: 2.0, pollInterval: 0.01, {
@@ -252,7 +252,7 @@ final class SearchStateMachineTests: XCTestCase {
 
     func testSuccessfulLoadMorePreservesExistingEvidenceAndAddsCompleteNewEvidence() async throws {
         let (stack, viewModel) = try await makeViewModel { stack in
-            try await stack.insertItems(HistoryViewModel.initialPageSize + 2, prefix: "needle")
+            try await stack.seedHistory(HistoryViewModel.initialPageSize + 2, prefix: "needle")
         }
         search(viewModel, "needle")
         await waitForCondition(timeout: 2.0, pollInterval: 0.005) {

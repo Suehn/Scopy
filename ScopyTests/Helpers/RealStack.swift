@@ -86,10 +86,7 @@ final class RealStack {
     /// Starts the service after seeding, as the app starts over an existing database.
     func start() async throws {
         guard let service else { preconditionFailure("RealStack.start needs RealStack.service()") }
-        if let seedStorage {
-            await seedStorage.close()
-            self.seedStorage = nil
-        }
+        await closeSeedStorage()
         try await service.start()
         isServiceStarted = true
     }
@@ -145,25 +142,33 @@ final class RealStack {
         }
         if pinned {
             try await storage.setPin(item.id, pinned: true)
+            guard let saved = try await storage.findByID(item.id) else {
+                throw StorageService.StorageError.queryFailed("Pinned fixture row disappeared")
+            }
+            return saved
         }
-        return try await storage.findByID(item.id) ?? item
+        return item
     }
 
-    /// Seeds `count` text items, newest first: item `i` reads "`prefix` i" and was last used `i`
-    /// seconds before the newest. Returns them in recent order.
+    /// Pre-existing service history, newest first. A live engine needs journaled writes via insert.
     @discardableResult
-    func insertItems(_ count: Int, prefix: String = "item", pinned: Set<Int> = []) async throws -> [ClipboardStoredItem] {
-        let newest = Date()
-        var items: [ClipboardStoredItem] = []
-        items.reserveCapacity(count)
-        for index in 0..<count {
-            items.append(try await insert(
-                "\(prefix) \(index)",
-                pinned: pinned.contains(index),
-                lastUsedAt: newest.addingTimeInterval(-TimeInterval(index))
-            ))
+    func seedHistory(_ count: Int, prefix: String = "item", pinned: Set<Int> = []) async throws -> [UUID] {
+        precondition(service != nil && !isServiceStarted, "Seed only before a service starts")
+        await closeSeedStorage()
+        let now = Date().timeIntervalSince1970
+        let rows = (0..<count).map { index in
+            TestFixture.HistoryRow(
+                id: UUID(), text: "\(prefix) \(index)", app: "com.test.app",
+                t: now - Double(index), pinned: pinned.contains(index)
+            )
         }
-        return items
+        try TestFixture.seedHistory(rows, at: databasePath)
+        return rows.map(\.id)
+    }
+
+    private func closeSeedStorage() async {
+        await seedStorage?.close()
+        seedStorage = nil
     }
 
     private func writableStorage() async throws -> StorageService {
@@ -268,10 +273,7 @@ final class RealStack {
             await storage.close()
         }
         storage = nil
-        if let seedStorage {
-            await seedStorage.close()
-        }
-        seedStorage = nil
+        await closeSeedStorage()
         if let service {
             await service.stopAndWait()
         }

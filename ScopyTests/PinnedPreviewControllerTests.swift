@@ -313,7 +313,7 @@ final class PinnedPreviewControllerTests: XCTestCase {
         for index in 0..<3 {
             laterDeletions.append(try await stack.insert("pinned extra \(index)", pinned: true).id)
         }
-        try await stack.insertItems(HistoryViewModel.knownContentRevisionCapacity)
+        try await stack.seedHistory(HistoryViewModel.knownContentRevisionCapacity)
         try await stack.start()
         let viewModel = stack.makeViewModel()
         defer { viewModel.stop() }

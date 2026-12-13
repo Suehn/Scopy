@@ -12,7 +12,7 @@ final class AppStateTests: XCTestCase {
     private func makeStack(items count: Int = 0, pinned: Set<Int> = []) async throws -> RealStack {
         let stack = try await RealStack.service(start: false)
         addTeardownBlock { await stack.tearDown() }
-        try await stack.insertItems(count, pinned: pinned)
+        try await stack.seedHistory(count, pinned: pinned)
         try await stack.start()
         return stack
     }

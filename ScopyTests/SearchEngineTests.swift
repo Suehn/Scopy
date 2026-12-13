@@ -1125,6 +1125,10 @@ private func highlightedText(_ fragment: SearchMatchFragment) -> [String] {
     }
 }
 
+private func corpusID(_ number: Int) -> UUID {
+    UUID(uuidString: String(format: "00000000-0000-4000-8000-%012X", number))!
+}
+
 /// Read-only search scenarios use existing on-disk history. Fixtures run the real migrations
 /// and FTS triggers in one transaction before any engine opens the database.
 @MainActor
@@ -1133,23 +1137,23 @@ final class SearchCorpusTests: XCTestCase {
         // The row just inside the window matches "ab" only in its note. The row just
         // outside would be a stronger hit if Exact accidentally searched one more item.
         let rows = [
-            Row(number: 1, text: "abc zz Regex note 777", app: "com.a", type: .text, t: 1),
-            Row(number: 2, text: "Regex note 888", note: "saved under ab", app: "com.a", type: .text, t: 2)
-        ] + (3...2001).map { Row(number: $0, text: "item \($0)", app: "com.a", type: .text, t: Double($0)) }
+            Row(id: corpusID(1), text: "abc zz Regex note 777", app: "com.a", t: 1),
+            Row(id: corpusID(2), text: "Regex note 888", note: "saved under ab", app: "com.a", t: 2)
+        ] + (3...2001).map { Row(id: corpusID($0), text: "item \($0)", app: "com.a", t: Double($0)) }
         let engine = SearchEngineImpl(dbPath: try makeFixtureDatabase(rows))
         try await engine.open()
         addTeardownBlock { await engine.close() }
 
         for query in ["ab", " ab "] {
             let result = try await engine.search(request: SearchRequest(query: query, mode: .exact))
-            XCTAssertEqual(result.items.map(\.id), [Self.uuid(2)], query)
+            XCTAssertEqual(result.items.map(\.id), [corpusID(2)], query)
             XCTAssertEqual(result.coverage, .recentOnly(limit: 2000))
-            let context = try XCTUnwrap(result.matchContexts[Self.uuid(2)])
+            let context = try XCTUnwrap(result.matchContexts[corpusID(2)])
             XCTAssertEqual(context.fragments.map(\.source), [.note])
             XCTAssertEqual(context.fragments.flatMap(highlightedText), ["ab"])
         }
         let regex = try await engine.search(request: SearchRequest(query: #"Regex\s+note\s+\d+"#, mode: .regex))
-        XCTAssertEqual(regex.items.map(\.id), [Self.uuid(2)])
+        XCTAssertEqual(regex.items.map(\.id), [corpusID(2)])
         XCTAssertEqual(regex.coverage, .recentOnly(limit: 2000))
 
         for request in [
@@ -1158,17 +1162,17 @@ final class SearchCorpusTests: XCTestCase {
             SearchRequest(query: "zz", mode: .fuzzy, forceFullFuzzy: true)
         ] {
             let result = try await engine.search(request: request)
-            XCTAssertEqual(result.items.map(\.id), [Self.uuid(1)], request.query)
+            XCTAssertEqual(result.items.map(\.id), [corpusID(1)], request.query)
             XCTAssertEqual(result.coverage, .complete)
         }
     }
 
     private static var heavyRows: [Row] {
         [
-            Row(number: 1, text: "内嵌逐字稿在中间", app: "com.a", type: .text, t: 1),
-            Row(number: 2, text: "velocityterm archive note", app: "com.a", type: .text, t: 2),
-            Row(number: 3, text: String(repeating: "a", count: 120_000), app: "com.a", type: .text, t: 3)
-        ] + (4...2050).map { Row(number: $0, text: "warm item \($0)", app: "com.a", type: .text, t: Double($0)) }
+            Row(id: corpusID(1), text: "内嵌逐字稿在中间", app: "com.a", t: 1),
+            Row(id: corpusID(2), text: "velocityterm archive note", app: "com.a", t: 2),
+            Row(id: corpusID(3), text: String(repeating: "a", count: 120_000), app: "com.a", t: 3)
+        ] + (4...2050).map { Row(id: corpusID($0), text: "warm item \($0)", app: "com.a", t: Double($0)) }
     }
 
     func testStagedResultsFindOldASCIITokensAndCJKSubstringsBeyondRecentHistory() async throws {
@@ -1177,7 +1181,7 @@ final class SearchCorpusTests: XCTestCase {
             let engine = SearchEngineImpl(dbPath: path)
             try await engine.open()
             let result = try await engine.search(request: SearchRequest(query: query, mode: mode))
-            XCTAssertEqual(result.items.map(\.id), [Self.uuid(row)], query)
+            XCTAssertEqual(result.items.map(\.id), [corpusID(row)], query)
             XCTAssertEqual(result.coverage, .stagedRefine, query)
             await engine.close()
         }
@@ -1189,56 +1193,48 @@ final class SearchCorpusTests: XCTestCase {
     /// one order across the SQL scan, the short-query index and the full index, and next pages reread
     /// after a commit.
 
-    private struct Row {
-        let number: Int
-        let text: String
-        var note: String?
-        let app: String
-        let type: ClipboardItemType
-        let t: TimeInterval
-        var pinned = false
-    }
+    private typealias Row = TestFixture.HistoryRow
 
     private static let sameTimeRows: [Row] = [
-        Row(number: 1, text: "xxab", app: "com.a", type: .text, t: 300),
-        Row(number: 2, text: "xab", app: "com.a", type: .text, t: 300),
-        Row(number: 3, text: "ab best", app: "com.a", type: .text, t: 300),
-        Row(number: 4, text: "ab pinned", app: "com.a", type: .text, t: 10, pinned: true),
-        Row(number: 5, text: "ab best", app: "com.a", type: .text, t: 200),
-        Row(number: 6, text: "xxab", app: "com.a", type: .text, t: 200),
-        Row(number: 7, text: "zzz", app: "com.a", type: .text, t: 250),
-        Row(number: 8, text: "xab", app: "com.a", type: .text, t: 200),
-        Row(number: 9, text: "xab", app: "com.a", type: .text, t: 100),
-        Row(number: 10, text: "ab x", app: "com.a", type: .text, t: 100),
-        Row(number: 11, text: "zz", note: "ab in the note", app: "com.a", type: .text, t: 50),
+        Row(id: corpusID(1), text: "xxab", app: "com.a", t: 300),
+        Row(id: corpusID(2), text: "xab", app: "com.a", t: 300),
+        Row(id: corpusID(3), text: "ab best", app: "com.a", t: 300),
+        Row(id: corpusID(4), text: "ab pinned", app: "com.a", t: 10, pinned: true),
+        Row(id: corpusID(5), text: "ab best", app: "com.a", t: 200),
+        Row(id: corpusID(6), text: "xxab", app: "com.a", t: 200),
+        Row(id: corpusID(7), text: "zzz", app: "com.a", t: 250),
+        Row(id: corpusID(8), text: "xab", app: "com.a", t: 200),
+        Row(id: corpusID(9), text: "xab", app: "com.a", t: 100),
+        Row(id: corpusID(10), text: "ab x", app: "com.a", t: 100),
+        Row(id: corpusID(11), text: "zz", note: "ab in the note", app: "com.a", t: 50),
     ]
     private static let sameTimeRecentOrder = [4, 3, 2, 1, 5, 8, 6, 10, 9, 11]
 
     // Plain texts around the 4 KB prefix that the short-query path reads first: an "ab" score is
     // 19 minus the first match's UTF-16 offset in `plain + "\n" + note`.
     private static let prefixRows: [Row] = [
-        Row(number: 1, text: "ab start", app: "com.a", type: .text, t: 100),
-        Row(number: 2, text: String(repeating: "x", count: 5000) + "ab", app: "com.a", type: .text, t: 200),
+        Row(id: corpusID(1), text: "ab start", app: "com.a", t: 100),
+        Row(id: corpusID(2), text: String(repeating: "x", count: 5000) + "ab", app: "com.a", t: 200),
         // The match spans the 4096-byte cut.
-        Row(number: 3, text: String(repeating: "x", count: 4095) + "ab", app: "com.b", type: .text, t: 300),
+        Row(id: corpusID(3), text: String(repeating: "x", count: 4095) + "ab", app: "com.b", t: 300),
         // Multibyte characters before the cut: it moves back to two ASCII bytes.
-        Row(number: 4, text: String(repeating: "x", count: 4090) + "ééé" + "ab", app: "com.a", type: .text, t: 350),
-        Row(number: 5, text: String(repeating: "x", count: 5000), note: "ab", app: "com.a", type: .text, t: 150),
+        Row(id: corpusID(4), text: String(repeating: "x", count: 4090) + "ééé" + "ab", app: "com.a", t: 350),
+        Row(id: corpusID(5), text: String(repeating: "x", count: 5000), note: "ab", app: "com.a", t: 150),
         // No two ASCII bytes in the first 4 KB to cut between.
-        Row(number: 6, text: String(repeating: "数", count: 2000) + "ab", app: "com.b", type: .text, t: 250),
-        Row(number: 7, text: String(repeating: "x", count: 6000) + "ab", app: "com.a", type: .text, t: 50, pinned: true),
-        Row(number: 8, text: "xab", app: "com.a", type: .text, t: 120),
-        Row(number: 9, text: "xxab", app: "com.b", type: .text, t: 130),
-        Row(number: 10, text: "zzz", app: "com.a", type: .text, t: 400),
+        Row(id: corpusID(6), text: String(repeating: "数", count: 2000) + "ab", app: "com.b", t: 250),
+        Row(id: corpusID(7), text: String(repeating: "x", count: 6000) + "ab", app: "com.a", t: 50, pinned: true),
+        Row(id: corpusID(8), text: "xab", app: "com.a", t: 120),
+        Row(id: corpusID(9), text: "xxab", app: "com.b", t: 130),
+        Row(id: corpusID(10), text: "zzz", app: "com.a", t: 400),
         // "é" queries: a combining mark right after the cut, a match spanning it, decomposed forms.
-        Row(number: 11, text: String(repeating: "x", count: 4094) + "é\u{323} é", app: "com.b", type: .text, t: 410),
-        Row(number: 12, text: String(repeating: "x", count: 4095) + "é", app: "com.a", type: .text, t: 420),
-        Row(number: 13, text: String(repeating: "x", count: 5000) + "e\u{301}", app: "com.a", type: .text, t: 430),
-        Row(number: 14, text: "é first", app: "com.a", type: .text, t: 440),
+        Row(id: corpusID(11), text: String(repeating: "x", count: 4094) + "é\u{323} é", app: "com.b", t: 410),
+        Row(id: corpusID(12), text: String(repeating: "x", count: 4095) + "é", app: "com.a", t: 420),
+        Row(id: corpusID(13), text: String(repeating: "x", count: 5000) + "e\u{301}", app: "com.a", t: 430),
+        Row(id: corpusID(14), text: "é first", app: "com.a", t: 440),
         // A hit late in the prefix, and a row the prefix leaves undecided that outranks it.
-        Row(number: 15, text: String(repeating: "x", count: 3999) + "ab", app: "com.a", type: .text, t: 460),
+        Row(id: corpusID(15), text: String(repeating: "x", count: 3999) + "ab", app: "com.a", t: 460),
         Row(
-            number: 16,
+            id: corpusID(16),
             text: String(repeating: "数", count: 1300) + "xx" + String(repeating: "数", count: 60) + "ab"
                 + String(repeating: "数", count: 10),
             app: "com.b",
@@ -1247,10 +1243,6 @@ final class SearchCorpusTests: XCTestCase {
         ),
     ]
     private static let prefixRelevanceOrder = [7, 1, 8, 9, 16, 6, 15, 4, 3, 2, 5]
-
-    private static func uuid(_ number: Int) -> UUID {
-        UUID(uuidString: String(format: "00000000-0000-4000-8000-%012X", number))!
-    }
 
     private static func number(_ id: UUID) -> String {
         String(Int(id.uuidString.suffix(12), radix: 16) ?? -1)
@@ -1370,7 +1362,7 @@ final class SearchCorpusTests: XCTestCase {
         XCTAssertEqual(first, ["4", "3"])
         // Row 11, the oldest hit, is used again and becomes the newest unpinned row.
         let writer = try SQLiteConnection(path: dbPath, flags: SQLITE_OPEN_READWRITE)
-        try writer.execute("UPDATE clipboard_items SET last_used_at = 1000 WHERE id = '\(Self.uuid(11).uuidString)'")
+        try writer.execute("UPDATE clipboard_items SET last_used_at = 1000 WHERE id = '\(corpusID(11).uuidString)'")
         try writer.execute("UPDATE scopy_meta SET mutation_seq = mutation_seq + 1 WHERE id = 1")
         writer.close()
         let second = try await page(offset: 2)
@@ -1396,7 +1388,7 @@ final class SearchCorpusTests: XCTestCase {
         // Row 7 now starts with "ab" and was used last, so it ranks right after the pinned row.
         let writer = try SQLiteConnection(path: dbPath, flags: SQLITE_OPEN_READWRITE)
         try writer.execute(
-            "UPDATE clipboard_items SET plain_text = 'ab new', last_used_at = 400 WHERE id = '\(Self.uuid(7).uuidString)'"
+            "UPDATE clipboard_items SET plain_text = 'ab new', last_used_at = 400 WHERE id = '\(corpusID(7).uuidString)'"
         )
         try writer.execute("UPDATE scopy_meta SET mutation_seq = mutation_seq + 1 WHERE id = 1")
         writer.close()
@@ -1427,7 +1419,7 @@ final class SearchCorpusTests: XCTestCase {
         func piece() -> String { Self.bigramPieces[next(Self.bigramPieces.count)] }
         let rows = (1...400).map { number in
             Row(
-                number: number,
+                id: corpusID(number),
                 text: (0..<next(12)).map { _ in piece() }.joined(),
                 note: next(4) == 0 ? piece() + piece() : nil,
                 app: "com.a",
@@ -1507,35 +1499,7 @@ final class SearchCorpusTests: XCTestCase {
         addTeardownBlock { try? FileManager.default.removeItem(at: directory) }
         let path = directory.appendingPathComponent("clipboard.db").path
 
-        let connection = try SQLiteConnection(path: path, flags: SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE)
-        defer { connection.close() }
-        try SQLiteMigrations.migrateIfNeeded(connection)
-        try connection.execute("BEGIN")
-        do {
-            let insert = try connection.prepare(
-                """
-                INSERT INTO clipboard_items
-                    (id, type, content_hash, plain_text, note, app_bundle_id, created_at, last_used_at,
-                     use_count, is_pinned, size_bytes)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
-                """
-            )
-            for row in rows {
-                insert.reset()
-                try insert.bindText(Self.uuid(row.number).uuidString, at: 1)
-                try insert.bindText(row.type.rawValue, at: 2)
-                try insert.bindText("hash-\(row.number)", at: 3)
-                try insert.bindText(row.text, at: 4)
-                try insert.bindText(row.note, at: 5)
-                try insert.bindText(row.app, at: 6)
-                try insert.bindDouble(row.t, at: 7)
-                try insert.bindDouble(row.t, at: 8)
-                try insert.bindInt(row.pinned ? 1 : 0, at: 9)
-                try insert.bindInt(row.text.utf8.count, at: 10)
-                XCTAssertFalse(try insert.step())
-            }
-        }
-        try connection.execute("COMMIT")
+        try TestFixture.seedHistory(rows, at: path)
         return path
     }
 

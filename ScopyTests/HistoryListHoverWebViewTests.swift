@@ -13,7 +13,7 @@ final class HistoryListHoverWebViewTests: XCTestCase {
     func testRebuildingTheListViewBuildsNoFurtherHoverWebView() async throws {
         let stack = try await RealStack.service(start: false)
         addTeardownBlock { await stack.tearDown() }
-        try await stack.insertItems(3)
+        try await stack.seedHistory(3)
         try await stack.start()
         let appState = AppState.forTesting(service: stack.client)
         addTeardownBlock { await appState.stop() }
