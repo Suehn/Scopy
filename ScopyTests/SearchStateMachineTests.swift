@@ -221,33 +221,29 @@ final class SearchStateMachineTests: XCTestCase {
 
     // MARK: - Paging
 
-    func testExactRecentOnlyPagingDoesNotTriggerFullRefine() async throws {
-        try await assertRecentOnlyPagingStaysRecentOnly(mode: .exact, query: "ab")
-    }
-
-    func testRegexRecentOnlyPagingDoesNotTriggerFullRefine() async throws {
-        try await assertRecentOnlyPagingStaysRecentOnly(mode: .regex, query: "ab \\d+")
-    }
-
-    /// Short Exact and Regex queries scan only the recent rows; paging them asks for the next
-    /// recent-only page instead of a full-history refine.
-    private func assertRecentOnlyPagingStaysRecentOnly(mode: SearchMode, query: String) async throws {
+    func testSwitchingFromShortExactToRegexKeepsPagingInsideRecentHistory() async throws {
+        let firstPage = HistoryViewModel.initialPageSize
+        let count = firstPage + 10
         let (stack, viewModel) = try await makeViewModel { stack in
-            try await stack.seedHistory(HistoryViewModel.initialPageSize + 10, prefix: "ab")
+            try await stack.seedHistory(count, prefix: "ab")
         }
-        search(viewModel, query, mode: mode)
-        await waitForCondition(timeout: 2.0, pollInterval: 0.01, {
-            viewModel.loadedCount == HistoryViewModel.initialPageSize && viewModel.canLoadMore && !viewModel.isLoading
-        })
-        await viewModel.loadMore()
-
-        let requests = stack.client.searchRequests
-        XCTAssertEqual(requests.count, 2, "\(mode)")
-        XCTAssertFalse(requests[1].forceFullFuzzy)
-        XCTAssertEqual(requests[1].offset, HistoryViewModel.initialPageSize)
-        XCTAssertEqual(requests[1].limit, HistoryViewModel.loadMorePageSize)
-        XCTAssertEqual(viewModel.searchCoverage, .recentOnly(limit: 2000))
-        XCTAssertEqual(viewModel.loadedCount, HistoryViewModel.initialPageSize + 10)
+        let expected = Set((0..<count).map { "ab \($0)" })
+        for (mode, query) in [(SearchMode.exact, "ab"), (.regex, #"ab \d+"#)] {
+            let start = stack.client.searchRequests.count
+            search(viewModel, query, mode: mode)
+            await waitForCondition {
+                viewModel.loadedCount == firstPage && viewModel.canLoadMore && !viewModel.isLoading
+            }
+            let visible = viewModel.items.map(\.id)
+            await viewModel.loadMore()
+            XCTAssertEqual(viewModel.items.prefix(firstPage).map(\.id), visible, query)
+            XCTAssertEqual(Set(viewModel.items.map(\.plainText)), expected, query)
+            XCTAssertEqual(viewModel.items.count, count, query)
+            XCTAssertFalse(viewModel.canLoadMore, query)
+            XCTAssertEqual(viewModel.searchCoverage, .recentOnly(limit: 2000), query)
+            let requests = stack.client.searchRequests.dropFirst(start)
+            XCTAssertFalse(requests.contains(where: \.forceFullFuzzy), query)
+        }
     }
 
     func testSuccessfulLoadMorePreservesExistingEvidenceAndAddsCompleteNewEvidence() async throws {

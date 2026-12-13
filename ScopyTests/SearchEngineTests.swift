@@ -1129,10 +1129,26 @@ private func corpusID(_ number: Int) -> UUID {
     UUID(uuidString: String(format: "00000000-0000-4000-8000-%012X", number))!
 }
 
+private typealias Row = TestFixture.HistoryRow
+
+@MainActor
+private extension XCTestCase {
+    func makeFixtureDatabase(_ rows: [Row]) throws -> String {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("scopy-sql-golden-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: directory) }
+        let path = directory.appendingPathComponent("clipboard.db").path
+
+        try TestFixture.seedHistory(rows, at: path)
+        return path
+    }
+}
+
 /// Read-only search scenarios use existing on-disk history. Fixtures run the real migrations
 /// and FTS triggers in one transaction before any engine opens the database.
 @MainActor
-final class SearchCorpusTests: XCTestCase {
+final class SearchWindowTests: XCTestCase {
     func testRecentCutIncludesTheLastEligibleRowWhileFullSearchFindsTheNextOne() async throws {
         // The row just inside the window matches "ab" only in its note. The row just
         // outside would be a stronger hit if Exact accidentally searched one more item.
@@ -1166,7 +1182,10 @@ final class SearchCorpusTests: XCTestCase {
             XCTAssertEqual(result.coverage, .complete)
         }
     }
+}
 
+@MainActor
+final class SearchCorpusTests: XCTestCase {
     private static var heavyRows: [Row] {
         [
             Row(id: corpusID(1), text: "内嵌逐字稿在中间", app: "com.a", t: 1),
@@ -1192,8 +1211,6 @@ final class SearchCorpusTests: XCTestCase {
     /// Short-query paging on hand-built rows: `last_used_at` ties and the relevance prefix cut keep
     /// one order across the SQL scan, the short-query index and the full index, and next pages reread
     /// after a commit.
-
-    private typealias Row = TestFixture.HistoryRow
 
     private static let sameTimeRows: [Row] = [
         Row(id: corpusID(1), text: "xxab", app: "com.a", t: 300),
@@ -1490,17 +1507,6 @@ final class SearchCorpusTests: XCTestCase {
                 }
             }
         }
-    }
-
-    private func makeFixtureDatabase(_ rows: [Row]) throws -> String {
-        let directory = FileManager.default.temporaryDirectory
-            .appendingPathComponent("scopy-sql-golden-\(UUID().uuidString)")
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        addTeardownBlock { try? FileManager.default.removeItem(at: directory) }
-        let path = directory.appendingPathComponent("clipboard.db").path
-
-        try TestFixture.seedHistory(rows, at: path)
-        return path
     }
 
     // MARK: - Full Index Cold Build
