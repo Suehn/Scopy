@@ -2,7 +2,7 @@
 doc_type: portal
 status: active
 owner: maintainers
-last_reviewed: 2026-09-05
+last_reviewed: 2026-12-13
 canonical: true
 ---
 
@@ -12,8 +12,8 @@ Per-release profiles live here when a release merits its own comparison document
 
 ## Current Coverage
 
-- Latest profile file: [v0.80.1-profile.md](./v0.80.1-profile.md)
-- Latest release without dedicated profile: `v0.84.0` (its evidence is in the release note, the release runbook section "2026-10-18 v0.84.0 Release Gates", and PRs #17 and #18)
+- Latest profile file: [v0.87.0-profile.md](./v0.87.0-profile.md)
+- Latest release without a dedicated profile: [v0.86.0](../../releases/history/v0.86.0.md)
 
 ## Rule
 

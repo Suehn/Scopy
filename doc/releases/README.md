@@ -2,7 +2,7 @@
 doc_type: portal
 status: active
 owner: maintainers
-last_reviewed: 2026-09-05
+last_reviewed: 2026-12-13
 canonical: true
 ---
 
@@ -20,16 +20,17 @@ This page is the human-facing index for current release state. Automation should
 ## Current Release
 
 <!-- release-current:start -->
-- Version: `v0.86.0`
-- Date: `2026-10-28`
-- Release note: [v0.86.0](./history/v0.86.0.md)
+- Version: `v0.87.0`
+- Date: `2026-12-13`
+- Release note: [v0.87.0](./history/v0.87.0.md)
 - Changelog: [CHANGELOG.md](./CHANGELOG.md)
-- Profile doc: `none`
+- Profile doc: [v0.87.0 profile](../perf/release-profiles/v0.87.0-profile.md)
 <!-- release-current:end -->
 
 ## Recent Releases
 
 <!-- release-recent:start -->
+- `2026-12-13` [v0.87.0](./history/v0.87.0.md) - Keep deep scrolling smooth and reduce the wait for copied text, history and search results
 - `2026-10-28` [v0.86.0](./history/v0.86.0.md) - Synchronize history snapshots, preserve recopied items, and share frozen preview and export documents
 - `2026-10-25` [v0.85.0](./history/v0.85.0.md) - Clarify capture, history and preview ownership, streamline search and rendering, and adopt Swift 6 while keeping macOS 14 support
 - `2026-10-18` [v0.84.0](./history/v0.84.0.md) - Rank and highlight fuzzy matches by their contiguous phrase, and score fuzzy subsequence queries up to 2x faster
@@ -42,7 +43,6 @@ This page is the human-facing index for current release state. Automation should
 - `2026-09-11` [v0.80.6](./history/v0.80.6.md) - Keep multiple resizable previews with quiet unified controls and responsive reading layout
 - `2026-09-11` [v0.80.5](./history/v0.80.5.md) - Discover and cache website icons across Markdown links, citations and source cards
 - `2026-09-05` [v0.80.3](./history/v0.80.3.md) - Preserve Chinese tables and emphasis when capturing ChatGPT copies
-- `2026-09-05` [v0.80.2](./history/v0.80.2.md) - Fix Chinese emphasis and single-dollar math while simplifying capture tests
 <!-- release-recent:end -->
 
 ## Full History
