@@ -8,10 +8,10 @@ runbook_doc: doc/current/release-runbook.md
 spec_doc: doc/current/product-spec.md
 development_doc: doc/current/development-guide.md
 architecture_doc: doc/current/architecture.md
-last_verified_at: 2026-12-13T19:14:02+08:00
+last_verified_at: 2026-12-13T19:24:14+08:00
 summary: Ship a universal Intel and Apple silicon build of the history, search and capture improvements
 verification:
-  release_status: candidate
+  release_status: published_and_installed
   build: pass_local_debug_and_release
   test_unit: pass_820_strict_native_tests
   renderer: pass_219_tests_and_bundled_assets
@@ -23,3 +23,10 @@ verification:
   docs_validate: pass
   release_validate: pass
   local_ui: pass_mixed_scrolling_typing_keyboard_notes_preview_pins_settings_delete_and_restart
+  global_hotkey_input: pass_two_synthetic_events_query_restored
+  local_xcuitest: not_run_system_authentication_constraint
+  hosted_ci: pass_49102670531_820_tests
+  test_tsan: pass_49102670434_813_tests
+  publication: pass_dmg_sparkle_signature_checksum_both_casks_installed_0_87_1_build_776
+  external_tap_sync: automatic_job_failed_repaired_with_commit_5ab1084
+  installed_data: pass_10678_original_items_14_fields_and_sqlite_quick_check
