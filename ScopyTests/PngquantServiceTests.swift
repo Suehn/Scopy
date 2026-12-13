@@ -1,3 +1,4 @@
+import AppKit
 import CoreGraphics
 import Darwin
 import Foundation
@@ -48,23 +49,11 @@ final class PngquantServiceTests: XCTestCase {
     }
 
     func testFileModeTimeoutTerminatesProcessAndRemovesPartialOutput() async throws {
-        let binary = try makeExecutable(
-            named: "hang-file",
-            script: """
-            #!/bin/sh
-            output=""
-            while [ "$#" -gt 0 ]; do
-                if [ "$1" = "--output" ]; then
-                    shift
-                    output="$1"
-                fi
-                shift
-            done
-            [ -n "$output" ] && /usr/bin/printf partial > "$output"
-            trap 'exit 0' TERM
-            while :; do :; done
-            """
-        )
+        let binary = try outputScript("hang-file", """
+        printf partial > "$output"
+        trap 'exit 0' TERM
+        while :; do :; done
+        """)
         let imageURL = directory.appendingPathComponent("source.png")
         try Self.pngData.write(to: imageURL)
 
@@ -80,8 +69,7 @@ final class PngquantServiceTests: XCTestCase {
         }
 
         XCTAssertEqual(try Data(contentsOf: imageURL), Self.pngData)
-        let names = try FileManager.default.contentsOfDirectory(atPath: directory.path)
-        XCTAssertFalse(names.contains(where: { $0.contains(".pngquant-") }))
+        XCTAssertEqual(try directoryEntries(), [imageURL.lastPathComponent, binary.lastPathComponent])
     }
 
     func testCancellationTerminatesRunningProcessAndSurfacesTypedError() async throws {
@@ -94,18 +82,19 @@ final class PngquantServiceTests: XCTestCase {
                 if [ "$1" = "--" ]; then shift; input="$1"; fi
                 shift
             done
-            /usr/bin/printf '%s' "$$" > "$0.pid.tmp"
+            printf '%s' "$$" > "$0.pid.tmp"
             /bin/mv "$0.pid.tmp" "$0.pid"
-            /usr/bin/printf '%s' "$input" > "$0.input"
-            trap '[ -f "$input" ] && /usr/bin/touch "$0.input-survived"; exit 0' TERM
-            /usr/bin/touch "$0.started"
+            printf '%s' "$input" > "$0.input"
+            trap '[ -f "$input" ] && : > "$0.input-survived"; exit 0' TERM
+            : > "$0.started"
             while :; do :; done
             """
         )
         let startedMarker = URL(fileURLWithPath: binary.path + ".started")
-        let configured = options(binary: binary, timeout: 60)
+        let configured = options(binary: binary)
         let task = Self.startCompressionTask(options: configured)
 
+        defer { task.cancel() }
         try await waitForFile(startedMarker)
         let cancelledAt = Date()
         task.cancel()
@@ -131,11 +120,12 @@ final class PngquantServiceTests: XCTestCase {
         let binary = try makeExecutable(named: "ignore-term", script: """
         #!/bin/sh
         trap '' TERM
-        /usr/bin/printf '%s' "$$" > "$0.pid.tmp"
+        printf '%s' "$$" > "$0.pid.tmp"
         /bin/mv "$0.pid.tmp" "$0.pid"
         while :; do :; done
         """)
-        let task = Self.startCompressionTask(options: options(binary: binary, timeout: 60))
+        let task = Self.startCompressionTask(options: options(binary: binary))
+        defer { task.cancel() }
         try await waitForFile(URL(fileURLWithPath: binary.path + ".pid"))
         let pid = try XCTUnwrap(Int32(String(contentsOfFile: binary.path + ".pid", encoding: .utf8)))
         task.cancel()
@@ -150,13 +140,16 @@ final class PngquantServiceTests: XCTestCase {
 
     func testAlreadyCancelledTaskNeverLaunchesProcess() async throws {
         let binary = try makeExecutable(named: "must-not-start", script: "#!/bin/sh\n/usr/bin/touch \"$0.started\"\n")
-        let configured = options(binary: binary, timeout: 2)
+        let configured = options(binary: binary)
         let pngData = Self.pngData
-        let task = Task.detached(priority: .utility) {
-            try? await Task.sleep(nanoseconds: 60_000_000_000)
-            return try await PngquantService.compressPNGData(pngData, options: configured)
+        // The main actor cannot start the child until this synchronous closure exits.
+        let task = await MainActor.run {
+            let task = Task { @MainActor in
+                try await PngquantService.compressPNGData(pngData, options: configured)
+            }
+            task.cancel()
+            return task
         }
-        task.cancel()
         await expectError({ try await task.value }) { error in
             guard case PngquantService.PngquantError.cancelled = error else {
                 return XCTFail("Expected cancellation, got \(error)")
@@ -166,76 +159,44 @@ final class PngquantServiceTests: XCTestCase {
     }
 
     func testLargeStderrDoesNotBlockSuccessfulOutputCollection() async throws {
-        let binary = try makeExecutable(
-            named: "large-stderr",
-            script: """
-            #!/bin/sh
-            output=""
-            while [ "$#" -gt 0 ]; do
-                if [ "$1" = "--output" ]; then
-                    shift
-                    output="$1"
-                fi
-                shift
-            done
-            /usr/bin/head -c 262144 /dev/zero >&2
-            /usr/bin/printf '\\211PNG\\r\\n\\032\\n' > "$output"
-            """
-        )
+        let binary = try outputScript("large-stderr", """
+        /usr/bin/head -c 262144 /dev/zero >&2
+        printf '\\211PNG\\r\\n\\032\\n' > "$output"
+        """)
         let output = try await PngquantService.compressPNGData(
             Self.pngData,
-            options: options(binary: binary, timeout: 2)
+            options: options(binary: binary)
         )
         XCTAssertEqual(output, Data(Self.pngData.prefix(8)))
     }
 
-    func testDataModePassesInputFileAndCollectsOutputFile() async throws {
-        let binary = try makeExecutable(
-            named: "copy-input",
-            script: """
-            #!/bin/sh
-            output=""
-            input=""
-            while [ "$#" -gt 0 ]; do
-                case "$1" in
-                    --output) shift; output="$1" ;;
-                    --) shift; input="$1" ;;
-                esac
-                shift
-            done
-            /bin/cp "$input" "$output"
-            """
-        )
-        let output = try await PngquantService.compressPNGData(
-            Self.pngData,
-            options: options(binary: binary, timeout: 2)
-        )
-        XCTAssertEqual(output, Self.pngData)
-    }
+    func testDataAndFileCopiesCompressRealPNGWithoutChangingTheSource() async throws {
+        let original = try Self.sourcePNG()
+        let input = directory.appendingPathComponent("source.png")
+        let output = directory.appendingPathComponent("optimized.png")
+        try original.write(to: input)
 
-    func testPAMHeaderHasFixedLengthAndParsableFields() {
-        for (width, height) in [(1, 1), (2160, 29511), (1_000_000, 7)] {
-            let header = PngquantService.pamHeader(width: width, height: height)
-            XCTAssertEqual(header.count, PngquantService.pamHeaderLength, "\(width)x\(height)")
-            let text = String(decoding: header, as: UTF8.self)
-            XCTAssertTrue(text.hasPrefix("P7\nWIDTH \(width)\nHEIGHT \(height)\nDEPTH 4\nMAXVAL 255\nTUPLTYPE RGB_ALPHA\n#"))
-            XCTAssertTrue(text.hasSuffix("\nENDHDR\n"))
-        }
+        let bytes = try await PngquantService.compressPNGData(original, options: bundled)
+        try assertCompressed(bytes, from: original)
+        let created = try await PngquantService.compressPNGFile(input, to: output, options: bundled)
+        XCTAssertTrue(created)
+        try assertCompressed(Data(contentsOf: output), from: original)
+        XCTAssertEqual(try Data(contentsOf: input), original)
     }
 
     func testPAMFileRoundTripsThroughBundledPngquant() async throws {
-        let bundled = URL(fileURLWithPath: #filePath)
-            .deletingLastPathComponent().deletingLastPathComponent()
-            .appendingPathComponent("Scopy/Resources/Tools/pngquant")
-        try XCTSkipUnless(FileManager.default.isExecutableFile(atPath: bundled.path), "bundled pngquant not present")
         let image = try Self.flattenedOnWhite(try Self.makeTestImage(width: 64, height: 48))
         let pixels = Self.rgba(of: image)
-        var pam = PngquantService.pamHeader(width: 64, height: 48)
+        var pam = PngquantService.pamHeader(width: image.width, height: image.height)
+        // A trim rewrites the header in place, even when the dimensions lose digits.
+        let trimmed = PngquantService.pamHeader(width: 1, height: 1)
+        let tall = PngquantService.pamHeader(width: 2160, height: 29511)
+        XCTAssertEqual([pam.count, trimmed.count, tall.count], Array(repeating: PngquantService.pamHeaderLength, count: 3))
         pam.append(contentsOf: pixels)
         let url = directory.appendingPathComponent("bitmap.pam")
         try pam.write(to: url)
 
-        let result = try await PngquantService.compressPAMFile(url, options: options(binary: bundled, timeout: 10))
+        let result = try await PngquantService.compressPAMFile(url, options: bundled)
         let png = try XCTUnwrap(result)
         XCTAssertTrue(PngquantService.isLikelyPNG(png))
 
@@ -246,117 +207,64 @@ final class PngquantServiceTests: XCTestCase {
         XCTAssertEqual(Self.rgba(of: decoded), pixels)
     }
 
-    func testExit98And99PreserveNoChangeSemanticsForStdinAndFileModes() async throws {
+    func testExit98And99DiscardPartialOutputForDataAndFiles() async throws {
         for exitCode in [98, 99] {
-            let binary = try makeExecutable(
-                named: "exit-\(exitCode)",
-                script: """
-                #!/bin/sh
-                output=""
-                while [ "$#" -gt 0 ]; do
-                    if [ "$1" = "--output" ]; then
-                        shift
-                        output="$1"
-                    fi
-                    shift
-                done
-                if [ -n "$output" ]; then
-                    /usr/bin/printf partial > "$output"
-                else
-                    /usr/bin/printf '\\211PNG\\r\\n\\032\\nDIFFERENT'
-                fi
-                exit \(exitCode)
-                """
-            )
-            let configured = options(binary: binary, timeout: 2)
-
+            let binary = try outputScript("exit-\(exitCode)", "printf partial > \"$output\"\nexit \(exitCode)")
+            let configured = options(binary: binary)
             let output = try await PngquantService.compressPNGData(Self.pngData, options: configured)
-            XCTAssertEqual(output, Self.pngData, "Exit \(exitCode) must ignore re-encoded stdout bytes")
+            XCTAssertEqual(output, Self.pngData, "Exit \(exitCode) must ignore partial output")
 
             let imageURL = directory.appendingPathComponent("unchanged-\(exitCode).png")
             try Self.pngData.write(to: imageURL)
+            let before = try directoryEntries()
             let replaced = try await PngquantService.compressPNGFileInPlace(imageURL, options: configured)
             XCTAssertFalse(replaced)
             XCTAssertEqual(try Data(contentsOf: imageURL), Self.pngData)
-            let names = try FileManager.default.contentsOfDirectory(atPath: directory.path)
-            XCTAssertFalse(names.contains(where: { $0.hasPrefix("unchanged-\(exitCode).png.pngquant-") }))
+            XCTAssertEqual(try directoryEntries(), before)
         }
     }
 
-    func testFileModeAtomicallyReplacesOriginalOnSuccess() async throws {
-        let replacementData = Data(Self.pngData.prefix(16))
-        let binary = try makeFileModeExecutable(
-            named: "successful-file-output",
-            replacementData: replacementData
-        )
-        let imageURL = directory.appendingPathComponent("replace-success.png")
-        try Self.pngData.write(to: imageURL)
-
-        let replaced = try await PngquantService.compressPNGFileInPlace(
-            imageURL,
-            options: options(binary: binary, timeout: 2)
-        )
-        XCTAssertTrue(replaced)
-
-        XCTAssertEqual(try Data(contentsOf: imageURL), replacementData)
-        let names = try FileManager.default.contentsOfDirectory(atPath: directory.path)
-        XCTAssertFalse(names.contains(where: { $0.contains(".pngquant-") }))
-    }
-
-    func testSeparateFileOutputPreservesInputAndRejectsEmptyOrNonRegularOutput() async throws {
-        let input = directory.appendingPathComponent("immutable.png")
-        try Self.pngData.write(to: input)
-        let replacement = Data(Self.pngData.prefix(16))
-        let successful = try makeFileModeExecutable(named: "separate-output", replacementData: replacement)
-        let output = directory.appendingPathComponent("compressed.png")
-        let created = try await PngquantService.compressPNGFile(input, to: output, options: options(binary: successful, timeout: 2))
-        XCTAssertTrue(created)
-        XCTAssertEqual(try Data(contentsOf: input), Self.pngData)
-        XCTAssertEqual(try Data(contentsOf: output), replacement)
-
-        for (name, command) in [("empty", ": > \"$output\""), ("directory", "/bin/mkdir \"$output\""), ("symlink", "/bin/ln -s \"$0\" \"$output\"")] {
-            let binary = try makeExecutable(named: name, script: """
-            #!/bin/sh
-            while [ "$#" -gt 0 ]; do
-                if [ "$1" = "--output" ]; then shift; output="$1"; fi
-                shift
-            done
-            \(command)
-            """)
-            let invalidOutput = directory.appendingPathComponent(name + ".png")
-            let created = try await PngquantService.compressPNGFile(input, to: invalidOutput, options: options(binary: binary, timeout: 2))
-            XCTAssertFalse(created, name)
-            XCTAssertFalse(FileManager.default.fileExists(atPath: invalidOutput.path), name)
-            XCTAssertEqual(try Data(contentsOf: input), Self.pngData)
-        }
-    }
-
-    func testFileModeReplacementFailurePreservesOriginalAndCleansTemporaryOutput() async throws {
-        let binary = try makeFileModeExecutable(
-            named: "failed-file-replacement",
-            replacementData: Data(Self.pngData.prefix(16))
-        )
-        let imageURL = directory.appendingPathComponent("replace-failure.png")
-        try Self.pngData.write(to: imageURL)
-
+    func testFailedAtomicReplacementPreservesOriginalAndAllowsRetry() async throws {
+        let original = try Self.sourcePNG()
+        let image = directory.appendingPathComponent("retry.png")
+        try original.write(to: image)
+        let before = try directoryEntries()
+        var attemptedReplacement = false
         await expectError({
-            try await PngquantService.compressPNGFileInPlace(
-                imageURL,
-                options: options(binary: binary, timeout: 2),
-                replaceOutputAtomically: { _, _ in
-                    throw NSError(domain: NSPOSIXErrorDomain, code: Int(EACCES))
-                }
-            )
+            try await PngquantService.compressPNGFileInPlace(image, options: bundled) { temporary, destination in
+                attemptedReplacement = true
+                XCTAssertEqual(destination, image)
+                XCTAssertEqual(try Data(contentsOf: image), original)
+                try assertCompressed(Data(contentsOf: temporary), from: original)
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(EACCES))
+            }
         }) { error in
             guard case PngquantService.PngquantError.failed(let exitCode, _) = error else {
                 return XCTFail("Expected typed replacement failure, got \(error)")
             }
             XCTAssertEqual(exitCode, -1)
         }
+        XCTAssertTrue(attemptedReplacement)
+        XCTAssertEqual(try Data(contentsOf: image), original)
+        XCTAssertEqual(try directoryEntries(), before)
 
-        XCTAssertEqual(try Data(contentsOf: imageURL), Self.pngData)
-        let names = try FileManager.default.contentsOfDirectory(atPath: directory.path)
-        XCTAssertFalse(names.contains(where: { $0.contains(".pngquant-") }))
+        let replaced = try await PngquantService.compressPNGFileInPlace(image, options: bundled)
+        XCTAssertTrue(replaced)
+        try assertCompressed(Data(contentsOf: image), from: original)
+        XCTAssertEqual(try directoryEntries(), before)
+    }
+
+    func testSeparateFileOutputRejectsEmptyOrNonRegularOutput() async throws {
+        let input = directory.appendingPathComponent("immutable.png")
+        try Self.pngData.write(to: input)
+        for (name, command) in [("empty", ": > \"$output\""), ("directory", "/bin/mkdir \"$output\""), ("symlink", "/bin/ln -s \"$0\" \"$output\"")] {
+            let binary = try outputScript(name, command)
+            let invalidOutput = directory.appendingPathComponent(name + ".png")
+            let created = try await PngquantService.compressPNGFile(input, to: invalidOutput, options: options(binary: binary))
+            XCTAssertFalse(created, name)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: invalidOutput.path), name)
+            XCTAssertEqual(try Data(contentsOf: input), Self.pngData)
+        }
     }
 
     private func expectError<T>(_ operation: () async throws -> T, verify: (Error) -> Void) async {
@@ -378,30 +286,48 @@ final class PngquantServiceTests: XCTestCase {
         return url
     }
 
-    private func makeFileModeExecutable(
-        named name: String,
-        replacementData: Data
-    ) throws -> URL {
-        let executable = try makeExecutable(
-            named: name,
-            script: """
-            #!/bin/sh
-            output=""
-            while [ "$#" -gt 0 ]; do
-                if [ "$1" = "--output" ]; then
-                    shift
-                    output="$1"
-                fi
-                shift
-            done
-            /bin/cp "$0.replacement" "$output"
-            """
-        )
-        try replacementData.write(to: URL(fileURLWithPath: executable.path + ".replacement"))
-        return executable
+    private var bundled: PngquantService.Options {
+        let executable = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("Scopy/Resources/Tools/pngquant")
+        return options(binary: executable)
     }
 
-    private func options(binary: URL, timeout: TimeInterval) -> PngquantService.Options {
+    private static func sourcePNG() throws -> Data {
+        let image = try flattenedOnWhite(makeTestImage(width: 256, height: 192))
+        return try XCTUnwrap(NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:]))
+    }
+
+    private func assertCompressed(_ result: Data, from original: Data, file: StaticString = #filePath, line: UInt = #line) throws {
+        func decode(_ data: Data) throws -> CGImage {
+            let source = try XCTUnwrap(CGImageSourceCreateWithData(data as CFData, nil), file: file, line: line)
+            return try XCTUnwrap(CGImageSourceCreateImageAtIndex(source, 0, nil), file: file, line: line)
+        }
+        let input = try decode(original)
+        let output = try decode(result)
+        XCTAssertLessThan(result.count, original.count, file: file, line: line)
+        XCTAssertEqual(output.width, input.width, file: file, line: line)
+        XCTAssertEqual(output.height, input.height, file: file, line: line)
+        XCTAssertTrue(Self.rgba(of: input) == Self.rgba(of: output), "Three flat colors should survive quantization", file: file, line: line)
+    }
+
+    private func directoryEntries() throws -> Set<String> {
+        Set(try FileManager.default.contentsOfDirectory(atPath: directory.path))
+    }
+
+    private func outputScript(_ name: String, _ action: String) throws -> URL {
+        try makeExecutable(named: name, script: """
+        #!/bin/sh
+        while [ "$#" -gt 0 ]; do
+            if [ "$1" = "--output" ]; then shift; output="$1"; break; fi
+            shift
+        done
+        test -n "$output" || exit 17
+        \(action)
+        """)
+    }
+
+    private func options(binary: URL, timeout: TimeInterval = PngquantService.Options.defaultProcessTimeoutSeconds) -> PngquantService.Options {
         PngquantService.Options(
             binaryPath: binary.path,
             qualityMin: 50,
