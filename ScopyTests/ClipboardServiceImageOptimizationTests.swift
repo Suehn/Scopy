@@ -42,37 +42,12 @@ final class ClipboardServiceImageOptimizationTests: XCTestCase {
     }
 
     func testSuccessfulOptimizationProofMatchesPersistedAndEmittedHash() async throws {
-        let fixture = try await startFixture(
-            compressorScript: """
-            #!/bin/sh
-            output=""
-            input=""
-            while [ "$#" -gt 0 ]; do
-                case "$1" in
-                    --output) shift; output="$1" ;;
-                    --) shift; input="$1" ;;
-                esac
-                shift
-            done
-            /bin/dd if="$input" of="$output" bs=1 count=8 2>/dev/null
-            """
-        )
-        let contentUpdated = expectation(description: "optimized content event")
-        var emittedItem: ClipboardItemDTO?
-        let eventTask = Task { @MainActor in
-            for await event in fixture.service.eventStream {
-                guard case .history(let committed) = event,
-                      case .itemsChanged(let items, kind: .content) = committed.change,
-                      let item = items.first(where: { $0.id == fixture.itemID }) else { continue }
-                emittedItem = item
-                contentUpdated.fulfill()
-                return
-            }
-        }
-        defer { eventTask.cancel() }
+        let fixture = try await startFixture()
 
         let outcome = try await fixture.service.optimizeImage(itemID: fixture.itemID)
-        await fulfillment(of: [contentUpdated], timeout: 2)
+        let updates = try await contentUpdates(fixture)
+        XCTAssertEqual(updates.count, 1)
+        let emittedItem = try XCTUnwrap(updates.first)
 
         XCTAssertEqual(outcome.result, .optimized)
         let resultingHash = try XCTUnwrap(outcome.resultingContentHash)
@@ -86,31 +61,19 @@ final class ClipboardServiceImageOptimizationTests: XCTestCase {
         )
         XCTAssertEqual(persistedItem.contentHash, resultingHash)
         XCTAssertEqual(persistedItem.sizeBytes, outcome.optimizedBytes)
-        XCTAssertEqual(emittedItem?.contentHash, resultingHash)
-        XCTAssertEqual(emittedItem?.sizeBytes, outcome.optimizedBytes)
+        XCTAssertEqual(emittedItem.contentHash, resultingHash)
+        XCTAssertEqual(emittedItem.sizeBytes, outcome.optimizedBytes)
     }
 
     func testNoChangeOutcomeHasNoResultingContentProof() async throws {
-        let fixture = try await startFixture(
-            compressorScript: """
-            #!/bin/sh
-            output=""
-            input=""
-            while [ "$#" -gt 0 ]; do
-                case "$1" in
-                    --output) shift; output="$1" ;;
-                    --) shift; input="$1" ;;
-                esac
-                shift
-            done
-            /bin/cp "$input" "$output"
-            """
-        )
+        let fixture = try await startFixture(compressorScript: Self.compressor(action: #"exec /bin/cp "$input" "$output""#))
 
         let outcome = try await fixture.service.optimizeImage(itemID: fixture.itemID)
 
         XCTAssertEqual(outcome.result, .noChange)
         XCTAssertNil(outcome.resultingContentHash)
+        let updates = try await contentUpdates(fixture)
+        XCTAssertTrue(updates.isEmpty)
         let persistedItems = try await fixture.service.fetchRecent(limit: 10, offset: 0)
         let persistedItem = try XCTUnwrap(
             persistedItems.first(where: { $0.id == fixture.itemID })
@@ -119,12 +82,7 @@ final class ClipboardServiceImageOptimizationTests: XCTestCase {
     }
 
     func testFailedOutcomeHasNoResultingContentProof() async throws {
-        let fixture = try await startFixture(
-            compressorScript: """
-            #!/bin/sh
-            exit 17
-            """
-        )
+        let fixture = try await startFixture(compressorScript: "#!/bin/sh\nexit 17")
 
         let outcome = try await fixture.service.optimizeImage(itemID: fixture.itemID)
 
@@ -132,6 +90,8 @@ final class ClipboardServiceImageOptimizationTests: XCTestCase {
             return XCTFail("Expected failed optimization outcome")
         }
         XCTAssertNil(outcome.resultingContentHash)
+        let updates = try await contentUpdates(fixture)
+        XCTAssertTrue(updates.isEmpty)
         let persistedItems = try await fixture.service.fetchRecent(limit: 10, offset: 0)
         let persistedItem = try XCTUnwrap(
             persistedItems.first(where: { $0.id == fixture.itemID })
@@ -140,23 +100,12 @@ final class ClipboardServiceImageOptimizationTests: XCTestCase {
     }
 
     func testInlineOptimizationLosesSameIDPayloadRaceWithoutPublishingStaleBytes() async throws {
-        let fixture = try await startFixture(compressorScript: Self.blockingInlineCompressorScript)
-        let noContentUpdate = expectation(description: "no stale content event")
-        noContentUpdate.isInverted = true
-        let eventTask = Task { @MainActor in
-            for await event in fixture.service.eventStream {
-                guard case .history(let committed) = event,
-                      case .itemsChanged(let items, kind: .content) = committed.change,
-                      items.contains(where: { $0.id == fixture.itemID }) else { continue }
-                noContentUpdate.fulfill()
-                return
-            }
-        }
-        defer { eventTask.cancel() }
+        let fixture = try await startFixture(compressorScript: Self.compressor(blocked: true))
 
         let optimization = Task {
             try await fixture.service.optimizeImage(itemID: fixture.itemID)
         }
+        defer { try? Data().write(to: fixture.compressorGateURL) }
         try await waitForFile(fixture.compressorReadyURL)
 
         let replacementData = Self.makePNGFixtureData(fillByte: 0x3C)
@@ -183,7 +132,8 @@ final class ClipboardServiceImageOptimizationTests: XCTestCase {
         XCTAssertEqual(persisted.contentHash, replacementHash)
         XCTAssertEqual(persisted.rawData, replacementData)
         await competingStorage.close()
-        await fulfillment(of: [noContentUpdate], timeout: 0.2)
+        let updates = try await contentUpdates(fixture)
+        XCTAssertTrue(updates.isEmpty, "The losing optimization published stale content")
     }
 
     func testExternalOptimizationLosesSameIDPayloadRaceWithoutMutatingSharedFiles() async throws {
@@ -192,26 +142,15 @@ final class ClipboardServiceImageOptimizationTests: XCTestCase {
             totalByteCount: StorageService.externalStorageThreshold + 1_024
         )
         let fixture = try await startFixture(
-            compressorScript: Self.blockingExternalCompressorScript,
+            compressorScript: Self.compressor(blocked: true),
             originalData: originalData
         )
         let originalURL = URL(fileURLWithPath: try XCTUnwrap(fixture.storageRef))
-        let noContentUpdate = expectation(description: "no stale external content event")
-        noContentUpdate.isInverted = true
-        let eventTask = Task { @MainActor in
-            for await event in fixture.service.eventStream {
-                guard case .history(let committed) = event,
-                      case .itemsChanged(let items, kind: .content) = committed.change,
-                      items.contains(where: { $0.id == fixture.itemID }) else { continue }
-                noContentUpdate.fulfill()
-                return
-            }
-        }
-        defer { eventTask.cancel() }
 
         let optimization = Task {
             try await fixture.service.optimizeImage(itemID: fixture.itemID)
         }
+        defer { try? Data().write(to: fixture.compressorGateURL) }
         try await waitForFile(fixture.compressorReadyURL)
 
         let replacementData = Self.makePNGFixtureData(fillByte: 0x6D, totalByteCount: originalData.count)
@@ -257,7 +196,8 @@ final class ClipboardServiceImageOptimizationTests: XCTestCase {
         )
         XCTAssertEqual(remainingNames, Set([originalURL.lastPathComponent, replacementURL.lastPathComponent]))
         await competingStorage.close()
-        await fulfillment(of: [noContentUpdate], timeout: 0.2)
+        let updates = try await contentUpdates(fixture)
+        XCTAssertTrue(updates.isEmpty, "The losing optimization published stale content")
     }
 
     func testExternalOptimizationPublishesNewImmutableUUIDPayloadAndLeavesOriginalForCleanup() async throws {
@@ -265,33 +205,13 @@ final class ClipboardServiceImageOptimizationTests: XCTestCase {
             fillByte: 0xA5,
             totalByteCount: StorageService.externalStorageThreshold + 1_024
         )
-        let fixture = try await startFixture(
-            compressorScript: Self.blockingExternalCompressorScript,
-            originalData: originalData
-        )
+        let fixture = try await startFixture(originalData: originalData)
         let originalURL = URL(fileURLWithPath: try XCTUnwrap(fixture.storageRef))
-        let contentUpdated = expectation(description: "optimized external content event")
-        var emittedItem: ClipboardItemDTO?
-        let eventTask = Task { @MainActor in
-            for await event in fixture.service.eventStream {
-                guard case .history(let committed) = event,
-                      case .itemsChanged(let items, kind: .content) = committed.change,
-                      let item = items.first(where: { $0.id == fixture.itemID }) else { continue }
-                emittedItem = item
-                contentUpdated.fulfill()
-                return
-            }
-        }
-        defer { eventTask.cancel() }
 
-        let optimization = Task {
-            try await fixture.service.optimizeImage(itemID: fixture.itemID)
-        }
-        try await waitForFile(fixture.compressorReadyURL)
-        try Data().write(to: fixture.compressorGateURL)
-
-        let outcome = try await optimization.value
-        await fulfillment(of: [contentUpdated], timeout: 2)
+        let outcome = try await fixture.service.optimizeImage(itemID: fixture.itemID)
+        let updates = try await contentUpdates(fixture)
+        XCTAssertEqual(updates.count, 1)
+        let emittedItem = try XCTUnwrap(updates.first)
         XCTAssertEqual(outcome.result, .optimized)
         let resultingHash = try XCTUnwrap(outcome.resultingContentHash)
         let expectedOptimizedData = Data(originalData.prefix(8))
@@ -311,31 +231,18 @@ final class ClipboardServiceImageOptimizationTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: originalURL), originalData)
         XCTAssertEqual(persisted.contentHash, resultingHash)
         XCTAssertEqual(persisted.sizeBytes, expectedOptimizedData.count)
-        XCTAssertEqual(emittedItem?.storageRef, optimizedURL.path)
-        XCTAssertEqual(emittedItem?.contentHash, resultingHash)
-        XCTAssertEqual(emittedItem?.sizeBytes, expectedOptimizedData.count)
+        XCTAssertEqual(emittedItem.storageRef, optimizedURL.path)
+        XCTAssertEqual(emittedItem.contentHash, resultingHash)
+        XCTAssertEqual(emittedItem.sizeBytes, expectedOptimizedData.count)
     }
 
     func testInlineOptimizationPreservesConcurrentMetadataInPersistedAndEmittedItem() async throws {
-        let fixture = try await startFixture(compressorScript: Self.blockingInlineCompressorScript)
-        let optimizedHash = ClipboardMonitor.computeHashStatic(Data(fixture.originalData.prefix(8)))
-        let contentUpdated = expectation(description: "optimized content event")
-        var emittedItem: ClipboardItemDTO?
-        let eventTask = Task { @MainActor in
-            for await event in fixture.service.eventStream {
-                guard case .history(let committed) = event,
-                      case .itemsChanged(let items, kind: .content) = committed.change,
-                      let item = items.first(where: { $0.id == fixture.itemID && $0.contentHash == optimizedHash }) else { continue }
-                emittedItem = item
-                contentUpdated.fulfill()
-                return
-            }
-        }
-        defer { eventTask.cancel() }
+        let fixture = try await startFixture(compressorScript: Self.compressor(blocked: true))
 
         let optimization = Task {
             try await fixture.service.optimizeImage(itemID: fixture.itemID)
         }
+        defer { try? Data().write(to: fixture.compressorGateURL) }
         try await waitForFile(fixture.compressorReadyURL)
 
         try await fixture.service.updateNote(itemID: fixture.itemID, note: "concurrent note")
@@ -343,23 +250,26 @@ final class ClipboardServiceImageOptimizationTests: XCTestCase {
         try Data().write(to: fixture.compressorGateURL)
 
         let outcome = try await optimization.value
-        await fulfillment(of: [contentUpdated], timeout: 2)
+        let updates = try await contentUpdates(fixture)
         XCTAssertEqual(outcome.result, .optimized)
+        let optimizedHash = try XCTUnwrap(outcome.resultingContentHash)
+        XCTAssertEqual(updates.map(\.contentHash), [fixture.originalHash, optimizedHash])
+        XCTAssertEqual(updates.map(\.note), ["concurrent note", "concurrent note"])
+        XCTAssertEqual(updates.map(\.isPinned), [false, true])
 
         let persistedItems = try await fixture.service.fetchRecent(limit: 10, offset: 0)
         let persisted = try XCTUnwrap(persistedItems.first(where: { $0.id == fixture.itemID }))
         XCTAssertEqual(persisted.note, "concurrent note")
         XCTAssertTrue(persisted.isPinned)
-        XCTAssertEqual(emittedItem?.note, "concurrent note")
-        XCTAssertEqual(emittedItem?.isPinned, true)
-        XCTAssertEqual(emittedItem?.contentHash, outcome.resultingContentHash)
+        XCTAssertEqual(persisted.contentHash, optimizedHash)
     }
 
     func testDuplicateSameIDOptimizationDoesNotLaunchSecondProcess() async throws {
-        let fixture = try await startFixture(compressorScript: Self.blockingInlineCompressorScript)
+        let fixture = try await startFixture(compressorScript: Self.compressor(blocked: true))
         let first = Task {
             try await fixture.service.optimizeImage(itemID: fixture.itemID)
         }
+        defer { try? Data().write(to: fixture.compressorGateURL) }
         try await waitForFile(fixture.compressorReadyURL)
 
         let duplicate = try await fixture.service.optimizeImage(itemID: fixture.itemID)
@@ -375,23 +285,8 @@ final class ClipboardServiceImageOptimizationTests: XCTestCase {
     }
 
     func testAdmissionIsTwoActiveFourQueuedSeventhBusyAndDuplicateDoesNotConsumeSlot() async throws {
-        let fixture = try await startFixture(
-            compressorScript: """
-            #!/bin/sh
-            output=""
-            input=""
-            while [ "$#" -gt 0 ]; do
-                case "$1" in
-                    --output) shift; output="$1" ;;
-                    --) shift; input="$1" ;;
-                esac
-                shift
-            done
-            while [ ! -f "$0.admission-continue" ]; do /bin/sleep 0.01; done
-            /bin/dd if="$input" of="$output" bs=1 count=8 2>/dev/null
-            """
-        )
-        let admissionGateURL = URL(fileURLWithPath: fixture.compressorURL.path + ".admission-continue")
+        let fixture = try await startFixture(compressorScript: Self.compressor(blocked: true))
+        defer { try? Data().write(to: fixture.compressorGateURL) }
 
         let seedStorage = StorageService(databasePath: fixture.databasePath)
         try await seedStorage.open()
@@ -425,7 +320,7 @@ final class ClipboardServiceImageOptimizationTests: XCTestCase {
         {
             guard Date() < admissionDeadline else {
                 XCTFail("Timed out waiting for 2 active + 4 queued, got \(snapshot)")
-                try Data().write(to: admissionGateURL)
+                try Data().write(to: fixture.compressorGateURL)
                 for task in admittedTasks {
                     task.cancel()
                     _ = try? await task.value
@@ -453,7 +348,7 @@ final class ClipboardServiceImageOptimizationTests: XCTestCase {
         let afterSeventh = await fixture.service.imageOptimizationAdmissionSnapshot()
         XCTAssertEqual(afterSeventh, snapshot)
 
-        try Data().write(to: admissionGateURL)
+        try Data().write(to: fixture.compressorGateURL)
         for task in admittedTasks {
             let outcome = try await task.value
             XCTAssertEqual(outcome.result, .optimized)
@@ -466,8 +361,8 @@ final class ClipboardServiceImageOptimizationTests: XCTestCase {
 
     func testPostCASReplacementKeepsTheCommittedEventButSuppressesCurrentPayloadProof() async throws {
         let publicationGate = TestGate()
+        defer { publicationGate.open() }
         let fixture = try await startFixture(
-            compressorScript: Self.blockingInlineCompressorScript,
             imageOptimizationInterlock: { point, _ in
                 guard case .beforeResultValidation = point else { return }
                 await publicationGate.wait()
@@ -475,25 +370,10 @@ final class ClipboardServiceImageOptimizationTests: XCTestCase {
         )
         let replacementData = Self.makePNGFixtureData(fillByte: 0x47)
         let replacementHash = ClipboardMonitor.computeHashStatic(replacementData)
-        let committedOptimization = expectation(description: "original optimization commit event")
-        var emittedItem: ClipboardItemDTO?
-        let eventTask = Task { @MainActor in
-            for await event in fixture.service.eventStream {
-                guard case .history(let committed) = event,
-                      case .itemsChanged(let items, kind: .content) = committed.change,
-                      let item = items.first(where: { $0.id == fixture.itemID }) else { continue }
-                emittedItem = item
-                committedOptimization.fulfill()
-                return
-            }
-        }
-        defer { eventTask.cancel() }
 
         let optimization = Task {
             try await fixture.service.optimizeImage(itemID: fixture.itemID)
         }
-        try await waitForFile(fixture.compressorReadyURL)
-        try Data().write(to: fixture.compressorGateURL)
         await publicationGate.waitForEntry()
 
         let competingStorage = StorageService(databasePath: fixture.databasePath)
@@ -516,16 +396,18 @@ final class ClipboardServiceImageOptimizationTests: XCTestCase {
         let persisted = try XCTUnwrap(persistedResult)
         XCTAssertEqual(persisted.contentHash, replacementHash)
         XCTAssertEqual(persisted.rawData, replacementData)
-        await fulfillment(of: [committedOptimization], timeout: 2)
-        XCTAssertEqual(emittedItem?.contentHash, ClipboardMonitor.computeHashStatic(Data(fixture.originalData.prefix(8))))
-        XCTAssertEqual(emittedItem?.sizeBytes, 8)
+        let updates = try await contentUpdates(fixture)
+        XCTAssertEqual(updates.count, 1)
+        let emittedItem = try XCTUnwrap(updates.first)
+        XCTAssertEqual(emittedItem.contentHash, ClipboardMonitor.computeHashStatic(Data(fixture.originalData.prefix(8))))
+        XCTAssertEqual(emittedItem.sizeBytes, 8)
         await competingStorage.close()
     }
 
     func testPostCASMetadataChangesPublishTheirOwnTransactionValuesInOrder() async throws {
         let resultGate = TestGate()
+        defer { resultGate.open() }
         let fixture = try await startFixture(
-            compressorScript: Self.blockingInlineCompressorScript,
             imageOptimizationInterlock: { point, _ in
                 guard case .beforeResultValidation = point else { return }
                 await resultGate.wait()
@@ -548,8 +430,6 @@ final class ClipboardServiceImageOptimizationTests: XCTestCase {
         defer { eventTask.cancel() }
 
         let optimization = Task { try await fixture.service.optimizeImage(itemID: fixture.itemID) }
-        try await waitForFile(fixture.compressorReadyURL)
-        try Data().write(to: fixture.compressorGateURL)
         await resultGate.waitForEntry()
         try await fixture.service.updateNote(itemID: fixture.itemID, note: "post-CAS note")
         try await fixture.service.pin(itemID: fixture.itemID)
@@ -574,8 +454,8 @@ final class ClipboardServiceImageOptimizationTests: XCTestCase {
             totalByteCount: StorageService.externalStorageThreshold + 1_024
         )
         let postCommitGate = TestGate()
+        defer { postCommitGate.open() }
         let fixture = try await startFixture(
-            compressorScript: Self.blockingExternalCompressorScript,
             originalData: originalData,
             imageOptimizationInterlock: { point, _ in
                 guard case .afterExternalPayloadCommit = point else { return }
@@ -584,26 +464,10 @@ final class ClipboardServiceImageOptimizationTests: XCTestCase {
         )
         let sourceURL = URL(fileURLWithPath: try XCTUnwrap(fixture.storageRef))
         let liveData = Self.makePNGFixtureData(fillByte: 0x6B, totalByteCount: originalData.count)
-        let liveHash = ClipboardMonitor.computeHashStatic(liveData)
-        let contentUpdated = expectation(description: "live payload reconciliation commit")
-        var emittedItem: ClipboardItemDTO?
-        let eventTask = Task { @MainActor in
-            for await event in fixture.service.eventStream {
-                guard case .history(let committed) = event,
-                      case .itemsChanged(let items, kind: .content) = committed.change,
-                      let item = items.first(where: { $0.id == fixture.itemID && $0.contentHash == liveHash }) else { continue }
-                emittedItem = item
-                contentUpdated.fulfill()
-                return
-            }
-        }
-        defer { eventTask.cancel() }
 
         let optimization = Task {
             try await fixture.service.optimizeImage(itemID: fixture.itemID)
         }
-        try await waitForFile(fixture.compressorReadyURL)
-        try Data().write(to: fixture.compressorGateURL)
         await postCommitGate.waitForEntry()
 
         try liveData.write(to: sourceURL, options: .atomic)
@@ -621,10 +485,12 @@ final class ClipboardServiceImageOptimizationTests: XCTestCase {
         XCTAssertEqual(persisted.contentHash, ClipboardMonitor.computeHashStatic(liveData))
         XCTAssertEqual(persisted.sizeBytes, liveData.count)
         XCTAssertEqual(try Data(contentsOf: sourceURL), liveData)
-        await fulfillment(of: [contentUpdated], timeout: 2)
-        XCTAssertEqual(emittedItem?.storageRef, sourceURL.path)
-        XCTAssertEqual(emittedItem?.contentHash, ClipboardMonitor.computeHashStatic(liveData))
-        XCTAssertEqual(emittedItem?.sizeBytes, liveData.count)
+        let updates = try await contentUpdates(fixture)
+        let emittedItem = try XCTUnwrap(updates.last)
+        XCTAssertEqual(updates.map(\.contentHash), [ClipboardMonitor.computeHashStatic(Data(originalData.prefix(8))), persisted.contentHash])
+        XCTAssertEqual(emittedItem.storageRef, sourceURL.path)
+        XCTAssertEqual(emittedItem.contentHash, ClipboardMonitor.computeHashStatic(liveData))
+        XCTAssertEqual(emittedItem.sizeBytes, liveData.count)
 
         let externalFiles = try FileManager.default.contentsOfDirectory(
             at: sourceURL.deletingLastPathComponent(),
@@ -642,8 +508,8 @@ final class ClipboardServiceImageOptimizationTests: XCTestCase {
             totalByteCount: StorageService.externalStorageThreshold + 1_024
         )
         let postCommitGate = TestGate()
+        defer { postCommitGate.open() }
         let fixture = try await startFixture(
-            compressorScript: Self.blockingExternalCompressorScript,
             originalData: originalData,
             imageOptimizationInterlock: { point, _ in
                 guard case .afterExternalPayloadCommit = point else { return }
@@ -651,31 +517,18 @@ final class ClipboardServiceImageOptimizationTests: XCTestCase {
             }
         )
         let sourceURL = URL(fileURLWithPath: try XCTUnwrap(fixture.storageRef))
-        let contentUpdated = expectation(description: "committed optimized payload event")
-        var emittedItem: ClipboardItemDTO?
-        let eventTask = Task { @MainActor in
-            for await event in fixture.service.eventStream {
-                guard case .history(let committed) = event,
-                      case .itemsChanged(let items, kind: .content) = committed.change,
-                      let item = items.first(where: { $0.id == fixture.itemID }) else { continue }
-                emittedItem = item
-                contentUpdated.fulfill()
-                return
-            }
-        }
-        defer { eventTask.cancel() }
 
         let optimization = Task {
             try await fixture.service.optimizeImage(itemID: fixture.itemID)
         }
-        try await waitForFile(fixture.compressorReadyURL)
-        try Data().write(to: fixture.compressorGateURL)
         await postCommitGate.waitForEntry()
         try FileManager.default.removeItem(at: sourceURL)
         postCommitGate.open()
 
         let outcome = try await optimization.value
-        await fulfillment(of: [contentUpdated], timeout: 2)
+        let updates = try await contentUpdates(fixture)
+        XCTAssertEqual(updates.count, 1)
+        let emittedItem = try XCTUnwrap(updates.first)
         XCTAssertEqual(outcome.result, .optimized)
         let resultingHash = try XCTUnwrap(outcome.resultingContentHash)
 
@@ -686,8 +539,8 @@ final class ClipboardServiceImageOptimizationTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: optimizedRef))
         XCTAssertFalse(FileManager.default.fileExists(atPath: sourceURL.path))
         XCTAssertEqual(persisted.contentHash, resultingHash)
-        XCTAssertEqual(emittedItem?.contentHash, resultingHash)
-        XCTAssertEqual(emittedItem?.storageRef, optimizedRef)
+        XCTAssertEqual(emittedItem.contentHash, resultingHash)
+        XCTAssertEqual(emittedItem.storageRef, optimizedRef)
     }
 
     func testExternalSourceDeletionAfterAdoptionRepairsToOptimizedAndPublishesAuthority() async throws {
@@ -696,9 +549,10 @@ final class ClipboardServiceImageOptimizationTests: XCTestCase {
             totalByteCount: StorageService.externalStorageThreshold + 1_024
         )
         let postCommitGate = TestGate()
+        defer { postCommitGate.open() }
         let verificationGate = TestGate()
+        defer { verificationGate.open() }
         let fixture = try await startFixture(
-            compressorScript: Self.blockingExternalCompressorScript,
             originalData: originalData,
             imageOptimizationInterlock: { point, _ in
                 switch point {
@@ -712,29 +566,10 @@ final class ClipboardServiceImageOptimizationTests: XCTestCase {
             }
         )
         let sourceURL = URL(fileURLWithPath: try XCTUnwrap(fixture.storageRef))
-        let contentUpdated = expectation(description: "repaired optimized authority event")
-        var emittedItem: ClipboardItemDTO?
-        var emittedHashes: [String] = []
-        let eventTask = Task { @MainActor in
-            for await event in fixture.service.eventStream {
-                guard case .history(let committed) = event,
-                      case .itemsChanged(let items, kind: .content) = committed.change,
-                      let item = items.first(where: { $0.id == fixture.itemID }) else { continue }
-                emittedItem = item
-                emittedHashes.append(item.contentHash)
-                if emittedHashes.count == 3 {
-                    contentUpdated.fulfill()
-                    return
-                }
-            }
-        }
-        defer { eventTask.cancel() }
 
         let optimization = Task {
             try await fixture.service.optimizeImage(itemID: fixture.itemID)
         }
-        try await waitForFile(fixture.compressorReadyURL)
-        try Data().write(to: fixture.compressorGateURL)
         await postCommitGate.waitForEntry()
         let liveData = Self.makePNGFixtureData(
             fillByte: 0x7C,
@@ -752,7 +587,8 @@ final class ClipboardServiceImageOptimizationTests: XCTestCase {
             return XCTFail("Expected repaired source race to suppress optimized success proof")
         }
         XCTAssertNil(outcome.resultingContentHash)
-        await fulfillment(of: [contentUpdated], timeout: 2)
+        let updates = try await contentUpdates(fixture)
+        let emittedItem = try XCTUnwrap(updates.last)
 
         let persistedItems = try await fixture.service.fetchRecent(limit: 10, offset: 0)
         let persisted = try XCTUnwrap(persistedItems.first(where: { $0.id == fixture.itemID }))
@@ -760,14 +596,45 @@ final class ClipboardServiceImageOptimizationTests: XCTestCase {
         XCTAssertNotEqual(optimizedRef, sourceURL.path)
         XCTAssertTrue(FileManager.default.fileExists(atPath: optimizedRef))
         XCTAssertFalse(FileManager.default.fileExists(atPath: sourceURL.path))
-        XCTAssertEqual(emittedItem?.storageRef, optimizedRef)
-        XCTAssertEqual(emittedItem?.contentHash, persisted.contentHash)
-        XCTAssertEqual(emittedItem?.sizeBytes, persisted.sizeBytes)
-        XCTAssertEqual(emittedHashes, [persisted.contentHash, ClipboardMonitor.computeHashStatic(liveData), persisted.contentHash])
+        XCTAssertEqual(emittedItem.storageRef, optimizedRef)
+        XCTAssertEqual(emittedItem.contentHash, persisted.contentHash)
+        XCTAssertEqual(emittedItem.sizeBytes, persisted.sizeBytes)
+        XCTAssertEqual(updates.map(\.contentHash), [persisted.contentHash, ClipboardMonitor.computeHashStatic(liveData), persisted.contentHash])
+    }
+
+    /// Read the entire publication sequence, even when the correct result is no content event.
+    /// A settings commit after the operation is the end marker on this backend's FIFO stream.
+    private func contentUpdates(_ fixture: Fixture) async throws -> [ClipboardItemDTO] {
+        let finished = expectation(description: "Observed the settings commit after optimization")
+        var updates: [ClipboardItemDTO] = []
+        let reader = Task { @MainActor in
+            for await event in fixture.service.eventStream {
+                switch event {
+                case .settingsChanged:
+                    finished.fulfill()
+                    return
+                case .history(let commit):
+                    if case .itemsChanged(let items, kind: .content) = commit.change {
+                        updates.append(contentsOf: items.filter { $0.id == fixture.itemID })
+                    }
+                case .historyResnapshotRequired:
+                    XCTFail("Optimization events were lost")
+                case .captureReadBlocked, .thumbnailUpdated:
+                    continue
+                }
+            }
+        }
+        defer { reader.cancel() }
+        let current = await fixture.service.getSettings()
+        var draft = current
+        draft.hotkeyKeyCode += 1
+        _ = try await fixture.service.updateSettings(.from(baseline: current, draft: draft))
+        await fulfillment(of: [finished], timeout: 3)
+        return updates
     }
 
     private func startFixture(
-        compressorScript: String,
+        compressorScript: String = compressor(),
         originalData: Data? = nil,
         imageOptimizationInterlock: (@Sendable (ClipboardBackend.ImageOptimizationInterlockPoint, UUID) async -> Void)? = nil
     ) async throws -> Fixture {
@@ -852,44 +719,27 @@ final class ClipboardServiceImageOptimizationTests: XCTestCase {
         return Data(signature + Array(repeating: fillByte, count: max(0, totalByteCount - signature.count)))
     }
 
-    nonisolated private static let blockingInlineCompressorScript = """
-    #!/bin/sh
-    output=""
-    input=""
-    while [ "$#" -gt 0 ]; do
-        case "$1" in
-            --output) shift; output="$1" ;;
-            --) shift; input="$1" ;;
-        esac
-        shift
-    done
-    ready="$0.ready"
-    gate="$0.continue"
-    /usr/bin/touch "$ready"
-    while [ ! -f "$gate" ]; do /bin/sleep 0.01; done
-    /bin/dd if="$input" of="$output" bs=1 count=8 2>/dev/null
-    """
-
-    nonisolated private static let blockingExternalCompressorScript = """
-    #!/bin/sh
-    output=""
-    input=""
-    while [ "$#" -gt 0 ]; do
-        case "$1" in
-            --output)
-                shift
-                output="$1"
-                ;;
-            --)
-                shift
-                input="$1"
-                break
-                ;;
-        esac
-        shift
-    done
-    /usr/bin/touch "$0.ready"
-    while [ ! -f "$0.continue" ]; do /bin/sleep 0.01; done
-    /bin/dd if="$input" of="$output" bs=1 count=8 2>/dev/null
-    """
+    /// Pause only tests that edit the source while the child is running. Post-commit
+    /// races synchronize with the backend's own interlocks.
+    nonisolated private static func compressor(
+        blocked: Bool = false,
+        action: String = #"exec /usr/bin/head -c 8 "$input" > "$output""#
+    ) -> String {
+        let pause = blocked ? """
+        : > "$0.ready"
+        while [ ! -f "$0.continue" ]; do /bin/sleep 0.01; done
+        """ : ""
+        return """
+        #!/bin/sh
+        while [ "$#" -gt 0 ]; do
+            case "$1" in
+                --output) shift; output="$1" ;;
+                --) shift; input="$1" ;;
+            esac
+            shift
+        done
+        \(pause)
+        \(action)
+        """
+    }
 }
