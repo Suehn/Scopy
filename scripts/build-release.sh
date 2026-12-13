@@ -131,7 +131,10 @@ rm -f "$DMG_PATH" "$SHA_FILE"
 
 # 创建临时目录并复制应用
 mkdir -p "$DMG_DIR"
-cp -r "${BUILD_DIR}/${APP_NAME}.app" "$DMG_DIR/"
+# Preserve the versioned Sparkle framework links. BSD cp -r expands them,
+# which makes the copied framework fail macOS bundle signature verification.
+/usr/bin/ditto "${BUILD_DIR}/${APP_NAME}.app" "${DMG_DIR}/${APP_NAME}.app"
+/usr/bin/codesign --verify --deep --strict "${DMG_DIR}/${APP_NAME}.app"
 
 # 创建 DMG
 if ! hdiutil create -volname "$APP_NAME" \

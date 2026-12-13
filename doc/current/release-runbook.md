@@ -2,7 +2,7 @@
 doc_type: runbook
 status: active
 owner: maintainers
-last_reviewed: 2026-10-25
+last_reviewed: 2026-12-13
 canonical: true
 related_versions:
   - v0.80.1
@@ -59,6 +59,7 @@ related_versions:
 ## Tagged Packaging Output Contract
 
 - Local and GitHub tagged packaging both execute `scripts/build-release.sh`. The script owns XcodeGen, the explicit DerivedData root, app existence validation, DMG creation, and the `.sha256` sidecar; the workflow must not duplicate those paths.
+- Stage the built bundle with `ditto` so the links in Sparkle.framework survive. The packager verifies the staged bundle with `codesign --verify --deep --strict`. Repeat this check on the downloaded DMG and installed app. This checks local signature integrity only. Developer ID signing and notarization are separate.
 - GitHub sets `SCOPY_XCODE_DERIVED_DATA=${{ runner.temp }}/Scopy-Release`. The app stays under `<DerivedData>/Build/Products/Release/Scopy.app`; only final `Scopy-<version>.dmg` and `.dmg.sha256` artifacts live under repository `.build/`.
 - `softprops/action-gh-release` uploads `.build/Scopy-*.dmg` and `.build/Scopy-*.dmg.sha256`. The existing-release reuse path downloads the checksum to the same `.build` location before resolving the cask SHA.
 - `make test-release-policy` includes a packaging-path regression: the real workflow must call the shared packager, must not reference `.build/Release/Scopy.app`, and the packager must emit both artifacts.
