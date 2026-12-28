@@ -6,6 +6,16 @@ enum MarkdownDetector {
         // `prefix` stops after `maxScanCharacters`; `count` would walk the whole text first.
         let sample = String(text.prefix(maxScanCharacters))
 
+        // Plain text without any of these markers needs no substring searches.
+        // Include Greek varia (grave accent) and ≯ (> plus a combining overlay)
+        // so the checks below still decide all canonically equivalent matches.
+        guard sample.unicodeScalars.contains(where: { scalar in
+            switch scalar {
+            case "$", "\\", "`", "#", "-", "*", "\n", "[", "_", ">", "|", "\u{1FEF}", "\u{226F}": true
+            default: false
+            }
+        }) else { return false }
+
         if sample.contains("$$") { return true }
         if sample.contains("\\(") || sample.contains("\\)") { return true }
         if sample.contains("\\[") || sample.contains("\\]") { return true }

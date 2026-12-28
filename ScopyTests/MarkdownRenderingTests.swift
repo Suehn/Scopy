@@ -516,6 +516,22 @@ final class MarkdownRenderingTests: XCTestCase {
         XCTAssertFalse(MarkdownDetector.containsMath("Price is $5."))
     }
 
+    func testFastMarkdownSignalRecognizesEachKindOfMarkerInPlainText() {
+        for source in ["$$", "\\frac", "# h", "- a", "* a", "a\n1. b", "[a](b)", "__", "`", "> a", "|\n|---"] {
+            XCTAssertTrue(MarkdownDetector.hasFastMarkdownSignal(source), source)
+        }
+        for source in ["", "plain 中文 123", "price $5", "\\alpha", "a\r\n1. b", "\u{226F} "] {
+            XCTAssertFalse(MarkdownDetector.hasFastMarkdownSignal(source), source)
+        }
+    }
+
+    func testFastMarkdownSignalKeepsItsGraphemeLimitAndCanonicalMatches() {
+        // Greek varia is canonically equivalent to the ASCII grave accent.
+        let text = "e\u{301}\r\n👩‍💻\u{1FEF}"
+        XCTAssertFalse(MarkdownDetector.hasFastMarkdownSignal(text, maxScanCharacters: 3))
+        XCTAssertTrue(MarkdownDetector.hasFastMarkdownSignal(text, maxScanCharacters: 4))
+    }
+
     func testIsLikelyMarkdownNotTriggeredByCurrencyOnly() {
         XCTAssertFalse(MarkdownDetector.isLikelyMarkdown("Price is $5 and $6."))
     }
