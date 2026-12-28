@@ -13,7 +13,7 @@ Per-release profiles live here when a release merits its own comparison document
 ## Current Coverage
 
 - Latest profile file: [v0.88.0-profile.md](./v0.88.0-profile.md)
-- Latest release without a dedicated profile: [v0.87.1](../../releases/history/v0.87.1.md)
+- Latest release without a dedicated profile: [v0.88.1](../../releases/history/v0.88.1.md)
 
 ## Rule
 

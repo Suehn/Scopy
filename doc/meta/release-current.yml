@@ -1,6 +1,6 @@
-version: v0.88.0
+version: v0.88.1
 date: 2026-12-28
-release_doc: doc/releases/history/v0.88.0.md
+release_doc: doc/releases/history/v0.88.1.md
 release_index: doc/releases/README.md
 changelog_file: doc/releases/CHANGELOG.md
 profile_doc: doc/perf/release-profiles/v0.88.0-profile.md
@@ -8,21 +8,21 @@ runbook_doc: doc/current/release-runbook.md
 spec_doc: doc/current/product-spec.md
 development_doc: doc/current/development-guide.md
 architecture_doc: doc/current/architecture.md
-last_verified_at: 2026-12-28T12:06:06+08:00
-summary: Keep the memory of the original list while history scrolls with a fraction of its CPU work
+last_verified_at: 2026-12-28T15:55:19+08:00
+summary: Keep every copy through full disks, busy databases and hidden limits, and fix search, input method and preview errors
 verification:
-  release_status: published_and_installed
-  build: pass_local_debug_and_release
-  test_unit: pass_858_strict_native_tests
+  release_status: candidate
+  build: pass_local_debug_and_universal_release
+  test_unit: pass_906_strict_native_tests
+  renderer: pass_219_tests_and_bundled_assets
   test_tooling: pass
-  release_policy: pass_14_tests
+  release_policy: pass_18_tests
   macos_14_runtime: not_run_deployment_target_preserved
   docs_validate: pass
   release_validate: pass
-  performance: pass_116_interleaved_runs_against_v0_87_1_and_image_workloads_repeated_on_released_code
+  performance: pass_search_scroll_and_memory_against_v0_88_0_on_synthetic_libraries
   local_xcuitest: not_run_system_authentication_constraint
-  hosted_ci: pass_52219510081_after_runner_capacity_retry
-  test_tsan: pass_52219510086
-  publication: pass_dmg_sparkle_signature_checksum_both_casks_installed_0_88_0_build_784
-  external_tap_sync: automatic_job_failed_repaired_with_commit_697812d
-  installed_data: pass_10764_items_and_sqlite_quick_check
+  local_tsan: pass_891_tests
+  hosted_ci: pending
+  test_tsan: pending
+  publication: pending
