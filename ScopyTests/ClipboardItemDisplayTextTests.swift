@@ -346,6 +346,21 @@ final class ClipboardItemDisplayTextTests: XCTestCase {
         XCTAssertEqual(TextMetrics.displayWordUnitCount(for: "don\u{2019}t stop"), 2)
     }
 
+    func testDisplayMetricsAcrossASCIIBoundariesAndComposedCharacters() {
+        let samples: [(String, Int, Int)] = [
+            ("\u{301}’7'8 A\0B", 3, 1),
+            ("é e\u{301}clair 9²３", 3, 1),
+            ("英a中文４2，b_c-d", 8, 1),
+            ("'a’b' \u{FE0F} 👩🏽‍💻 c\u{200D}d", 3, 1),
+            ("0\r\n1\u{0B}2\u{0C}3\u{85}4\u{2028}漢\u{2029}5", 7, 8)
+        ]
+        for (text, words, lines) in samples {
+            let summary = TextMetrics.displayWordUnitCountAndLineCount(for: text)
+            XCTAssertEqual(summary.wordUnitCount, words, String(reflecting: text))
+            XCTAssertEqual(summary.lineCount, lines, String(reflecting: text))
+        }
+    }
+
     func testDisplayWordUnitCountAndLineCountMatchesComponentsNewlinesCount() {
         let samples: [String] = [
             "",

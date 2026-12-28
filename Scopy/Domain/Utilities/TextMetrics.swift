@@ -3,73 +3,43 @@ import Foundation
 public enum TextMetrics {
     /// Displayed word count: each CJK character counts once; Latin letters and digits count per word, not per letter.
     public static func displayWordUnitCount(for text: String) -> Int {
-        var count = 0
-        var inWord = false
-
-        for scalar in text.unicodeScalars {
-            if isCJKWordUnit(scalar) {
-                if inWord {
-                    count += 1
-                    inWord = false
-                }
-                count += 1
-                continue
-            }
-
-            let props = scalar.properties
-            if props.isAlphabetic || props.numericType != nil {
-                inWord = true
-                continue
-            }
-
-            if inWord, (isInWordJoiner(scalar) || props.generalCategory == .nonspacingMark) {
-                continue
-            }
-
-            if inWord {
-                count += 1
-                inWord = false
-            }
-        }
-
-        if inWord {
-            count += 1
-        }
-
-        return count
+        displayWordUnitCountAndLineCount(for: text).wordUnitCount
     }
 
     /// Returns a compact summary for UI display while scanning the string only once.
     ///
-    /// - wordUnitCount: same semantics as `displayWordUnitCount(for:)`.
-    /// - lineCount: same semantics as `text.components(separatedBy: .newlines).count`.
+    /// Each newline scalar counts separately, including both halves of CRLF,
+    /// matching `text.components(separatedBy: .newlines).count`.
     public static func displayWordUnitCountAndLineCount(for text: String) -> (wordUnitCount: Int, lineCount: Int) {
         var wordUnitCount = 0
         var inWord = false
         var newlineSeparators = 0
 
         for scalar in text.unicodeScalars {
-            if isNewlineSeparator(scalar) {
-                newlineSeparators += 1
-            }
-
-            if isCJKWordUnit(scalar) {
-                if inWord {
-                    wordUnitCount += 1
-                    inWord = false
-                }
-                wordUnitCount += 1
-                continue
-            }
-
-            let props = scalar.properties
-            if props.isAlphabetic || props.numericType != nil {
+            // Letters and digits exhaust Alphabetic and Numeric_Type in ASCII.
+            // Reserve Unicode property lookups for the remaining non-ASCII scalars.
+            switch scalar.value {
+            case 48...57, 65...90, 97...122:
                 inWord = true
                 continue
-            }
-
-            if inWord, (isInWordJoiner(scalar) || props.generalCategory == .nonspacingMark) {
+            case 0x27, 0x2019: // Straight and curly apostrophes preserve the current word.
                 continue
+            case 0x0A...0x0D, 0x85, 0x2028, 0x2029:
+                newlineSeparators += 1
+            case 0...0x7F:
+                break
+            default:
+                if isCJKWordUnit(scalar) {
+                    wordUnitCount += inWord ? 2 : 1
+                    inWord = false
+                    continue
+                }
+                let properties = scalar.properties
+                if properties.isAlphabetic || properties.numericType != nil {
+                    inWord = true
+                    continue
+                }
+                if inWord, properties.generalCategory == .nonspacingMark { continue }
             }
 
             if inWord {
@@ -83,30 +53,6 @@ public enum TextMetrics {
         }
 
         return (wordUnitCount, newlineSeparators + 1)
-    }
-
-    private static func isInWordJoiner(_ scalar: UnicodeScalar) -> Bool {
-        switch scalar.value {
-        case 0x0027, 0x2019: // ' and ’
-            return true
-        default:
-            return false
-        }
-    }
-
-    private static func isNewlineSeparator(_ scalar: UnicodeScalar) -> Bool {
-        switch scalar.value {
-        case 0x000A, // LF
-             0x000B, // VT
-             0x000C, // FF
-             0x000D, // CR
-             0x0085, // NEL
-             0x2028, // LS
-             0x2029: // PS
-            return true
-        default:
-            return false
-        }
     }
 
     private static func isCJKWordUnit(_ scalar: UnicodeScalar) -> Bool {
