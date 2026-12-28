@@ -69,7 +69,6 @@ class FloatingPanel: NSPanel, NSWindowDelegate {
         collectionBehavior = [.auxiliary, .stationary, .moveToActiveSpace, .fullScreenAuxiliary]
         titleVisibility = .hidden
         titlebarAppearsTransparent = true
-        isMovableByWindowBackground = true
         hidesOnDeactivate = false
         backgroundColor = .clear
         titlebarSeparatorStyle = .none
@@ -82,6 +81,27 @@ class FloatingPanel: NSPanel, NSWindowDelegate {
             rootView: view()
                 .ignoresSafeArea()
         )
+    }
+
+    // Rebuilding the full-window drag region for every recycled row is expensive.
+    // Let controls handle the click first, then hand unclaimed background clicks
+    // to AppKit. Keep the native title bar, resize handles and multi-click behavior.
+    override func mouseDown(with event: NSEvent) {
+        guard event.clickCount == 1, isMovable, let content = contentView,
+              let parent = content.superview,
+              let hit = content.hitTest(parent.convert(event.locationInWindow, from: nil)) else {
+            super.mouseDown(with: event)
+            return
+        }
+        var candidate: NSView? = hit
+        while let view = candidate {
+            guard view.mouseDownCanMoveWindow else {
+                super.mouseDown(with: event)
+                return
+            }
+            candidate = view.superview
+        }
+        performDrag(with: event)
     }
 
     func toggle(positionMode: PanelPositionMode = .statusBar) {
