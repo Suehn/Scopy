@@ -1,3 +1,4 @@
+import AppKit
 import AVFoundation
 import CoreGraphics
 import Foundation
@@ -92,7 +93,7 @@ public enum FilePreviewSupport {
             if start != end {
                 let rawLine = plainText[start..<end]
                 let path = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
-                if let url = parseFileURL(from: path) {
+                if let url = parseFileURL(from: path, probesDirectory: requireExists) {
                     if requireExists {
                         var isDirectory: ObjCBool = false
                         if FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory),
@@ -247,9 +248,36 @@ public enum FilePreviewSupport {
         }.value
     }
 
-    private static func parseFileURL(from rawPath: String) -> URL? {
+    /// Whether the text names a local path, judged by its form alone. Reads nothing from disk, so a
+    /// view body can ask.
+    public static func mentionsFilePath(_ plainText: String) -> Bool {
+        var found = false
+        plainText.enumerateLines { line, stop in
+            let path = line.trimmingCharacters(in: .whitespaces)
+            found = path.hasPrefix("/") || path.hasPrefix("~") || path.hasPrefix("file://")
+            stop = found
+        }
+        return found
+    }
+
+    /// The icon Finder shows, custom icons included. Reads the file's volume, so call it off the
+    /// main thread; the result is drawn already, because an `NSImage` icon may read again when drawn.
+    public static func fileIcon(for url: URL, sidePixels: Int) -> CGImage? {
+        guard let icon = (try? url.resourceValues(forKeys: [.effectiveIconKey]))?.effectiveIcon as? NSImage else {
+            return nil
+        }
+        var bounds = NSRect(x: 0, y: 0, width: sidePixels, height: sidePixels)
+        return icon.cgImage(forProposedRect: &bounds, context: nil, hints: nil)
+    }
+
+    /// - Parameter probesDirectory: `URL(fileURLWithPath:)` asks the volume whether the path is a
+    ///   folder. Pass false where the disk must not be read, such as a view body.
+    private static func parseFileURL(from rawPath: String, probesDirectory: Bool = true) -> URL? {
         let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
+        func fileURL(_ path: String) -> URL {
+            probesDirectory ? URL(fileURLWithPath: path) : URL(fileURLWithPath: path, isDirectory: false)
+        }
         if let url = URL(string: trimmed), url.isFileURL {
             return url
         }
@@ -263,10 +291,9 @@ public enum FilePreviewSupport {
                 stripped = "/" + stripped
             }
             let decoded = stripped.removingPercentEncoding ?? stripped
-            return URL(fileURLWithPath: decoded)
+            return fileURL(decoded)
         }
-        let expanded = (trimmed as NSString).expandingTildeInPath
-        return URL(fileURLWithPath: expanded)
+        return fileURL((trimmed as NSString).expandingTildeInPath)
     }
 
     public static func makeVideoThumbnailPNG(from url: URL, maxHeight: Int) -> Data? {

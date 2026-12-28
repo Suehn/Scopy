@@ -2,6 +2,7 @@ import AppKit
 import ScopyKit
 import ScopyUISupport
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct HistoryItemFilePreviewView: View {
     @Environment(\.hoverPreviewSizeBudget) private var sizeBudget
@@ -41,6 +42,7 @@ struct HistoryItemFilePreviewView: View {
 
     @State private var loadedThumbnail: NSImage?
     @State private var lastLoadedPath: String?
+    @State private var unreadableThumbnailPath: String?
     @State private var videoNaturalSize: CGSize?
 
     var body: some View {
@@ -92,7 +94,7 @@ struct HistoryItemFilePreviewView: View {
     @ViewBuilder
     private func previewContent() -> some View {
         if kind == .video, let filePath, isFileAvailable {
-            VideoPlayerPreviewView(url: URL(fileURLWithPath: filePath))
+            VideoPlayerPreviewView(url: URL(fileURLWithPath: filePath, isDirectory: false))
         } else if usesQuickLookPreview, windowActions.isPinned, let filePath, isFileAvailable {
             // The live QuickLook view is built only in a pinned window; hover shows the still.
             QuickLookPreviewView(url: URL(fileURLWithPath: filePath))
@@ -101,7 +103,7 @@ struct HistoryItemFilePreviewView: View {
                 .resizable()
                 .aspectRatio(contentMode: .fit)
                 .overlay(videoPreviewOverlay)
-        } else if let thumbnailPath {
+        } else if let thumbnailPath, thumbnailPath != unreadableThumbnailPath {
             let loaded = lastLoadedPath == thumbnailPath ? loadedThumbnail : nil
             let cached = ThumbnailCache.shared.cachedImage(path: thumbnailPath) ?? loaded
 
@@ -117,9 +119,14 @@ struct HistoryItemFilePreviewView: View {
                         await loadThumbnailIfNeeded(path: thumbnailPath)
                     }
             }
+        } else if let fileIcon = model.fileIcon {
+            Image(decorative: fileIcon, scale: 1.0)
+                .resizable()
+                .aspectRatio(contentMode: .fit)
         } else if let filePath {
-            let icon = NSWorkspace.shared.icon(forFile: filePath)
-            Image(nsImage: icon)
+            // By name only: reading the file's own icon here would block the main thread for as
+            // long as its volume takes to answer.
+            Image(nsImage: NSWorkspace.shared.icon(for: Self.contentType(ofPath: filePath)))
                 .resizable()
                 .aspectRatio(contentMode: .fit)
         } else {
@@ -128,11 +135,15 @@ struct HistoryItemFilePreviewView: View {
         }
     }
 
+    private static func contentType(ofPath path: String) -> UTType {
+        UTType(filenameExtension: (path as NSString).pathExtension) ?? .data
+    }
+
     private var isMarkdownPreview: Bool {
         guard model.isMarkdown else { return false }
         guard let filePath else { return false }
         guard kind == .other else { return false }
-        return FilePreviewSupport.isMarkdownFile(URL(fileURLWithPath: filePath))
+        return FilePreviewSupport.isMarkdownFile(URL(fileURLWithPath: filePath, isDirectory: false))
     }
 
     private var usesQuickLookPreview: Bool {
@@ -197,13 +208,13 @@ struct HistoryItemFilePreviewView: View {
             size = pixelSize
         } else if let cgImage = model.previewCGImage {
             size = CGSize(width: cgImage.width, height: cgImage.height)
-        } else if let thumbnailPath {
+        } else if let thumbnailPath, thumbnailPath != unreadableThumbnailPath {
             let loaded = lastLoadedPath == thumbnailPath ? loadedThumbnail : nil
             let cached = ThumbnailCache.shared.cachedImage(path: thumbnailPath) ?? loaded
             size = cached?.size
-        } else if let filePath {
-            let icon = NSWorkspace.shared.icon(forFile: filePath)
-            size = icon.size
+        } else if filePath != nil {
+            // Icons are square.
+            size = CGSize(width: 1, height: 1)
         } else {
             size = nil
         }
@@ -226,7 +237,7 @@ struct HistoryItemFilePreviewView: View {
             videoNaturalSize = nil
             return
         }
-        let url = URL(fileURLWithPath: path)
+        let url = URL(fileURLWithPath: path, isDirectory: false)
         let size = await FilePreviewSupport.loadVideoNaturalSize(from: url)
         guard !Task.isCancelled else { return }
         videoNaturalSize = size
@@ -246,7 +257,10 @@ struct HistoryItemFilePreviewView: View {
 
         let image = await ThumbnailCache.shared.loadImage(path: path, priority: .userInitiated)
         guard !Task.isCancelled else { return }
-        guard let image else { return }
+        guard let image else {
+            unreadableThumbnailPath = path
+            return
+        }
         loadedThumbnail = image
     }
 }

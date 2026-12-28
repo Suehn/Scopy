@@ -27,6 +27,31 @@ final class HistoryRowInteractionTests: XCTestCase {
         XCTAssertTrue(cells[2].live.isSelected, "A released row receives live state again")
     }
 
+    /// The path may be on a volume that has stopped answering, and the menu is built with the row.
+    func testMountingAFileRowNeverChecksItsFilesOnTheMainThread() async throws {
+        let path = "/Volumes/stuck/\(UUID().uuidString).txt"
+        let list = try await makeList(file: path)
+        let cell = try XCTUnwrap(list.cells().first { $0.item?.type == .file })
+        let selector = #selector(FileManager.fileExists(atPath:isDirectory:))
+        let method = try XCTUnwrap(class_getInstanceMethod(FileManager.self, selector))
+        let original = method_getImplementation(method)
+        typealias Exists = @convention(c) (FileManager, Selector, NSString, UnsafeMutablePointer<ObjCBool>?) -> Bool
+        let callOriginal = unsafeBitCast(original, to: Exists.self)
+        nonisolated(unsafe) var mainThreadChecks = 0
+        let recording: @convention(block) (FileManager, NSString, UnsafeMutablePointer<ObjCBool>?) -> Bool = { manager, checked, isDirectory in
+            if Thread.isMainThread, checked as String == path { mainThreadChecks += 1 }
+            return callOriginal(manager, selector, checked, isDirectory)
+        }
+        method_setImplementation(method, imp_implementationWithBlock(recording))
+        defer { method_setImplementation(method, original) }
+
+        cell.mouseEntered(with: try list.crossing(.mouseEntered))
+        cell.layoutSubtreeIfNeeded()
+        XCTAssertFalse(cell.isDrawn, "The row is mounted")
+        XCTAssertEqual(mainThreadChecks, 0)
+        cell.mouseExited(with: try list.crossing(.mouseExited))
+    }
+
     func testScrollingDefersHoverAndRestoresOnlyTheRowStillUnderThePointer() async throws {
         let list = try await makeList()
         let cells = try list.cells()
@@ -518,12 +543,15 @@ final class HistoryRowInteractionTests: XCTestCase {
     }
 
     /// - Parameter images: Image items above the text items. Without `imageData` they keep their placeholder.
-    private func makeList(images: Int = 0, imageData: Data? = nil) async throws -> List {
+    private func makeList(images: Int = 0, imageData: Data? = nil, file: String? = nil) async throws -> List {
         let stack = try await RealStack.service(start: false)
         addTeardownBlock { await stack.tearDown() }
         try await stack.insertItems(40)
         for index in 0..<images {
             try await stack.insert("image \(index)", type: .image, lastUsedAt: Date().addingTimeInterval(Double(images - index)), data: imageData)
+        }
+        if let file {
+            try await stack.insert(file, type: .file, lastUsedAt: Date().addingTimeInterval(1))
         }
         try await stack.start()
         let appState = AppState.forTesting(service: stack.client)

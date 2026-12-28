@@ -51,6 +51,9 @@ final class HistoryViewModel {
     /// Scrolls the list to its first row; set by the list while it is mounted.
     @ObservationIgnored var scrollListToTop: (() -> Void)?
     @ObservationIgnored var pasteAfterCopyHandler: (() -> Void)?
+    /// Whether macOS lets Scopy type into other apps; without it the paste is dropped silently.
+    @ObservationIgnored var canPasteIntoOtherApps: () -> Bool = { true }
+    var isPastePermissionAlertPresented = false
 
     /// Message for an action that failed where the user expected it to work. A failed copy leaves
     /// the panel open, so it needs somewhere to say why instead of only reaching the log.
@@ -62,6 +65,12 @@ final class HistoryViewModel {
     /// restores the row only while this is set.
     var undoableDeletionID: UUID? { undoSlot?.itemID }
     private var undoSlot: UndoSlot?
+
+    /// Set while Clear All runs. The rows stay on screen until it commits, so row actions are
+    /// ignored rather than queued behind it.
+    private(set) var isClearingHistory = false
+    /// `systemUptime`, the clock of `NSEvent.timestamp`, at which the cleared rows left the list.
+    @ObservationIgnored private(set) var rowsClearedAtUptime: TimeInterval = 0
     @ObservationIgnored private var quickSlotHintsVisible = false
 
     /// Why the last search, history load or page fetch failed. The rows on screen are kept; the
@@ -309,7 +318,6 @@ final class HistoryViewModel {
     @ObservationIgnored private var followsPersistedDefaultSearchMode: Bool = true
     @ObservationIgnored private var isApplyingPersistedDefaultSearchMode: Bool = false
 
-    @ObservationIgnored private var lastLoadedAt: Date = .distantPast
     @ObservationIgnored private let ftsSortModeDefaultsKey = "Scopy.FTSSortMode"
 
     var ftsSortMode: SearchSortMode = .relevance
@@ -361,6 +369,7 @@ final class HistoryViewModel {
                 applyCommittedRemovals(Set(ids), mutationSeq: commit.mutationSeq)
             case .itemsCleared(let ids):
                 applyCommittedRemovals(Set(ids), mutationSeq: commit.mutationSeq)
+                rowsClearedAtUptime = ProcessInfo.processInfo.systemUptime
             }
             if isUnfilteredList {
                 mutateProjection { $0.updateTotalCount(commit.totalCount, mutationSeq: commit.mutationSeq) }
@@ -628,7 +637,6 @@ final class HistoryViewModel {
             activeHistoryReads.removeValue(forKey: readID)
             prewarmDisplayText(for: listState.items)
             searchCoverage = .complete
-            lastLoadedAt = Date()
 
             // Load latency should reflect "first screen ready" rather than unrelated background work.
             let elapsedMs = (CFAbsoluteTimeGetCurrent() - startTime) * 1000
@@ -681,12 +689,6 @@ final class HistoryViewModel {
                 )
             }
         }
-    }
-
-    func loadIfStale(minIntervalSeconds: TimeInterval = 0.5) async {
-        guard !isLoading else { return }
-        guard items.isEmpty || Date().timeIntervalSince(lastLoadedAt) >= minIntervalSeconds else { return }
-        await load()
     }
 
     func scrollDidStart() {
@@ -1063,6 +1065,7 @@ final class HistoryViewModel {
     // MARK: - Actions
 
     func select(_ item: ClipboardItemDTO) async {
+        guard !isClearingHistory else { return }
         do {
             try await service.copyToClipboard(itemID: item.id)
             closePanelHandler?()
@@ -1073,8 +1076,13 @@ final class HistoryViewModel {
     }
 
     func selectOptimizedForCodex(_ item: ClipboardItemDTO) async {
+        guard !isClearingHistory else { return }
         do {
             try await service.copyToClipboardOptimizedForCodex(itemID: item.id)
+            guard canPasteIntoOtherApps() else {
+                isPastePermissionAlertPresented = true
+                return
+            }
             closePanelHandler?()
             // Only paste once the pasteboard is known to hold this item. Pasting after a failed
             // write would deliver whatever the clipboard held before.
@@ -1128,7 +1136,7 @@ final class HistoryViewModel {
     }
 
     func openContainingFolder(_ item: ClipboardItemDTO) async {
-        let urls = realFileURLs(for: item)
+        let urls = await Task.detached { Self.realFileURLs(for: item) }.value
         guard !urls.isEmpty else {
             reportActionFailure(message: String(localized: "No file to show in Finder"))
             return
@@ -1150,6 +1158,7 @@ final class HistoryViewModel {
     }
 
     func togglePin(_ item: ClipboardItemDTO) async {
+        guard !isClearingHistory else { return }
         do {
             if item.isPinned {
                 try await service.unpin(itemID: item.id)
@@ -1167,6 +1176,7 @@ final class HistoryViewModel {
     /// next delete, a clear, or closing the panel ends the previous offer, and the backend purges
     /// rows whose offer has ended. A failed delete puts the row back and reports the error.
     func delete(_ item: ClipboardItemDTO) async {
+        guard !isClearingHistory else { return }
         let token = UUID()
         let window = timing.undoDeletionWindowNs
         // Take the slot over before any await, so a delete that resumes later cannot overwrite a
@@ -1232,6 +1242,9 @@ final class HistoryViewModel {
     }
 
     func clearAll() async {
+        guard !isClearingHistory else { return }
+        isClearingHistory = true
+        defer { isClearingHistory = false }
         dismissUndoDeletion()
         do {
             try await service.clearAll()
@@ -1292,6 +1305,7 @@ final class HistoryViewModel {
     }
 
     func deleteSelectedItem() async {
+        guard !isClearingHistory else { return }
         let rows = displayOrderItems
         guard let selectedID, let index = rows.firstIndex(where: { $0.id == selectedID }) else { return }
 
@@ -1402,10 +1416,11 @@ final class HistoryViewModel {
         if let urls = try? await service.fileURLs(itemID: item.id), !urls.isEmpty {
             return urls
         }
-        return FilePreviewSupport.fileURLs(from: item.plainText)
+        return await Task.detached { FilePreviewSupport.fileURLs(from: item.plainText) }.value
     }
 
-    private func realFileURLs(for item: ClipboardItemDTO) -> [URL] {
+    /// Reads the disk, so never on the main thread: a path may be on a volume that has stopped answering.
+    private nonisolated static func realFileURLs(for item: ClipboardItemDTO) -> [URL] {
         switch item.type {
         case .file:
             return FilePreviewSupport.fileURLs(from: item.plainText)

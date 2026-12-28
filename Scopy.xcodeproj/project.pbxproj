@@ -235,7 +235,6 @@
 		56DD95C12F4A8CD6DCD8C837 /* HistoryListView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8C25A96207E0DA2587E7AFBB /* HistoryListView.swift */; };
 		5711A88FD03C9BA2150E7B36 /* ClipboardSettingsPage.swift in Sources */ = {isa = PBXBuildFile; fileRef = C024D86793381AE9A95300E8 /* ClipboardSettingsPage.swift */; };
 		578579304D888A7FCDF76ED0 /* PinnedPreviewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7A9BE268C78F54C579E3F19F /* PinnedPreviewController.swift */; };
-		57886C4E259289B12F0A3C37 /* HoverPreviewLivenessPolicy.swift in Sources */ = {isa = PBXBuildFile; fileRef = A05F0116766E863DCEFF29C9 /* HoverPreviewLivenessPolicy.swift */; };
 		57C1FB3E5765F41546C7AD5E /* ScopyColors.swift in Sources */ = {isa = PBXBuildFile; fileRef = 493362158599490B2914D1A5 /* ScopyColors.swift */; };
 		581E100F0C019A1FC5F55926 /* KaTeX_Main-Bold.woff2 in Resources */ = {isa = PBXBuildFile; fileRef = CD4A5EB48C1E9F4E3F3926CC /* KaTeX_Main-Bold.woff2 */; };
 		58756FBB91CD1B78A6B09707 /* EmptyStateView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BACD4A1BF6DABAE83D2073AE /* EmptyStateView.swift */; };
@@ -345,7 +344,6 @@
 		80C5D92E52A700850F1E5997 /* Localization.swift in Sources */ = {isa = PBXBuildFile; fileRef = 64F67E7978679E2B6026F8F5 /* Localization.swift */; };
 		80ED1A7F1847D78415A692D6 /* SearchIndexCacheTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3E35F6A7D98CA04C94C69FB2 /* SearchIndexCacheTests.swift */; };
 		81E7754CFEC6457DF98E390E /* KaTeX_Caligraphic-Regular.woff2 in Resources */ = {isa = PBXBuildFile; fileRef = 22E4494FFFB8B0BF35B3507E /* KaTeX_Caligraphic-Regular.woff2 */; };
-		82566140B4344853E5CC449E /* HoverPreviewLivenessPolicy.swift in Sources */ = {isa = PBXBuildFile; fileRef = A05F0116766E863DCEFF29C9 /* HoverPreviewLivenessPolicy.swift */; };
 		83B5EE1F7FAB659097712B82 /* StorageServiceTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6146C28BE595B15CFD414140 /* StorageServiceTests.swift */; };
 		83C6F37CC243FC98B4DA9096 /* KaTeX_AMS-Regular.woff in Resources */ = {isa = PBXBuildFile; fileRef = 3B27D58B30D7E42FD5A09A9F /* KaTeX_AMS-Regular.woff */; };
 		83FD16DEED8306D6A70DB755 /* chatgpt-file-links.md in Resources */ = {isa = PBXBuildFile; fileRef = A196CA0115E4C671A45AD88A /* chatgpt-file-links.md */; };
@@ -552,7 +550,6 @@
 		CC80AF0836A447ADC6AE9F1F /* KaTeX_Main-Regular.woff in Resources */ = {isa = PBXBuildFile; fileRef = 36EED97B0F997DD960108413 /* KaTeX_Main-Regular.woff */; };
 		CCDE740284857B93B2126E28 /* ClipboardCopyContractTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 54B5EF90109BAAE3D5DE40FF /* ClipboardCopyContractTests.swift */; };
 		CD5F94708D052EE6F2D43655 /* HistoryItemImagePreviewView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 60CF1C183B3F302D5E620DB2 /* HistoryItemImagePreviewView.swift */; };
-		CD89B4C197CDA7EA9BEC978C /* HoverPreviewLivenessPolicy.swift in Sources */ = {isa = PBXBuildFile; fileRef = A05F0116766E863DCEFF29C9 /* HoverPreviewLivenessPolicy.swift */; };
 		CDA2AF5B81793F700144D59F /* HistoryRowJob.swift in Sources */ = {isa = PBXBuildFile; fileRef = 359276A99DA3F6A97D4839F6 /* HistoryRowJob.swift */; };
 		CE175C4F2ED8176B6FF770F0 /* IndexLowercasingTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7F553122148E90C254E05413 /* IndexLowercasingTests.swift */; };
 		CE4F5EBF4A6F1F2200E80D6F /* LinkEnrichmentStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB7C02F2A8B7E87B33A74976 /* LinkEnrichmentStore.swift */; };
@@ -898,7 +895,6 @@
 		9CFA9E9A2101790657BF92E8 /* HoverPreviewImageQualityPolicy.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HoverPreviewImageQualityPolicy.swift; sourceTree = "<group>"; };
 		9EFEC5C5952694258B5B6FF4 /* GeneralSettingsPage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GeneralSettingsPage.swift; sourceTree = "<group>"; };
 		9F550BDE8ECC01A3043C5633 /* InterceptingClipboardService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = InterceptingClipboardService.swift; sourceTree = "<group>"; };
-		A05F0116766E863DCEFF29C9 /* HoverPreviewLivenessPolicy.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HoverPreviewLivenessPolicy.swift; sourceTree = "<group>"; };
 		A0EECF53173B59CAB3D8C65E /* KaTeX_Main-Bold.woff */ = {isa = PBXFileReference; path = "KaTeX_Main-Bold.woff"; sourceTree = "<group>"; };
 		A106B3D9CF8BA1181A7AE0D7 /* HistoryItemPreviewCoordinatorTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HistoryItemPreviewCoordinatorTests.swift; sourceTree = "<group>"; };
 		A196CA0115E4C671A45AD88A /* chatgpt-file-links.md */ = {isa = PBXFileReference; lastKnownFileType = net.daringfireball.markdown; path = "chatgpt-file-links.md"; sourceTree = "<group>"; };
@@ -1392,7 +1388,6 @@
 				9CFA9E9A2101790657BF92E8 /* HoverPreviewImageQualityPolicy.swift */,
 				2A1B869A2AD61B9EF2050898 /* HoverPreviewIntentController.swift */,
 				7E56E5F337D3748313865480 /* HoverPreviewIntentPolicy.swift */,
-				A05F0116766E863DCEFF29C9 /* HoverPreviewLivenessPolicy.swift */,
 				133634F5AE6D9FACED6E1E9C /* HoverPreviewLoader.swift */,
 				0561A157ADE4BA245A49A9E1 /* HoverPreviewModel.swift */,
 				D229E07185D37B16B55971C6 /* HoverPreviewPresentation.swift */,
@@ -2063,7 +2058,6 @@
 				0EFE49BD8634937BD92E51EC /* HoverPreviewImageQualityPolicy.swift in Sources */,
 				6FFDEA0CB89B07D48CB3612B /* HoverPreviewIntentController.swift in Sources */,
 				8BF41D1CE8981749994EFDFC /* HoverPreviewIntentPolicy.swift in Sources */,
-				82566140B4344853E5CC449E /* HoverPreviewLivenessPolicy.swift in Sources */,
 				27DD1E8B5E6A076D97A52C7D /* HoverPreviewLoader.swift in Sources */,
 				753F302B0116F3E203C2C021 /* HoverPreviewModel.swift in Sources */,
 				40A90C351480AE9110C6156A /* HoverPreviewPresentation.swift in Sources */,
@@ -2245,7 +2239,6 @@
 				E9BACFF205BFA960AE6194FD /* HoverPreviewImageQualityPolicy.swift in Sources */,
 				2CD9B55509AEAAE142D5D25E /* HoverPreviewIntentController.swift in Sources */,
 				63C8383E6BE7E609B663AF8C /* HoverPreviewIntentPolicy.swift in Sources */,
-				CD89B4C197CDA7EA9BEC978C /* HoverPreviewLivenessPolicy.swift in Sources */,
 				DBC6D55DDA5588D9E5998BAD /* HoverPreviewLoader.swift in Sources */,
 				FDC5E2EAA15642D135156F31 /* HoverPreviewModel.swift in Sources */,
 				B579E875DB1097BDF26014F9 /* HoverPreviewPresentation.swift in Sources */,
@@ -2406,7 +2399,6 @@
 				4327874AA10C675856FE8E3A /* HoverPreviewImageQualityPolicy.swift in Sources */,
 				52B6DB95C6CEC0805C3A2714 /* HoverPreviewIntentController.swift in Sources */,
 				55FB4D83A9F773B82BF5AB62 /* HoverPreviewIntentPolicy.swift in Sources */,
-				57886C4E259289B12F0A3C37 /* HoverPreviewLivenessPolicy.swift in Sources */,
 				E3CEC61495145FC48CFED3A2 /* HoverPreviewLoader.swift in Sources */,
 				2835D79D1CBD11998B7DA6B1 /* HoverPreviewModel.swift in Sources */,
 				7D3D25F2B5650291263C55D9 /* HoverPreviewPresentation.swift in Sources */,

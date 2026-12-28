@@ -27,9 +27,6 @@ struct HeaderView: View {
                     .onChange(of: searchQuery) {
                         historyViewModel.search()
                     }
-                    .onSubmit {
-                        Task { await historyViewModel.selectCurrent() }
-                    }
 
                 Spacer()
 

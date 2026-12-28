@@ -11,29 +11,37 @@ enum PanelReopenSearchResetPolicy {
     static let staleIntervalSeconds: TimeInterval = 180
 }
 
-/// Whether losing key focus should close the history panel.
+/// What losing key focus does to the history panel.
 ///
-/// "Focus left the panel" normally means the user is done with it. A pinned preview is the one
-/// exception: it is Scopy's own window, and clicking or dragging it must not take the history
-/// panel down with it.
+/// "Focus left the panel" normally means the user is done with it. Focus that moved to a pinned
+/// preview, or to a window attached to the panel (the note editor, a hover preview, a
+/// confirmation), has not left it.
 ///
-/// The decision is made from the event that caused the key change rather than from the incoming
-/// key window, because AppKit installs the new key window only after `resignKey` returns. Waiting
-/// a run loop turn for it would reorder the close against the status-item toggle, which reads
-/// `isPresented`.
+/// A click names the window that takes focus, so it decides at once: AppKit installs the new key
+/// window only after `resignKey` returns, and waiting for it would reorder the close against the
+/// status-item toggle, which reads `isPresented`. A window that takes focus without a click (the
+/// note editor opening from a menu, a confirmation) is known only a turn later; that wait happens
+/// only while such a window is attached.
 enum FloatingPanelDismissPolicy {
-    static func closesOnResignKey(
+    enum Decision {
+        case close
+        case keepOpen
+        case awaitNewKeyWindow
+    }
+
+    static func decision(
         eventType: NSEvent.EventType?,
         eventWindow: NSWindow?,
-        isPinnedPreviewWindow: (NSWindow) -> Bool
-    ) -> Bool {
+        hasAttachedWindow: Bool,
+        isOwnWindow: (NSWindow) -> Bool
+    ) -> Decision {
         switch eventType {
         case .leftMouseDown, .rightMouseDown, .otherMouseDown:
-            guard let eventWindow else { return true }
-            return !isPinnedPreviewWindow(eventWindow)
+            if let eventWindow { return isOwnWindow(eventWindow) ? .keepOpen : .close }
         default:
-            return true
+            break
         }
+        return hasAttachedWindow ? .awaitNewKeyWindow : .close
     }
 }
 
@@ -42,6 +50,7 @@ class FloatingPanel: NSPanel, NSWindowDelegate {
     var isPresented: Bool = false
     var statusBarButton: NSStatusBarButton?
     private(set) var lastClosedAt: Date?
+    private weak var focusedAttachedWindow: NSWindow?
     var onOpen: (() -> Void)?
     /// Runs after every close, whatever triggered it (toggle, copy, focus loss).
     var onClose: (() -> Void)?
@@ -81,6 +90,20 @@ class FloatingPanel: NSPanel, NSWindowDelegate {
             rootView: view()
                 .ignoresSafeArea()
         )
+        let center = NotificationCenter.default
+        center.addObserver(self, selector: #selector(attachedWindowDidBecomeKey(_:)), name: NSWindow.didBecomeKeyNotification, object: nil)
+        center.addObserver(self, selector: #selector(attachedWindowDidResignKey(_:)), name: NSWindow.didResignKeyNotification, object: nil)
+    }
+
+    /// While an input method is composing, every key belongs to it: Return, the arrows, Esc and Tab
+    /// pick, cancel or commit candidates. SwiftUI's `onKeyPress` runs before the text view sees the
+    /// event, so the editor gets it directly.
+    override func sendEvent(_ event: NSEvent) {
+        if event.type == .keyDown, let editor = firstResponder as? NSTextView, editor.hasMarkedText() {
+            editor.keyDown(with: event)
+            return
+        }
+        super.sendEvent(event)
     }
 
     // Rebuilding the full-window drag region for every recycled row is expensive.
@@ -230,15 +253,69 @@ class FloatingPanel: NSPanel, NSWindowDelegate {
         onClose?()
     }
 
+    // MARK: - Focus Loss
+
     override func resignKey() {
         super.resignKey()
-        let causingEvent = NSApp.currentEvent
-        guard FloatingPanelDismissPolicy.closesOnResignKey(
-            eventType: causingEvent?.type,
-            eventWindow: causingEvent?.window,
-            isPinnedPreviewWindow: { $0 is PinnedPreviewPanel }
-        ) else { return }
-        close()
+        focusDidLeave(self, event: NSApp.currentEvent)
+    }
+
+    // Once an attached window holds focus the panel no longer hears about it leaving Scopy. A
+    // closing popover may already be detached when it reports the loss, so remember it.
+    @objc private func attachedWindowDidBecomeKey(_ notification: Notification) {
+        guard let window = notification.object as? NSWindow, isAttached(window) else { return }
+        focusedAttachedWindow = window
+    }
+
+    @objc private func attachedWindowDidResignKey(_ notification: Notification) {
+        guard let window = notification.object as? NSWindow, window === focusedAttachedWindow else { return }
+        focusedAttachedWindow = nil
+        focusDidLeave(window, event: NSApp.currentEvent)
+    }
+
+    private func focusDidLeave(_ window: NSWindow, event: NSEvent?) {
+        guard isPresented else { return }
+        let decision = FloatingPanelDismissPolicy.decision(
+            eventType: event?.type,
+            eventWindow: event?.window,
+            hasAttachedWindow: window !== self || attachedWindows.contains { $0.isVisible && $0.canBecomeKey },
+            isOwnWindow: { $0 === self || $0 is PinnedPreviewPanel || self.isAttached($0) }
+        )
+        switch decision {
+        case .keepOpen:
+            break
+        case .close:
+            close()
+        case .awaitNewKeyWindow:
+            // Its own Cancel, Save or Esc closes an attached window: focus comes back to the panel.
+            let endedByUser = window !== self && event?.window === window
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.isPresented, !self.isKeyWindow,
+                      !self.attachedWindows.contains(where: { $0.isKeyWindow }) else { return }
+                if endedByUser, !window.isVisible {
+                    self.makeKey()
+                } else {
+                    self.close()
+                }
+            }
+        }
+    }
+
+    /// Popovers and sheets on the panel, and on each other.
+    private var attachedWindows: [NSWindow] {
+        func attached(to window: NSWindow) -> [NSWindow] {
+            ((window.childWindows ?? []) + window.sheets).flatMap { [$0] + attached(to: $0) }
+        }
+        return attached(to: self)
+    }
+
+    private func isAttached(_ window: NSWindow) -> Bool {
+        attachedWindows.contains { $0 === window }
+    }
+
+    /// Whether a note is being edited in a popover, which must keep the keyboard.
+    var isEditingTextInAttachedWindow: Bool {
+        attachedWindows.contains { $0.isVisible && ($0.firstResponder as? NSTextView)?.isEditable == true }
     }
 
     override var canBecomeKey: Bool {

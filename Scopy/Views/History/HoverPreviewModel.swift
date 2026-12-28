@@ -7,6 +7,10 @@ import ScopyKit
 @MainActor
 final class HoverPreviewModel {
     var previewCGImage: CGImage?
+    /// The preparation ended without an image; nothing more is coming.
+    var isImageUnavailable = false
+    /// Finder's icon for a file that has no other picture.
+    var fileIcon: CGImage?
     /// Header pixel size of the previewed image; sizes the popover before the decode lands.
     var previewPixelSize: CGSize?
     /// Whether the previewed file exists; nil until the pipeline has checked.
@@ -125,12 +129,24 @@ final class HoverPreviewModel {
         return true
     }
 
+    /// Finishes a Markdown snapshot that was pinned between reading its source and preparing its
+    /// document: the row's own task keeps updating only the row's model.
+    func prepareMissingMarkdownDocument(layoutScale: MarkdownChatGPTLayoutScalePercent) async {
+        guard isMarkdown, markdownDocument == nil, let source = text,
+              source.utf16.count <= HistoryHoverPreviewPipeline.maxMarkdownPreviewBytes else { return }
+        let document = await PreparedMarkdownDocument.prepare(source: source, layoutScale: layoutScale)
+        guard !Task.isCancelled, markdownDocument == nil, text == source else { return }
+        setMarkdownDocumentAwaitingLiveRender(document)
+    }
+
     /// Clears view-owned preview payload while allowing a user-started export to finish after the
     /// popover or its virtualized row disappears.
     func resetPreviewContent() {
         presentationSize = nil
         previewLayoutScalePercent = nil
         previewCGImage = nil
+        isImageUnavailable = false
+        fileIcon = nil
         previewPixelSize = nil
         fileIsAvailable = nil
         textContent = nil
@@ -160,6 +176,8 @@ final class HoverPreviewModel {
         presentationSize = source.presentationSize
         previewLayoutScalePercent = source.previewLayoutScalePercent
         previewCGImage = source.previewCGImage
+        isImageUnavailable = source.isImageUnavailable
+        fileIcon = source.fileIcon
         previewPixelSize = source.previewPixelSize
         fileIsAvailable = source.fileIsAvailable
         textContent = source.textContent

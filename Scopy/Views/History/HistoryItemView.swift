@@ -214,11 +214,6 @@ struct HistoryItemView: View, Equatable {
         nonmutating set { interactionState?.previewCoordinator.hoverExitTask = newValue }
     }
 
-    private var isPopoverHovering: Bool {
-        get { interactionState?.previewCoordinator.isPopoverHovering ?? false }
-        nonmutating set { interactionState?.previewCoordinator.isPopoverHovering = newValue }
-    }
-
     private var imagePopoverToken: UUID {
         interactionState?.previewCoordinator.imagePopoverToken ?? Self.inactivePopoverToken
     }
@@ -631,23 +626,11 @@ struct HistoryItemView: View, Equatable {
     private func isHoverPreviewRequestCurrent(
         state: HistoryItemInteractionState,
         revision: ClipboardItemContentRevision,
-        attachmentToken: HistoryItemInteractionSessionStore.AttachmentToken,
-        allowPresentedPopover: Bool = false
+        attachmentToken: HistoryItemInteractionSessionStore.AttachmentToken
     ) -> Bool {
-        guard isViewInteractionCurrent(
-            state,
-            revision: revision,
-            attachmentToken: attachmentToken
-        ) else { return false }
-        return HoverPreviewLivenessPolicy.isRequestCurrent(
-            isTaskCancelled: Task.isCancelled,
-            isPreviewInteractionSuppressed: isPreviewInteractionSuppressed,
-            isRowHovering: isHovering,
-            isPopoverHovering: isPopoverHovering,
-            isTextPreviewPresented: isTextPreviewPresented,
-            isFilePreviewPresented: isFilePreviewPresented,
-            allowPresentedPopover: allowPresentedPopover
-        )
+        !Task.isCancelled && !isPreviewInteractionSuppressed &&
+            isViewInteractionCurrent(state, revision: revision, attachmentToken: attachmentToken) &&
+            state.previewCoordinator.acceptsPreviewResults
     }
 
     private func isMarkdownRenderCurrent(
@@ -656,20 +639,8 @@ struct HistoryItemView: View, Equatable {
         attachmentToken: HistoryItemInteractionSessionStore.AttachmentToken,
         source: String
     ) -> Bool {
-        guard isViewInteractionCurrent(
-            state,
-            revision: revision,
-            attachmentToken: attachmentToken
-        ) else { return false }
-        return HoverPreviewLivenessPolicy.isMarkdownRenderCurrent(
-            isTaskCancelled: Task.isCancelled,
-            isPreviewInteractionSuppressed: isPreviewInteractionSuppressed,
-            isRowHovering: isHovering,
-            isPopoverHovering: isPopoverHovering,
-            isTextPreviewPresented: isTextPreviewPresented,
-            isFilePreviewPresented: isFilePreviewPresented,
-            sourceMatchesPreviewText: state.previewModel.text == source
-        )
+        isHoverPreviewRequestCurrent(state: state, revision: revision, attachmentToken: attachmentToken) &&
+            state.previewModel.text == source
     }
 
     private var filePreviewInfo: FilePreviewInfo? {
@@ -684,39 +655,21 @@ struct HistoryItemView: View, Equatable {
         descriptor.filePreviewKind
     }
 
+    // SwiftUI builds the menu with the row's body, so its conditions read only the item. Whether
+    // the files are still there is checked, off the main thread, by the action that needs them.
     private var canSendViaAirDrop: Bool {
-        switch item.type {
-        case .file:
-            return !FilePreviewSupport.fileURLs(from: item.plainText).isEmpty
-        case .image:
-            return true
-        case .text, .rtf, .html, .other:
-            return false
-        }
+        item.type == .image || (item.type == .file && FilePreviewSupport.mentionsFilePath(item.plainText))
     }
 
     private var canOpenContainingFolder: Bool {
         switch item.type {
         case .file:
-            return !FilePreviewSupport.fileURLs(from: item.plainText).isEmpty
+            return FilePreviewSupport.mentionsFilePath(item.plainText)
         case .image:
-            guard realImageFileURL != nil else { return false }
-            return true
+            return item.storageRef?.isEmpty == false || FilePreviewSupport.mentionsFilePath(item.plainText)
         case .text, .rtf, .html, .other:
             return false
         }
-    }
-
-    private var realImageFileURL: URL? {
-        if let storageRef = item.storageRef, !storageRef.isEmpty {
-            var isDirectory: ObjCBool = false
-            if FileManager.default.fileExists(atPath: storageRef, isDirectory: &isDirectory),
-               !isDirectory.boolValue {
-                return URL(fileURLWithPath: storageRef)
-            }
-        }
-
-        return FilePreviewSupport.fileURLs(from: item.plainText, policy: .regularFilesOnly).first
     }
 
     private var filePreviewIsMarkdown: Bool {
@@ -858,8 +811,9 @@ struct HistoryItemView: View, Equatable {
         .onChange(of: isSelected) { _, _ in occupancy?.rowDidChange() }
         .onChange(of: isAnyPreviewPresented) { _, presented in
             if presented {
-                _ = ensureInteractionState(for: .presentedPopover)
+                ensureInteractionState(for: .presentedPopover)?.previewCoordinator.popoverDidOpen()
             } else {
+                interactionState?.previewCoordinator.popoverDidClose()
                 releaseInteractionStateIfIdle()
                 occupancy?.rowDidChange()
             }
@@ -1299,8 +1253,7 @@ struct HistoryItemView: View, Equatable {
                     isHoverPreviewRequestCurrent(
                         state: state,
                         revision: expectedRevision,
-                        attachmentToken: attachmentToken,
-                        allowPresentedPopover: isMarkdownFile
+                        attachmentToken: attachmentToken
                     )
                 },
                 emit: { event in
@@ -1595,9 +1548,13 @@ struct HistoryItemView: View, Equatable {
         ) else { return }
         switch event {
         case .present(let kind):
+            state.previewCoordinator.popoverDidOpen()
             requestPopover(kind)
         case .image(let cgImage):
             state.previewModel.previewCGImage = cgImage
+            state.previewModel.isImageUnavailable = cgImage == nil
+        case .fileIcon(let icon):
+            state.previewModel.fileIcon = icon
         case .imagePixelSize(let size):
             state.previewModel.previewPixelSize = size
         case .fileAvailability(let isAvailable):
@@ -1611,7 +1568,7 @@ struct HistoryItemView: View, Equatable {
         case .markdownDocument(let document):
             state.previewModel.setMarkdownDocumentAwaitingLiveRender(document)
         case .prewarmMarkdownDocument(let document):
-            guard !isAnyPreviewPresented else { return }
+            guard !state.previewCoordinator.isPopoverOpen else { return }
             markdownWebViewController.prewarm(
                 html: document.html,
                 renderCacheKey: document.renderKey,
@@ -1817,8 +1774,7 @@ struct HistoryItemView: View, Equatable {
                     isHoverPreviewRequestCurrent(
                         state: state,
                         revision: expectedRevision,
-                        attachmentToken: attachmentToken,
-                        allowPresentedPopover: true
+                        attachmentToken: attachmentToken
                     )
                 },
                 emit: { event in

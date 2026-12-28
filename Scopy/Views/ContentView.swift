@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 import ScopyKit
 
@@ -6,9 +7,11 @@ struct ContentView: View {
     @Environment(AppState.self) private var appState
     @Environment(HistoryViewModel.self) private var historyViewModel
     @FocusState private var searchFocused: Bool
-    @State private var showClearConfirmation = false
 
     var body: some View {
+        @Bindable var appState = appState
+        @Bindable var historyViewModel = historyViewModel
+
         ZStack {
             VisualEffectView()
                 .ignoresSafeArea()
@@ -31,24 +34,25 @@ struct ContentView: View {
                 )
             }
         }
-        .onAppear {
-            if appState.startupPhase == .running {
-                searchFocused = true
-                Task {
-                    await historyViewModel.loadIfStale()
-                }
-            }
-        }
         .onKeyPress { keyPress in
             handleKeyPress(keyPress)
         }
-        .alert("Clear All History", isPresented: $showClearConfirmation) {
+        .alert("Clear All History", isPresented: $appState.isClearConfirmationPresented) {
             Button("Cancel", role: .cancel) { }
             Button("Clear All", role: .destructive) {
                 Task { await historyViewModel.clearAll() }
             }
         } message: {
-            Text("This will permanently delete all clipboard history. This action cannot be undone.")
+            Text("This will permanently delete every item that is not pinned. Pinned items are kept. This action cannot be undone.")
+        }
+        .alert("Copied, but Not Pasted", isPresented: $historyViewModel.isPastePermissionAlertPresented) {
+            Button("Open System Settings") {
+                appState.closePanelHandler?()
+                NSWorkspace.shared.open(Self.accessibilitySettingsURL)
+            }
+            Button("OK", role: .cancel) { appState.closePanelHandler?() }
+        } message: {
+            Text("The image is on the clipboard, so you can paste it yourself. To let Scopy paste for you, turn it on in System Settings > Privacy & Security > Accessibility. If it is already on, remove it from that list and add it again: macOS drops the permission when Scopy is updated.")
         }
     }
 
@@ -71,16 +75,19 @@ struct ContentView: View {
 
             FooterView(openSettings: appState.openSettingsHandler)
         }
+        // The panel can open before the content is ready, and keeps its views while closed.
+        .onAppear { searchFocused = true }
+        .onChange(of: appState.searchFocusRequest) { searchFocused = true }
     }
 
-    private func handleKeyPress(_ keyPress: KeyPress) -> KeyPress.Result {
-        // ⌥⌫ is handled by AppDelegate's key monitor, which knows the first responder.
-        // ⌘⌫ clears all history after confirmation.
-        if keyPress.key == .delete && keyPress.modifiers.contains(.command) {
-            showClearConfirmation = true
-            return .handled
-        }
+    private static let accessibilitySettingsURL = URL(
+        string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
+    )!
 
+    private static let keypadEnter = KeyEquivalent("\u{3}")
+
+    private func handleKeyPress(_ keyPress: KeyPress) -> KeyPress.Result {
+        // ⌥⌫ and ⌘⌫ are handled by AppDelegate's key monitor, which knows the first responder.
         switch keyPress.key {
         case .downArrow:
             historyViewModel.highlightNext()
@@ -88,7 +95,7 @@ struct ContentView: View {
         case .upArrow:
             historyViewModel.highlightPrevious()
             return .handled
-        case .return:
+        case .return, Self.keypadEnter:
             Task { await historyViewModel.selectCurrent() }
             return .handled
         case .escape:

@@ -8,6 +8,8 @@ import SwiftUI
 /// instead of the screen-derived popover budget, while preserving the document's canonical
 /// layout and display-fit scale.
 struct PinnedPreviewWindowView: View {
+    @Environment(SettingsViewModel.self) private var settingsViewModel
+
     let preview: PinnedPreview
     let onKeepsOnTopChange: @MainActor (Bool) -> Void
     let onDismiss: @MainActor () -> Void
@@ -43,6 +45,11 @@ struct PinnedPreviewWindowView: View {
         }
         .ignoresSafeArea()
         .frame(minWidth: 320, minHeight: 200)
+        .task {
+            await preview.model.prepareMissingMarkdownDocument(
+                layoutScale: MarkdownPreviewLayoutScalePreference.active(settings: settingsViewModel.settings)
+            )
+        }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("PinnedPreview.Window")
     }

@@ -2,6 +2,7 @@ import AppKit
 import CoreGraphics
 import Foundation
 import ImageIO
+import SwiftUI
 import XCTest
 @testable import Scopy
 @testable import ScopyKit
@@ -20,6 +21,14 @@ private actor PreviewWorkerGate {
         continuation?.resume()
         continuation = nil
     }
+}
+
+private final class IconReadCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var count = 0
+
+    var value: Int { lock.withLock { count } }
+    func increment() { lock.withLock { count += 1 } }
 }
 
 private final class RenderProbe: @unchecked Sendable {
@@ -1125,48 +1134,235 @@ final class HoverPreviewTests: XCTestCase {
         }
     }
 
-    // MARK: - Hover Preview Liveness Policy
+    // MARK: - Late Results
 
-    func testMarkdownRenderStaysCurrentWhenRowHoverTransfersToPresentedPopover() {
-        XCTAssertTrue(
-            HoverPreviewLivenessPolicy.isMarkdownRenderCurrent(
-                isTaskCancelled: false,
-                isPreviewInteractionSuppressed: false,
-                isRowHovering: false,
-                isPopoverHovering: false,
-                isTextPreviewPresented: false,
-                isFilePreviewPresented: true,
-                sourceMatchesPreviewText: true
-            )
-        )
+    private enum PointerMove: CaseIterable {
+        case staysOnRow, entersPopover, crossesTowardPopover
+        case leaves, scrolls, popoverCloses
+        case leavesBeforeThePopoverOpens
+
+        var delivers: Bool {
+            switch self {
+            case .staysOnRow, .entersPopover, .crossesTowardPopover: true
+            case .leaves, .scrolls, .popoverCloses, .leavesBeforeThePopoverOpens: false
+            }
+        }
     }
 
-    func testNonMarkdownPreviewDoesNotStayCurrentAfterRowHoverEnds() {
-        XCTAssertFalse(
-            HoverPreviewLivenessPolicy.isRequestCurrent(
-                isTaskCancelled: false,
-                isPreviewInteractionSuppressed: false,
-                isRowHovering: false,
-                isPopoverHovering: false,
-                isTextPreviewPresented: false,
-                isFilePreviewPresented: true,
-                allowPresentedPopover: false
-            )
-        )
+    /// The image arrives after the popover opened and the pointer moved on. The coordinator's
+    /// state now, not the state when the request started, decides whether it is delivered.
+    func testALateImageReachesTheOpenPopoverUntilThePointerReallyLeaves() async throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("scopy-late-\(UUID().uuidString).png")
+        defer { try? FileManager.default.removeItem(at: url) }
+        try writePNG(width: 40, height: 10, to: url)
+        let png = try Data(contentsOf: url)
+
+        for move in PointerMove.allCases {
+            let coordinator = HistoryItemPreviewCoordinator()
+            let model = HoverPreviewModel()
+            let reading = expectation(description: "image read started for \(move)")
+            let gate = PreviewWorkerGate()
+            let item = makeItem(type: .image, contentHash: UUID().uuidString, plainText: "Image")
+            let opensPopover = move != .leavesBeforeThePopoverOpens
+            var rejections = 0
+            coordinator.isHovering = true
+            coordinator.presentPreview(.image)
+            let task = Task { @MainActor in
+                await HistoryHoverPreviewPipeline.run(
+                    request: .image(HistoryHoverPreviewPipeline.imageRequest(item: item, delay: opensPopover ? 0 : 60)),
+                    getImageData: {
+                        await gate.wait(started: reading)
+                        return png
+                    },
+                    isCurrent: {
+                        let isCurrent = !Task.isCancelled && coordinator.acceptsPreviewResults
+                        if !isCurrent { rejections += 1 }
+                        return isCurrent
+                    },
+                    emit: { event in
+                        switch event {
+                        case .present:
+                            coordinator.popoverDidOpen()
+                        case .image(let image):
+                            model.previewCGImage = image
+                        default:
+                            break
+                        }
+                    }
+                )
+            }
+            coordinator.hoverPreviewTask = task
+            await fulfillment(of: [reading], timeout: 5)
+            while opensPopover, !coordinator.isPopoverOpen { await Task.yield() }
+
+            let dismiss: @MainActor () -> Void = {
+                coordinator.dismissPreview(hidePopovers: true, requestPopover: { _ in }, resetPreviewModel: { })
+            }
+            if move != .staysOnRow { coordinator.isHovering = false }
+            switch move {
+            case .staysOnRow, .crossesTowardPopover, .leavesBeforeThePopoverOpens:
+                break
+            case .entersPopover:
+                coordinator.handlePopoverHover(true, isRowHovering: false, cancelHoverExit: { }, scheduleHoverExit: { })
+            case .leaves, .scrolls:
+                dismiss()
+            case .popoverCloses:
+                coordinator.handleSystemDismiss(
+                    for: .image, token: coordinator.imagePopoverToken, isRowHovering: { false }, resetPreviewState: dismiss
+                )
+            }
+            await gate.release()
+            if move == .leavesBeforeThePopoverOpens {
+                while rejections == 0 { await Task.yield() }
+                task.cancel()  // It would otherwise wait out its preview delay.
+            }
+            await task.value
+            XCTAssertEqual(model.previewCGImage != nil, move.delivers, "\(move)")
+        }
     }
 
-    func testMarkdownRenderRequiresMatchingPreviewText() {
-        XCTAssertFalse(
-            HoverPreviewLivenessPolicy.isMarkdownRenderCurrent(
-                isTaskCancelled: false,
-                isPreviewInteractionSuppressed: false,
-                isRowHovering: false,
-                isPopoverHovering: true,
-                isTextPreviewPresented: true,
-                isFilePreviewPresented: false,
-                sourceMatchesPreviewText: false
+    // MARK: - Slow Volumes
+
+    /// A named pipe whose writer stays silent: reading it blocks and cannot be cancelled, like a
+    /// file on a volume that has stopped answering.
+    private func makeStuckFile(_ name: String) throws -> URL {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("scopy-stuck-\(UUID().uuidString)-\(name)")
+        XCTAssertEqual(mkfifo(url.path, 0o600), 0)
+        return url
+    }
+
+    func testFourStuckFilesDoNotHoldUpAMarkdownTextPreview() async throws {
+        let stuck = try (0..<4).map { try makeStuckFile("\($0).md") }
+        defer { stuck.forEach { try? FileManager.default.removeItem(at: $0) } }
+        var hovers: [Task<Void, Never>] = []
+        var writers: [Int32] = []
+        for url in stuck {
+            hovers.append(Task { @MainActor in
+                await HistoryHoverPreviewPipeline.run(
+                    request: .markdownFile(.init(
+                        cacheKey: "file|\(url.path)", url: url, delay: 0, markdownLayoutScale: .percent100
+                    )),
+                    isCurrent: { true },
+                    emit: { _ in }
+                )
+            })
+            // A writer can open the pipe only once the preview is reading it.
+            var writer = open(url.path, O_WRONLY | O_NONBLOCK)
+            let deadline = Date().addingTimeInterval(5)
+            while writer < 0, Date() < deadline {
+                try await Task.sleep(nanoseconds: 5_000_000)
+                writer = open(url.path, O_WRONLY | O_NONBLOCK)
+            }
+            XCTAssertGreaterThanOrEqual(writer, 0, "The preview is stuck reading the file")
+            writers.append(writer)
+        }
+        hovers.forEach { $0.cancel() }
+
+        let presented = expectation(description: "Markdown text opens while the files are stuck")
+        let item = makeItem(type: .text, contentHash: UUID().uuidString, plainText: "# Title\n\nBody")
+        let hover = Task { @MainActor in
+            await HistoryHoverPreviewPipeline.run(
+                request: .text(HistoryHoverPreviewPipeline.textRequest(item: item, delay: 0)),
+                isCurrent: { true },
+                emit: { if case .present(.text) = $0 { presented.fulfill() } }
             )
+        }
+        await fulfillment(of: [presented], timeout: 5)
+
+        // Closing the writers ends the reads, so the shared pools are free again.
+        writers.forEach { close($0) }
+        await hover.value
+        for hover in hovers { await hover.value }
+    }
+
+    /// The view must not ask the file system for an icon while it builds or measures itself.
+    func testAFilePreviewWithoutAPictureShowsAnIconWithoutReadingTheFileOnTheMainThread() async throws {
+        let method = try XCTUnwrap(class_getInstanceMethod(NSWorkspace.self, #selector(NSWorkspace.icon(forFile:))))
+        let original = method_getImplementation(method)
+        let reads = IconReadCounter()
+        let replacement: @convention(block) (NSWorkspace, NSString) -> NSImage = { _, _ in
+            reads.increment()
+            return NSImage(size: NSSize(width: 32, height: 32))
+        }
+        method_setImplementation(method, imp_implementationWithBlock(replacement))
+        defer { method_setImplementation(method, original) }
+
+        let model = HoverPreviewModel()
+        let host = NSHostingView(rootView: HistoryItemFilePreviewView(
+            model: model, thumbnailPath: nil, kind: .other, filePath: "/Volumes/stuck/archive.zip",
+            markdownWebViewController: nil
+        ))
+        host.frame = NSRect(x: 0, y: 0, width: 400, height: 400)
+        host.layoutSubtreeIfNeeded()
+        XCTAssertGreaterThan(host.fittingSize.height, 0)
+        XCTAssertEqual(reads.value, 0)
+    }
+
+    func testAFileWithoutAStillDeliversItsFinderIcon() async throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("scopy-icon-\(UUID().uuidString).png")
+        defer { try? FileManager.default.removeItem(at: url) }
+        try Data("not an image".utf8).write(to: url)
+        let events = try await runFilePreview(of: url)
+        XCTAssertTrue(events.contains { if case .image(.none) = $0 { true } else { false } })
+        let icon = try XCTUnwrap(events.compactMap { event -> CGImage? in
+            if case .fileIcon(let icon) = event { icon } else { nil }
+        }.first)
+        XCTAssertGreaterThan(icon.width, 0)
+    }
+
+    private func runFilePreview(of url: URL) async throws -> [HistoryHoverPreviewPipeline.Event] {
+        let item = makeItem(type: .file, contentHash: UUID().uuidString, plainText: url.path)
+        let info = try XCTUnwrap(FilePreviewSupport.previewInfo(from: url.path, requireExists: true))
+        var events: [HistoryHoverPreviewPipeline.Event] = []
+        await HistoryHoverPreviewPipeline.run(
+            request: .file(HistoryHoverPreviewPipeline.fileRequest(item: item, previewInfo: info, isMarkdown: false, delay: 0)),
+            isCurrent: { true },
+            emit: { events.append($0) }
         )
+        return events
+    }
+
+    // MARK: - Failed Images
+
+    func testAnUnreadableImageEndsItsPreviewInsteadOfLoadingForever() async throws {
+        for data in [nil, Data("not an image".utf8)] {
+            let item = makeItem(type: .image, contentHash: UUID().uuidString, plainText: "Image")
+            var results: [CGImage?] = []
+            await HistoryHoverPreviewPipeline.run(
+                request: .image(HistoryHoverPreviewPipeline.imageRequest(item: item, delay: 0)),
+                getImageData: { data },
+                isCurrent: { true },
+                emit: { if case .image(let image) = $0 { results.append(image) } }
+            )
+            XCTAssertEqual(results.count, 1)
+            XCTAssertNil(results.first ?? nil)
+        }
+    }
+
+    func testAFailedImageWithAMissingThumbnailStopsShowingProgress() async throws {
+        let model = HoverPreviewModel()
+        let host = NSHostingView(rootView: HistoryItemImagePreviewView(
+            model: model, thumbnailPath: "/nonexistent/\(UUID().uuidString).png"
+        ))
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 400, height: 400), styleMask: [.borderless], backing: .buffered, defer: false
+        )
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        defer { window.close() }
+        func showsProgress(_ view: NSView) -> Bool {
+            view is NSProgressIndicator || view.subviews.contains(where: showsProgress)
+        }
+        host.layoutSubtreeIfNeeded()
+        XCTAssertTrue(showsProgress(host), "Loading until the preparation ends")
+
+        model.isImageUnavailable = true
+        let deadline = Date().addingTimeInterval(5)
+        while showsProgress(host), Date() < deadline {
+            try await Task.sleep(nanoseconds: 10_000_000)
+            host.layoutSubtreeIfNeeded()
+        }
+        XCTAssertFalse(showsProgress(host))
     }
 
     // MARK: - Hover Preview Image Cache

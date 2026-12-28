@@ -6,8 +6,6 @@ import XCTest
 /// A pinned preview is deliberately decoupled from the row that created it: it holds its own copy
 /// of the rendered content so scrolling, row recycling and hovering other rows cannot disturb it,
 /// and it closes only on an explicit action or when its item is gone.
-///
-/// It also holds the panel dismiss policy that keeps the panel open while the pinned window is used.
 @MainActor
 final class PinnedPreviewControllerTests: XCTestCase {
     private var controller: PinnedPreviewController!
@@ -89,6 +87,26 @@ final class PinnedPreviewControllerTests: XCTestCase {
         )
 
         XCTAssertNil(preview, "An empty preview has nothing to pin")
+    }
+
+    /// Pinning in the moment between reading a Markdown file and preparing its document.
+    func testMarkdownPinnedBeforeItsDocumentIsReadyFinishesOnItsOwn() async throws {
+        let item = Self.makeItem()
+        let source = HoverPreviewModel()
+        source.primeTextPreview(content: .markdownSource("# Title\n\nBody"))
+        let preview = try XCTUnwrap(PinnedPreview(
+            item: item, revision: ClipboardItemContentRevision(item: item), kind: .file,
+            filePreviewKind: .other, filePreviewPath: "/tmp/notes.md", source: source,
+            markdownWebViewController: MarkdownPreviewWebViewController()
+        ))
+        source.resetPreviewContent()
+        XCTAssertTrue(controller.pin(preview, settingsViewModel: settingsViewModel))
+
+        let deadline = Date().addingTimeInterval(5)
+        while preview.model.markdownDocument == nil, Date() < deadline {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertEqual(preview.model.markdownDocument?.source, "# Title\n\nBody")
     }
 
     func testPinThenDismissClearsTheWindowState() {
@@ -340,80 +358,6 @@ final class PinnedPreviewControllerTests: XCTestCase {
         await viewModel.handleEvent(try await stack.nextHistoryEvent())
         controller.reconcile(snapshot: viewModel.contentRevisionReconciliationSnapshot)
         XCTAssertFalse(controller.isPinned(itemID: item.id), "Deleting the item itself still closes it")
-    }
-
-    // MARK: - Floating Panel Dismiss Policy
-
-    /// The history panel closes when focus leaves it. Pinning a preview opens a second Scopy window,
-    /// and clicking or dragging that window must not take the panel down with it — while every other
-    /// way of losing key focus has to keep behaving exactly as before.
-
-    private final class StubWindow: NSWindow {}
-
-    private func makeWindow() -> StubWindow {
-        StubWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 10, height: 10),
-            styleMask: [.titled],
-            backing: .buffered,
-            defer: true
-        )
-    }
-
-    func testClosesWhenThereIsNoCausingEvent() {
-        XCTAssertTrue(
-            FloatingPanelDismissPolicy.closesOnResignKey(
-                eventType: nil,
-                eventWindow: nil,
-                isPinnedPreviewWindow: { _ in true }
-            )
-        )
-    }
-
-    func testClosesForNonMouseEvents() {
-        XCTAssertTrue(
-            FloatingPanelDismissPolicy.closesOnResignKey(
-                eventType: .keyDown,
-                eventWindow: makeWindow(),
-                isPinnedPreviewWindow: { _ in true }
-            ),
-            "Only a click into the pinned preview is exempt"
-        )
-    }
-
-    func testClosesWhenTheClickLandedOutsideAnyScopyWindow() {
-        XCTAssertTrue(
-            FloatingPanelDismissPolicy.closesOnResignKey(
-                eventType: .leftMouseDown,
-                eventWindow: nil,
-                isPinnedPreviewWindow: { _ in true }
-            ),
-            "A click with no window of ours behind it means focus left Scopy"
-        )
-    }
-
-    func testStaysOpenWhenTheClickLandedInThePinnedPreviewWindow() {
-        let window = makeWindow()
-        for type in [NSEvent.EventType.leftMouseDown, .rightMouseDown, .otherMouseDown] {
-            XCTAssertFalse(
-                FloatingPanelDismissPolicy.closesOnResignKey(
-                    eventType: type,
-                    eventWindow: window,
-                    isPinnedPreviewWindow: { $0 === window }
-                ),
-                "Interacting with the pinned preview must not close the history panel (\(type.rawValue))"
-            )
-        }
-    }
-
-    func testClosesWhenTheClickLandedInADifferentScopyWindow() {
-        XCTAssertTrue(
-            FloatingPanelDismissPolicy.closesOnResignKey(
-                eventType: .leftMouseDown,
-                eventWindow: makeWindow(),
-                isPinnedPreviewWindow: { _ in false }
-            ),
-            "Only the pinned preview is exempt; other windows keep the previous behaviour"
-        )
     }
 
     // MARK: - Helpers

@@ -250,7 +250,7 @@ struct HistoryListView: View {
             return
         }
         let filePreview = kind == .file
-            ? FilePreviewSupport.previewSummary(from: item.plainText, requireExists: true) : nil
+            ? FilePreviewSupport.previewSummary(from: item.plainText, requireExists: false) : nil
         let controller = model.isMarkdown ? sharedMarkdownPreview.controller : nil
         guard let preview = PinnedPreview(
             item: item,

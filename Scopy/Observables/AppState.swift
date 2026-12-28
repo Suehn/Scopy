@@ -55,6 +55,9 @@ final class AppState {
     @ObservationIgnored private var lastAppliedSettings: SettingsDTO?
 
     var startupPhase: StartupPhase = .idle
+    var isClearConfirmationPresented = false
+    /// Changes each time the opened panel should put the keyboard back into the search field.
+    private(set) var searchFocusRequest = 0
 
     private struct ServiceEnvironmentOptions {
         let databasePath: String?
@@ -173,6 +176,19 @@ final class AppState {
         await historyViewModel.load()
         guard !Task.isCancelled else { return }
         startupPhase = .running
+    }
+
+    func requestSearchFocus() {
+        searchFocusRequest += 1
+    }
+
+    /// Nothing the closed panel was asking for may greet the next open.
+    func panelDidClose() {
+        isClearConfirmationPresented = false
+        historyViewModel.isPastePermissionAlertPresented = false
+        historyViewModel.setQuickSlotHintsVisible(false)
+        // The deletion is already committed; once the panel is gone there is no Undo to offer.
+        historyViewModel.dismissUndoDeletion()
     }
 
     func copyStartupDiagnostics(to pasteboard: NSPasteboard) {

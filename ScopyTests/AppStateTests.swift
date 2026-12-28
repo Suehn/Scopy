@@ -41,6 +41,66 @@ final class AppStateTests: XCTestCase {
         XCTAssertEqual(pasteRequestCount, 1)
     }
 
+    func testCodexCopyWithoutAccessibilityPermissionSaysThatNothingWasPasted() async throws {
+        let stack = try await makeStack(items: 2)
+        let appState = makeAppState(stack)
+        await appState.start()
+        let model = appState.historyViewModel
+        var closeCount = 0
+        var pasteCount = 0
+        appState.closePanelHandler = { closeCount += 1 }
+        appState.pasteAfterCopyHandler = { pasteCount += 1 }
+        model.canPasteIntoOtherApps = { false }
+
+        await model.selectOptimizedForCodex(model.items[0])
+        XCTAssertEqual(stack.pasteboard.string(forType: .string), model.items[0].plainText)
+        XCTAssertTrue(model.isPastePermissionAlertPresented)
+        XCTAssertEqual(closeCount, 0, "The panel stays to show the message")
+        XCTAssertEqual(pasteCount, 0)
+
+        appState.panelDidClose()
+        await model.select(model.items[1])
+        XCTAssertEqual(closeCount, 1)
+        XCTAssertFalse(model.isPastePermissionAlertPresented, "A plain copy needs no permission")
+    }
+
+    func testRowActionsAreIgnoredWhileHistoryIsBeingCleared() async throws {
+        let stack = try await makeStack(items: 4, pinned: [0])
+        let appState = makeAppState(stack)
+        await appState.start()
+        let model = appState.historyViewModel
+        let gate = InterceptingClipboardService.Gate()
+        var clearCount = 0
+        stack.client.onClearAll = { _, proceed in
+            clearCount += 1
+            if clearCount == 1 { await gate.wait() }
+            try await proceed()
+        }
+        let item = try XCTUnwrap(model.unpinnedItems.first)
+        let pinned = try XCTUnwrap(model.pinnedItems.first)
+        model.selectedID = item.id
+        let clearing = Task { await model.clearAll() }
+        while gate.entered == 0 { await Task.yield() }
+        XCTAssertTrue(model.isClearingHistory)
+
+        await model.clearAll()
+        await model.select(pinned)
+        await model.selectCurrent()
+        await model.delete(pinned)
+        await model.deleteSelectedItem()
+        await model.togglePin(pinned)
+        XCTAssertEqual(clearCount, 1)
+        XCTAssertEqual(stack.client.copiedItemIDs, [])
+        XCTAssertNil(model.undoableDeletionID)
+
+        gate.open()
+        await clearing.value
+        XCTAssertFalse(model.isClearingHistory)
+        let remaining = try await stack.client.fetchHistoryPage(limit: 10, after: nil)
+        XCTAssertEqual(remaining.pinnedItems.map(\.id), [pinned.id])
+        XCTAssertEqual(remaining.items.map(\.id), [])
+    }
+
     func testClearAllAppliesPublishedDeletionSetWithoutReloading() async throws {
         let stack = try await makeStack(items: 3, pinned: [0])
         let appState = makeAppState(stack)

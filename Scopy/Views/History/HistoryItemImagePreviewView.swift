@@ -11,6 +11,7 @@ struct HistoryItemImagePreviewView: View {
 
     @State private var loadedThumbnail: NSImage?
     @State private var lastLoadedPath: String?
+    @State private var unreadableThumbnailPath: String?
 
     var body: some View {
         let width: CGFloat = max(1, sizeBudget.maxWidth)
@@ -46,7 +47,7 @@ struct HistoryItemImagePreviewView: View {
             Image(decorative: cgImage, scale: 1.0)
                 .resizable()
                 .aspectRatio(contentMode: .fit)
-        } else if let thumbnailPath {
+        } else if let thumbnailPath, thumbnailPath != unreadableThumbnailPath {
             let loaded = lastLoadedPath == thumbnailPath ? loadedThumbnail : nil
             let cached = ThumbnailCache.shared.cachedImage(path: thumbnailPath) ?? loaded
 
@@ -61,6 +62,10 @@ struct HistoryItemImagePreviewView: View {
                         await loadThumbnailIfNeeded(path: thumbnailPath)
                     }
             }
+        } else if model.isImageUnavailable {
+            Label("Preview unavailable", systemImage: "photo.badge.exclamationmark")
+                .foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
             ProgressView()
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -103,7 +108,10 @@ struct HistoryItemImagePreviewView: View {
 
         let image = await ThumbnailCache.shared.loadImage(path: path, priority: .userInitiated)
         guard !Task.isCancelled else { return }
-        guard let image else { return }
+        guard let image else {
+            unreadableThumbnailPath = path
+            return
+        }
         loadedThumbnail = image
     }
 }

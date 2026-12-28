@@ -18,6 +18,8 @@ final class HistoryItemPreviewCoordinator {
     @ObservationIgnored var hoverExitTask: Task<Void, Never>?
     @ObservationIgnored private let hoverIntentController: HoverPreviewIntentController
     @ObservationIgnored private var popoverScreenFrame: CGRect?
+    /// Whether this row's popover was asked for and has not been dismissed since.
+    @ObservationIgnored private(set) var isPopoverOpen = false
 
     init(hoverIntentController: HoverPreviewIntentController? = nil) {
         self.hoverIntentController = hoverIntentController ?? HoverPreviewIntentController()
@@ -28,9 +30,23 @@ final class HistoryItemPreviewCoordinator {
             hoverExitTask != nil || hoverIntentController.isActive
     }
 
+    /// Whether a result that arrives now still has a preview to land in. Before the popover opens
+    /// that takes the pointer on the row; an open popover keeps receiving while the pointer is
+    /// inside it or on its way there, until it is dismissed.
+    var acceptsPreviewResults: Bool { isHovering || isPopoverOpen }
+
+    func popoverDidOpen() {
+        isPopoverOpen = true
+    }
+
+    func popoverDidClose() {
+        isPopoverOpen = false
+    }
+
     func presentPreview(_ kind: HoverPreviewPopoverKind) {
         cancelHoverExitTask()
         popoverScreenFrame = nil
+        isPopoverOpen = false
         refreshPopoverToken(for: kind)
         cancelPreviewTasks()
     }
@@ -77,6 +93,7 @@ final class HistoryItemPreviewCoordinator {
         guard popoverToken(for: kind) == token else { return }
         cancelHoverExitTask()
         popoverScreenFrame = nil
+        isPopoverOpen = false
         isPopoverHovering = false
         isResizing = false
         Task { @MainActor [weak self] in
@@ -166,6 +183,7 @@ final class HistoryItemPreviewCoordinator {
         textPopoverToken = UUID()
         filePopoverToken = UUID()
         popoverScreenFrame = nil
+        isPopoverOpen = false
         isPopoverHovering = false
         isResizing = false
     }

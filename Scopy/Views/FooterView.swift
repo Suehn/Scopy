@@ -44,6 +44,15 @@ struct FooterView: View {
                     .foregroundStyle(ScopyColors.warning)
                     .accessibilityIdentifier("Footer.ActionError")
                     .onTapGesture { historyViewModel.clearActionError() }
+                } else if historyViewModel.isClearingHistory {
+                    HStack(spacing: ScopySpacing.xs) {
+                        ProgressView()
+                            .controlSize(.mini)
+                        Text("Clearing history…")
+                    }
+                    .font(ScopyTypography.microMono)
+                    .foregroundStyle(ScopyColors.tertiaryText)
+                    .accessibilityIdentifier("Footer.Clearing")
                 } else if historyViewModel.undoableDeletionID != nil {
                     HStack(spacing: ScopySpacing.xs) {
                         Text("Deleted")

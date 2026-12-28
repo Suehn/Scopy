@@ -38,6 +38,17 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    enum CommandDeleteShortcut {
+        /// ⌘⌫ asks to clear the history. Text being edited keeps "delete to the start of the
+        /// line"; an empty search field has nothing to delete, and it has focus on every open.
+        @MainActor
+        static func clearsHistory(eventWindow: NSWindow?, historyWindow: NSWindow?) -> Bool {
+            if OptionDeleteShortcut.deletesItem(eventWindow: eventWindow, historyWindow: historyWindow) { return true }
+            guard let eventWindow, eventWindow === historyWindow else { return false }
+            return (eventWindow.firstResponder as? NSTextView)?.string.isEmpty == true
+        }
+    }
+
     var panel: FloatingPanel?
     private var uiTestWindow: NSWindow?
     private(set) var hotKeyService: HotKeyService?
@@ -88,12 +99,10 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             )
         }
 
-        let rootView = makeRootView(appState: appState)
-
         if isUITesting {
-            uiTestWindow = makeUITestWindow(rootView: rootView)
+            uiTestWindow = makeUITestWindow(rootView: Self.makeRootView(appState: appState))
         } else {
-            panel = makeMainPanel(rootView: rootView)
+            panel = Self.makeMainPanel(appState: appState, statusBarButton: statusItem.button)
         }
 
         _ = statusItem
@@ -124,7 +133,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         installMemoryPressureHandler()
     }
 
-    private func makeRootView(appState: AppState) -> some View {
+    private static func makeRootView(appState: AppState) -> some View {
         ContentView()
             .environment(appState)
             .environment(appState.historyViewModel)
@@ -142,28 +151,23 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         return window
     }
 
-    private func makeMainPanel<V: View>(rootView: V) -> FloatingPanel {
+    static func makeMainPanel(appState: AppState, statusBarButton: NSStatusBarButton?) -> FloatingPanel {
         let panel = FloatingPanel(
             contentRect: NSRect(x: 0, y: 0, width: Int(ScopySize.Window.mainWidth), height: Int(ScopySize.Window.mainHeight)),
-            statusBarButton: statusItem.button
+            statusBarButton: statusBarButton
         ) {
-            rootView
+            makeRootView(appState: appState)
         }
-        panel.onOpen = { [weak self] in
-            guard let self else { return }
-            let mode = self.appState.historyViewModel.searchMode
+        panel.onOpen = { [weak panel] in
+            if panel?.isEditingTextInAttachedWindow != true { appState.requestSearchFocus() }
+            let mode = appState.historyViewModel.searchMode
             guard mode == .fuzzy || mode == .fuzzyPlus else { return }
-            Task { [service = self.appState.service] in await service.prepareSearchSession() }
+            Task { [service = appState.service] in await service.prepareSearchSession() }
         }
-        panel.onClose = { [weak self] in
+        panel.onClose = {
             // Hover bitmaps are only useful while the panel is open; pinned windows keep their own.
             HoverPreviewImageCache.shared.removeAll()
-            // The deletion is already committed; once the panel is gone there is no Undo to offer.
-            guard let self else { return }
-            Task { @MainActor in
-                self.appState.historyViewModel.setQuickSlotHintsVisible(false)
-                self.appState.historyViewModel.dismissUndoDeletion()
-            }
+            Task { @MainActor in appState.panelDidClose() }
         }
         return panel
     }
@@ -222,6 +226,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 self?.panel?.close()
             }
         }
+        appState.historyViewModel.canPasteIntoOtherApps = { AXIsProcessTrusted() }
         appState.pasteAfterCopyHandler = { [weak self] in
             self?.pasteIntoFrontmostAppAfterPanelCloses()
         }
@@ -256,55 +261,11 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     /// Panel shortcuts live here rather than in SwiftUI so the first responder decides and the
     /// search field cannot consume them first.
     private func installLocalEventMonitors() {
-        let keyDownMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+        let inputMonitor = NSEvent.addLocalMonitorForEvents(
+            matching: [.keyDown, .leftMouseDown, .rightMouseDown]
+        ) { [weak self] event in
             guard let self else { return event }
-
-            let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-            let historyWindow = self.panel ?? self.uiTestWindow
-
-            // ⌥⌫ deletes the selected item unless text is being edited, where it stays word deletion.
-            if flags.contains(.option),
-               !flags.contains(.command),
-               !flags.contains(.control),
-               !flags.contains(.shift),
-               (event.keyCode == 51 || event.keyCode == 117),
-               OptionDeleteShortcut.deletesItem(eventWindow: event.window, historyWindow: historyWindow),
-               self.appState.historyViewModel.selectedID != nil {
-                Task { @MainActor in
-                    await self.appState.historyViewModel.deleteSelectedItem()
-                }
-                return nil
-            }
-
-            let isPlainCommand = Self.isPlainCommand(flags)
-
-            // ⌘Z undoes the last deletion only while its undo window is open; the rest of the
-            // time the key stays text undo for the search field and note editors.
-            if isPlainCommand,
-               event.keyCode == UInt16(kVK_ANSI_Z),
-               event.window === historyWindow,
-               self.appState.historyViewModel.undoableDeletionID != nil {
-                Task { @MainActor in
-                    await self.appState.historyViewModel.undoPendingDeletion()
-                }
-                return nil
-            }
-
-            // ⌘1–9 copies the n-th displayed row and closes the panel, like ⏎ on that row.
-            if isPlainCommand,
-               event.window === historyWindow,
-               let slot = QuickSlotShortcut.slot(forKeyCode: event.keyCode) {
-                Task { @MainActor in
-                    await self.appState.historyViewModel.selectQuickSlot(slot)
-                }
-                return nil
-            }
-
-            if isPlainCommand, event.charactersIgnoringModifiers == "," {
-                self.openSettings()
-                return nil
-            }
-            return event
+            return self.handleLocalInput(event)
         }
 
         // The ⌘n row hints follow the modifier state itself, not a key press.
@@ -317,7 +278,78 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             return event
         }
 
-        localEventMonitors = [keyDownMonitor, flagsChangedMonitor].compactMap { $0 }
+        localEventMonitors = [inputMonitor, flagsChangedMonitor].compactMap { $0 }
+    }
+
+    /// Handles an event before its window sees it; nil consumes it.
+    func handleLocalInput(_ event: NSEvent) -> NSEvent? {
+        let historyWindow = panel ?? uiTestWindow
+
+        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+
+        // A click or row shortcut that queued up while the cleared rows were leaving the list was
+        // aimed at a row that is gone; delivered now it would act on whatever took its place.
+        if event.window != nil, event.window === historyWindow,
+           event.timestamp < appState.historyViewModel.rowsClearedAtUptime,
+           event.type != .keyDown || !flags.isDisjoint(with: [.command, .option]) ||
+               [kVK_Return, kVK_ANSI_KeypadEnter].contains(Int(event.keyCode)) {
+            return nil
+        }
+        guard event.type == .keyDown else { return event }
+
+        // ⌥⌫ deletes the selected item unless text is being edited, where it stays word deletion.
+        if flags.contains(.option),
+           !flags.contains(.command),
+           !flags.contains(.control),
+           !flags.contains(.shift),
+           (event.keyCode == 51 || event.keyCode == 117),
+           OptionDeleteShortcut.deletesItem(eventWindow: event.window, historyWindow: historyWindow),
+           appState.historyViewModel.selectedID != nil {
+            Task { @MainActor in
+                await appState.historyViewModel.deleteSelectedItem()
+            }
+            return nil
+        }
+
+        let isPlainCommand = Self.isPlainCommand(flags)
+
+        if isPlainCommand,
+           event.keyCode == UInt16(kVK_Delete),
+           !event.isARepeat,
+           CommandDeleteShortcut.clearsHistory(eventWindow: event.window, historyWindow: historyWindow),
+           appState.startupPhase == .running,
+           !appState.historyViewModel.isClearingHistory {
+            appState.isClearConfirmationPresented = true
+            return nil
+        }
+
+        // ⌘Z undoes the last deletion only while its undo window is open; the rest of the
+        // time the key stays text undo for the search field and note editors.
+        if isPlainCommand,
+           event.keyCode == UInt16(kVK_ANSI_Z),
+           event.window === historyWindow,
+           appState.historyViewModel.undoableDeletionID != nil {
+            Task { @MainActor in
+                await appState.historyViewModel.undoPendingDeletion()
+            }
+            return nil
+        }
+
+        // ⌘1–9 copies the n-th displayed row and closes the panel, like ⏎ on that row.
+        if isPlainCommand,
+           event.window === historyWindow,
+           let slot = QuickSlotShortcut.slot(forKeyCode: event.keyCode) {
+            Task { @MainActor in
+                await appState.historyViewModel.selectQuickSlot(slot)
+            }
+            return nil
+        }
+
+        if isPlainCommand, event.charactersIgnoringModifiers == "," {
+            openSettings()
+            return nil
+        }
+        return event
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
@@ -576,9 +608,12 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
     static func forTesting(
         settingsStore: SettingsStore,
-        registerHotKey: @escaping (UInt32, UInt32) -> Bool
+        appState: AppState? = nil,
+        registerHotKey: @escaping (UInt32, UInt32) -> Bool = { _, _ in true }
     ) -> AppDelegate {
-        AppDelegate(settingsStore: settingsStore, registerHotKey: registerHotKey)
+        let delegate = AppDelegate(settingsStore: settingsStore, registerHotKey: registerHotKey)
+        if let appState { delegate.appState = appState }
+        return delegate
     }
 
     func beginHotKeyRecordingForTesting() -> HotKeyRecordingSession {

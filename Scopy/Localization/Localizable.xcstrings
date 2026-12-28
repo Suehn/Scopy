@@ -668,6 +668,16 @@
         }
       }
     },
+    "Clearing history…": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在清空历史…"
+          }
+        }
+      }
+    },
     "Click to record a new shortcut; press Esc to cancel. A recorded shortcut takes effect and is saved immediately.": {
       "localizations": {
         "zh-Hans": {
@@ -825,6 +835,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "内容类型"
+          }
+        }
+      }
+    },
+    "Copied, but Not Pasted": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已复制，但没有自动粘贴"
           }
         }
       }
@@ -1629,6 +1649,16 @@
         }
       }
     },
+    "Open System Settings": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "打开系统设置"
+          }
+        }
+      }
+    },
     "Optimize image": {
       "localizations": {
         "zh-Hans": {
@@ -2301,6 +2331,16 @@
         }
       }
     },
+    "The image is on the clipboard, so you can paste it yourself. To let Scopy paste for you, turn it on in System Settings > Privacy & Security > Accessibility. If it is already on, remove it from that list and add it again: macOS drops the permission when Scopy is updated.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "图片已在剪贴板里，可以自己粘贴。要让 Scopy 自动粘贴，请在“系统设置 > 隐私与安全性 > 辅助功能”里打开 Scopy。如果那里已经打开，请先把 Scopy 从列表中移除再重新添加：Scopy 更新后，macOS 会让原来的授权失效。"
+          }
+        }
+      }
+    },
     "The layout scale affects only font metrics and line wrapping in Markdown previews and PNG exports; the exported image width stays fixed. Link previews are off by default: when on, bare links in assistant content such as ChatGPT or Codex fetch a title and thumbnail over the network and are frozen locally as cards. Rendering and export always stay offline.": {
       "localizations": {
         "zh-Hans": {
@@ -2321,12 +2361,12 @@
         }
       }
     },
-    "This will permanently delete all clipboard history. This action cannot be undone.": {
+    "This will permanently delete every item that is not pinned. Pinned items are kept. This action cannot be undone.": {
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "这将永久删除全部剪贴板历史，且无法撤销。"
+            "value": "这将永久删除所有未置顶的条目，置顶条目会保留。此操作无法撤销。"
           }
         }
       }
