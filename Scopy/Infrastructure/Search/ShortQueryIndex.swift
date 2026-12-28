@@ -128,8 +128,8 @@ struct ShortQueryIndex: Sendable {
         idToSlot[id] = slot
         slotCandidateStamp.append(0)
 
-        let plainTextLower = plainText.lowercased()
-        let noteLower = note?.lowercased()
+        let plainTextLower = plainText.lowercasedForIndex()
+        let noteLower = note?.lowercasedForIndex()
         ingestASCII(plainText: plainTextLower, note: noteLower, slot: slot)
         ingestNonASCIIBigramsUTF16(plainText: plainTextLower, note: noteLower, slot: slot)
     }

@@ -17,7 +17,7 @@ struct IndexedItem: Sendable {
             combined.append("\n")
             combined.append(note)
         }
-        self.plainTextLower = combined.lowercased()
+        self.plainTextLower = combined.lowercasedForIndex()
         self.appBundleID = item.appBundleID
         self.lastUsedAt = item.lastUsedAt
         self.isPinned = item.isPinned

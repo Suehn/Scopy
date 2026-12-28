@@ -267,13 +267,7 @@ enum SQLiteMigrations {
             """
         )
 
-        try connection.execute(
-            """
-            CREATE TRIGGER IF NOT EXISTS clipboard_ad AFTER DELETE ON clipboard_items BEGIN
-                INSERT INTO clipboard_fts(clipboard_fts, rowid, plain_text, note) VALUES('delete', OLD.rowid, OLD.plain_text, OLD.note);
-            END
-            """
-        )
+        try createFTSDeleteTrigger(connection, name: "clipboard_ad", table: "clipboard_fts")
 
         // Avoid FTS churn on metadata-only updates (last_used_at/use_count/is_pinned).
         // Only refresh FTS row when plain_text or note changes.
@@ -289,6 +283,29 @@ enum SQLiteMigrations {
             END
             """
         )
+    }
+
+    private static func createFTSDeleteTrigger(_ connection: SQLiteConnection, name: String, table: String) throws {
+        try connection.execute(
+            """
+            CREATE TRIGGER IF NOT EXISTS \(name) AFTER DELETE ON clipboard_items BEGIN
+                INSERT INTO \(table)(\(table), rowid, plain_text, note) VALUES('delete', OLD.rowid, OLD.plain_text, OLD.note);
+            END
+            """
+        )
+    }
+
+    /// Runs a delete of most rows without the per-row full-text deletes, which cost seconds for a
+    /// large history, then rebuilds both indexes from the rows that stay. The caller's transaction
+    /// restores the triggers if anything fails.
+    static func rebuildingFTS(_ connection: SQLiteConnection, afterDeleting delete: () throws -> Void) throws {
+        let triggers = [("clipboard_ad", "clipboard_fts"), ("clipboard_trigram_ad", "clipboard_fts_trigram")]
+        for (name, _) in triggers { try connection.execute("DROP TRIGGER \(name)") }
+        try delete()
+        for (name, table) in triggers {
+            try createFTSDeleteTrigger(connection, name: name, table: table)
+            try connection.execute("INSERT INTO \(table)(\(table)) VALUES('rebuild')")
+        }
     }
 
     private static func setupTrigramFTS(_ connection: SQLiteConnection) throws {
@@ -312,13 +329,7 @@ enum SQLiteMigrations {
             """
         )
 
-        try connection.execute(
-            """
-            CREATE TRIGGER IF NOT EXISTS clipboard_trigram_ad AFTER DELETE ON clipboard_items BEGIN
-                INSERT INTO clipboard_fts_trigram(clipboard_fts_trigram, rowid, plain_text, note) VALUES('delete', OLD.rowid, OLD.plain_text, OLD.note);
-            END
-            """
-        )
+        try createFTSDeleteTrigger(connection, name: "clipboard_trigram_ad", table: "clipboard_fts_trigram")
 
         try connection.execute("DROP TRIGGER IF EXISTS clipboard_trigram_au")
         try connection.execute(

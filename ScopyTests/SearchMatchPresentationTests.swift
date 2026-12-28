@@ -49,6 +49,22 @@ final class SearchMatchPresentationTests: XCTestCase {
         )
     }
 
+    /// A combining scalar joins the space or ellipsis that replaces the whitespace before it.
+    func testHighlightsSurviveScalarsThatJoinCollapsedWhitespace() throws {
+        for prefix in ["a\n\u{301}", "a\t\u{FE0F}", "a\n\u{200D}", "a\n\u{1F3FD}", "a\u{600}\n", String(repeating: "0123456789", count: 60) + "\r\n\u{301}"] {
+            for suffix in ["", " suffix"] {
+                let context = try XCTUnwrap(SearchMatchContextBuilder.makeContext(
+                    plainText: prefix + "needle" + suffix, note: nil,
+                    request: SearchRequest(query: "needle", mode: .exact), coverage: .complete
+                ))
+                let text = SearchMatchPresentation.attributedText(context: context, itemType: .text, metadataPrefix: nil)
+                let highlighted = highlightedRuns(in: text).map { String(text[$0.range].characters) }
+                XCTAssertEqual(highlighted.map { $0.trimmingCharacters(in: .whitespaces) }.map { String($0.suffix(6)) }, ["needle"])
+                XCTAssertLessThanOrEqual(highlighted.joined().unicodeScalars.count, 8)
+            }
+        }
+    }
+
     func testAccessibilityDescriptionDistinguishesDistantSameSourceFragments() {
         let description = SearchMatchPresentation.accessibilityDescription(
             context: SearchMatchContext(

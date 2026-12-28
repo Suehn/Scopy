@@ -483,7 +483,15 @@ final class SearchReadStore {
     /// compares code points, so each token is looked up in its composed and decomposed forms; only a
     /// single word that mixes both forms is missed. Never scan the table: a non-ASCII query without
     /// trigram hits would lowercase every row (seconds on a real history).
-    func searchTrigram(tokens: [String], sortMode: SearchSortMode, filters: Filters, window: PageWindow) throws -> Page {
+    /// `ranksAllTokens` orders matches as the full index does for Fuzzy+: every token counts, at its
+    /// position in the plain text joined with the note. The index serves some pages of the same search.
+    func searchTrigram(
+        tokens: [String],
+        ranksAllTokens: Bool = false,
+        sortMode: SearchSortMode,
+        filters: Filters,
+        window: PageWindow
+    ) throws -> Page {
         let tokens = tokens.filter { !$0.isEmpty }.map { $0.lowercased() }
         guard let primary = tokens.first else { return .empty }
         var sql = """
@@ -531,7 +539,12 @@ final class SearchReadStore {
                 // Already in final recency order: stop after the next reachable page is known.
                 if recentIDs.count > window.limit { break }
             } else {
-                let position = min(plainPos ?? Int.max, notePos ?? Int.max)
+                var position = min(plainPos ?? Int.max, notePos ?? Int.max)
+                if ranksAllTokens {
+                    position = tokens.indices.reduce(0) { sum, index in
+                        sum + (row.firstOffsetInJoinedText(of: tokens[index], matcher: matchers[index]) ?? 0)
+                    }
+                }
                 selector.offer(SearchRankKey(
                     isPinned: stmt.columnInt(2) != 0,
                     lastUsedAt: Date(timeIntervalSince1970: stmt.columnDouble(1)),
@@ -929,6 +942,15 @@ final class SearchReadStore {
             }
             let text = inNote ? Self.lowered(note, cache: &noteLower) : Self.lowered(plain, cache: &plainLower)
             return FuzzyMatcher.firstOffset(of: token, in: text, matcher: nil)
+        }
+
+        /// The token's first hit in `plain + "\n" + note`.
+        mutating func firstOffsetInJoinedText(of token: String, matcher: LoweredTextMatcher?) -> Int? {
+            if let offset = firstOffset(of: token, matcher: matcher, inNote: false) { return offset }
+            guard let offset = firstOffset(of: token, matcher: matcher, inNote: true) else { return nil }
+            let plainUnits = LoweredTextMatcher.loweredUTF16Length(of: plain)
+                ?? Self.lowered(plain, cache: &plainLower).utf16.count
+            return plainUnits + 1 + offset
         }
 
         private static func lowered(_ bytes: UnsafeBufferPointer<UInt8>, cache: inout String?) -> String {

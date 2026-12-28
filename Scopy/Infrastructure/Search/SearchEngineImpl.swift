@@ -603,6 +603,10 @@ public actor SearchEngineImpl {
     }
 
     private func searchRegex(request: SearchRequest) throws -> QueryPage {
+        // Whitespace is a valid pattern; only an empty one leaves just the filters.
+        if request.query.isEmpty {
+            return try searchAllWithFilters(request: request)
+        }
         guard let regex = try? NSRegularExpression(pattern: request.query, options: [.caseInsensitive]) else {
             throw SearchError.invalidQuery("Invalid regex pattern")
         }
@@ -805,6 +809,7 @@ public actor SearchEngineImpl {
         guard shouldUseSubstringOnlyFallbackForFuzzyPlus(tokens: tokens) else { return nil }
         let page = try readStore.searchTrigram(
             tokens: tokens,
+            ranksAllTokens: true,
             sortMode: request.sortMode,
             filters: .init(request),
             window: .init(request)
@@ -896,6 +901,7 @@ public actor SearchEngineImpl {
             page = try perf.measure("sql_substring_only_fallback") {
                 try readStore.searchTrigram(
                     tokens: tokens,
+                    ranksAllTokens: true,
                     sortMode: request.sortMode,
                     filters: .init(request),
                     window: .init(request)
@@ -904,6 +910,7 @@ public actor SearchEngineImpl {
         } else {
             page = try readStore.searchTrigram(
                 tokens: tokens,
+                ranksAllTokens: true,
                 sortMode: request.sortMode,
                 filters: .init(request),
                 window: .init(request)

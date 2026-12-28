@@ -578,6 +578,43 @@ final class SearchEngineTests: XCTestCase {
         XCTAssertEqual(fullAfterReopen.items.map(\.id), [replacement.id])
     }
 
+    func testRegexWithoutAPatternShowsEveryRowTheFiltersAccept() async throws {
+        let text = try await storage.upsertItem(makeContent("plain"))
+        _ = try await storage.upsertItem(makeContent("/tmp/file", type: .file))
+        await search.invalidateCache()
+
+        let result = try await search.search(
+            request: SearchRequest(query: "", mode: .regex, typeFilter: .text, limit: 50, offset: 0)
+        )
+
+        XCTAssertEqual(result.items.map(\.id), [text.id])
+        XCTAssertEqual(result.coverage, .complete)
+    }
+
+    /// The first page comes from the full index, later pages from the trigram index.
+    func testFuzzyPlusPagesOfOneSearchShareOneRanking() async throws {
+        for index in 0..<48 { _ = try await storage.upsertItem(makeContent("red blue \(index)")) }
+        // The second word decides these: the first one alone ranks them the other way round.
+        _ = try await storage.upsertItem(makeContent("red " + String(repeating: "x", count: 32) + " blue"))
+        _ = try await storage.upsertItem(makeContent("_red blue"))
+        let noted = try await storage.upsertItem(makeContent("red " + String(repeating: "y", count: 12)))
+        _ = try await storage.updateNote(id: noted.id, note: "blue")
+        await search.invalidateCache()
+
+        func page(_ limit: Int, _ offset: Int, forced: Bool) async throws -> SearchEngineImpl.SearchResult {
+            try await search.search(request: SearchRequest(
+                query: "red blue", mode: .fuzzyPlus, sortMode: .relevance, forceFullFuzzy: forced, limit: limit, offset: offset
+            ))
+        }
+        let whole = try await page(100, 0, forced: false)
+        let first = try await page(49, 0, forced: false)
+        let rest = try await page(50, 49, forced: true)
+
+        XCTAssertEqual(whole.coverage, .complete)
+        XCTAssertEqual(whole.items.count, 51)
+        XCTAssertEqual((first.items + rest.items).map(\.id), whole.items.map(\.id))
+    }
+
     func testRegexFindsRecentNoteOnlyMatchWithEvidence() async throws {
         let target = try await storage.upsertItem(makeContent("unrelated body"))
         _ = try await storage.updateNote(id: target.id, note: "ticket R-42 is saved here")

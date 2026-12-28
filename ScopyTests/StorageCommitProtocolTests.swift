@@ -276,6 +276,46 @@ final class StorageCommitProtocolTests: XCTestCase {
         XCTAssertEqual(count, 0)
     }
 
+    /// Deleting most rows replaces the per-row index deletes with a rebuild; a later single delete
+    /// must find the triggers in place.
+    func testDeletingMostRowsLeavesBothTextIndexesMatchingTheTable() async throws {
+        let storage = try await makeStorage(prefix: "scopy-bulk-delete")
+        for index in 0..<30 {
+            _ = try await storage.upsertItem(try makeInlineContent(text: "bulk row \(index)", ingestID: nil))
+        }
+        let pinned = try await storage.upsertItem(try makeInlineContent(text: "pinned row", ingestID: nil))
+        try await storage.setPin(pinned.id, pinned: true)
+        let connection = try SQLiteConnection(path: storage.databaseFilePath, flags: SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX)
+        defer { connection.close() }
+        func matches(_ table: String, _ word: String) throws -> Int {
+            // Fails unless the index holds exactly the rows of `clipboard_items`.
+            try connection.execute("INSERT INTO \(table)(\(table), rank) VALUES('integrity-check', 1)")
+            let stmt = try connection.prepare("SELECT COUNT(*) FROM \(table) WHERE \(table) MATCH '\(word)'")
+            _ = try stmt.step()
+            return stmt.columnInt(0)
+        }
+        let tables = ["clipboard_fts", "clipboard_fts_trigram"]
+
+        var policy = StorageService.CleanupPolicy()
+        policy.maxItems = 10
+        try await storage.performCleanup(policy: policy)
+        for table in tables { XCTAssertEqual(try matches(table, "bulk"), 10, table) }
+
+        let newest = try await storage.fetchRecent(limit: 5, offset: 0)
+        let single = try XCTUnwrap(newest.first { !$0.isPinned })
+        _ = try await storage.softDeleteItem(single.id)
+        _ = try await storage.purgeSoftDeletedItems(deletedAtOrBefore: nil)
+        for table in tables { XCTAssertEqual(try matches(table, "bulk"), 9, table) }
+
+        try await storage.deleteAllExceptPinned()
+        for table in tables {
+            XCTAssertEqual(try matches(table, "bulk"), 0, table)
+            XCTAssertEqual(try matches(table, "pinned"), 1, table)
+        }
+        _ = try await storage.upsertItem(try makeInlineContent(text: "bulk again", ingestID: nil))
+        for table in tables { XCTAssertEqual(try matches(table, "bulk"), 1, table) }
+    }
+
     func testInsertFailureRetainsDurableSpoolSource() async throws {
         let directory = try makeTemporaryDirectory(prefix: "scopy-ingest-retained-source")
         let databasePath = directory.appendingPathComponent("clipboard.db").path

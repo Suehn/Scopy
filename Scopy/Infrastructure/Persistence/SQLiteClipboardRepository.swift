@@ -532,6 +532,7 @@ actor SQLiteClipboardRepository {
         var refs: [String] = []
         try performWriteTransaction {
             var deletedItemIDs: [UUID] = []
+            var rowCount = 0
             // Finalize the statement before running the DELETE to avoid locking the table in the same connection.
             do {
                 // Soft-deleted rows, pinned or not, are purged with the clear; only live rows are
@@ -545,13 +546,16 @@ actor SQLiteClipboardRepository {
                     guard let idString = stmt.columnText(0), let id = UUID(uuidString: idString) else {
                         throw ClipboardItemRow.DecodeError.invalidRow
                     }
+                    rowCount += 1
                     if stmt.columnInt(2) != 0 { deletedItemIDs.append(id) }
                     if let ref = stmt.columnText(1), !ref.isEmpty {
                         refs.append(ref)
                     }
                 }
             }
-            try execute("DELETE FROM clipboard_items WHERE is_pinned = 0 OR deleted_at IS NOT NULL")
+            try deletingRows(count: rowCount) {
+                try execute("DELETE FROM clipboard_items WHERE is_pinned = 0 OR deleted_at IS NOT NULL")
+            }
             return .clearedUnpinned(deletedItemIDs: deletedItemIDs)
         }
         return refs
@@ -997,6 +1001,7 @@ actor SQLiteClipboardRepository {
         var deletedStorageRefs: [String] = []
         try performWriteTransaction {
             let batchSize = 900
+            var committedIDs: [[UUID]] = []
             for batchStart in stride(from: 0, to: plan.candidates.count, by: batchSize) {
                 let batchEnd = min(batchStart + batchSize, plan.candidates.count)
                 let batch = Array(plan.candidates[batchStart..<batchEnd])
@@ -1010,11 +1015,15 @@ actor SQLiteClipboardRepository {
                 }
                 guard !committed.isEmpty else { continue }
 
-                try deleteItemsBatch(ids: committed.map(\.id))
+                committedIDs.append(committed.map(\.id))
                 deletedItemIDs.append(contentsOf: committed.map(\.id))
                 deletedStorageRefs.append(contentsOf: committed.compactMap(\.storageRef))
             }
-            return deletedItemIDs.isEmpty ? nil : .deleted(deletedItemIDs)
+            guard !deletedItemIDs.isEmpty else { return nil }
+            try deletingRows(count: deletedItemIDs.count) {
+                for ids in committedIDs { try deleteItemsBatch(ids: ids) }
+            }
+            return .deleted(deletedItemIDs)
         }
 
         return DeleteCommitResult(
@@ -1341,6 +1350,23 @@ actor SQLiteClipboardRepository {
     private func prepare(_ sql: String) throws -> SQLiteStatement {
         guard let connection else { throw RepositoryError.databaseNotOpen }
         return try connection.prepare(sql)
+    }
+
+    /// Runs `delete`, which removes `count` rows; rebuilding the full-text indexes from the survivors
+    /// is cheaper once at least half of the rows go.
+    private func deletingRows(count: Int, _ delete: () throws -> Void) throws {
+        guard let connection else { throw RepositoryError.databaseNotOpen }
+        let remaining: Int
+        do {
+            let stmt = try prepare("SELECT COUNT(*) FROM clipboard_items")
+            _ = try stmt.step()
+            remaining = stmt.columnInt(0) - count
+        }
+        if count >= remaining {
+            try SQLiteMigrations.rebuildingFTS(connection, afterDeleting: delete)
+        } else {
+            try delete()
+        }
     }
 
     private func deleteItemsBatch(ids: [UUID]) throws {

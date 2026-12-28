@@ -1574,20 +1574,14 @@ public enum SearchMatchContextBuilder {
         hasTrailingOmission: Bool
     ) -> SearchMatchFragment {
         var output = hasLeadingOmission ? "…" : ""
-        var outputCharacterCount = hasLeadingOmission ? 1 : 0
-        var highlightedRanges: [SearchMatchTextRange] = []
+        var highlightedBytes: [Range<Int>] = []
         var activeHighlightStart: Int?
         var previousWasWhitespace = false
         var utf16Location = sliceUTF16Offset
 
         func closeHighlight() {
             guard let start = activeHighlightStart else { return }
-            highlightedRanges.append(
-                SearchMatchTextRange(
-                    offset: start,
-                    length: outputCharacterCount - start
-                )
-            )
+            highlightedBytes.append(start..<output.utf8.count)
             activeHighlightStart = nil
         }
 
@@ -1605,26 +1599,23 @@ public enum SearchMatchContextBuilder {
                 closeHighlight()
                 if !previousWasWhitespace, !output.isEmpty, output.last != "…" {
                     output.append(" ")
-                    outputCharacterCount += 1
                 }
                 previousWasWhitespace = true
                 continue
             }
 
             if isHighlighted, activeHighlightStart == nil {
-                activeHighlightStart = outputCharacterCount
+                activeHighlightStart = output.utf8.count
             } else if !isHighlighted {
                 closeHighlight()
             }
             output.append(character)
-            outputCharacterCount += 1
             previousWasWhitespace = false
         }
         closeHighlight()
 
         if output.last == " " {
             output.removeLast()
-            outputCharacterCount -= 1
         }
         if hasTrailingOmission {
             output.append("…")
@@ -1633,8 +1624,28 @@ public enum SearchMatchContextBuilder {
         return SearchMatchFragment(
             source: source,
             text: output,
-            highlightedRanges: highlightedRanges
+            highlightedRanges: characterRanges(of: highlightedBytes, in: output)
         )
+    }
+
+    /// The characters of the finished excerpt that `byteRanges` cover. Counting characters while
+    /// appending drifts: a combining scalar after collapsed whitespace or the ellipsis joins it.
+    private static func characterRanges(of byteRanges: [Range<Int>], in text: String) -> [SearchMatchTextRange] {
+        var ranges: [SearchMatchTextRange] = []
+        var remaining = byteRanges[...]
+        var start: Int?
+        var byteOffset = 0
+        for (index, character) in text.enumerated() {
+            while let range = remaining.first, range.upperBound <= byteOffset { remaining.removeFirst() }
+            guard let range = remaining.first else { break }
+            byteOffset += character.utf8.count
+            if start == nil, range.lowerBound < byteOffset { start = index }
+            if let first = start, range.upperBound <= byteOffset {
+                ranges.append(SearchMatchTextRange(offset: first, length: index + 1 - first))
+                start = nil
+            }
+        }
+        return ranges
     }
 }
 

@@ -90,7 +90,8 @@ final class FullIndexStore {
 
         buildGeneration &+= 1
         let generation = buildGeneration
-        let task = Task.detached(priority: .utility) { [dbPath, commitJournal] in
+        // A search waits for this build through a continuation, which cannot raise its priority.
+        let task = Task.detached(priority: .userInitiated) { [dbPath, commitJournal] in
             var metrics = SearchWarmLoadMetrics()
             let snapshot = FullIndexStore.loadSnapshot(
                 dbPath: dbPath,
