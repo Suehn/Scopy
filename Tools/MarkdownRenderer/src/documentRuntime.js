@@ -667,45 +667,6 @@ function scaleChatGPTTablesForExport(root, explicitTargetWidth) {
 
 // MARK: - Task lists
 
-function firstMeaningfulTextNode(node) {
-  if (!node) { return null; }
-  var child = node.firstChild;
-  while (child) {
-    if (child.nodeType === Node.TEXT_NODE && /\S/.test(child.nodeValue || '')) {
-      return child;
-    }
-    if (child.nodeType === Node.ELEMENT_NODE) {
-      var tag = child.tagName;
-      if (tag !== 'UL' && tag !== 'OL') {
-        var nested = firstMeaningfulTextNode(child);
-        if (nested) { return nested; }
-      }
-    }
-    child = child.nextSibling;
-  }
-  return null;
-}
-
-function markerTargetForListItem(item) {
-  if (!item) { return null; }
-  var child = item.firstChild;
-  while (child) {
-    if (child.nodeType === Node.TEXT_NODE && /\S/.test(child.nodeValue || '')) {
-      return { container: item, node: child };
-    }
-    if (child.nodeType === Node.ELEMENT_NODE) {
-      var tag = child.tagName;
-      if (tag === 'UL' || tag === 'OL') { break; }
-      var nested = firstMeaningfulTextNode(child);
-      if (nested) {
-        return { container: child, node: nested };
-      }
-    }
-    child = child.nextSibling;
-  }
-  return null;
-}
-
 function firstTaskInput(node) {
   if (!node) { return null; }
   var child = node.firstChild;
@@ -770,38 +731,11 @@ function normalizeExistingTaskInput(item) {
   return true;
 }
 
-function applyTaskListItem(item) {
-  if (!item) { return; }
-  if (normalizeExistingTaskInput(item)) { return; }
-
-  var target = markerTargetForListItem(item);
-  if (!target || !target.node) { return; }
-  var value = target.node.nodeValue || '';
-  var match = value.match(/^(\s*)\[([ xX])\](\s+|$)/);
-  if (!match) { return; }
-
-  target.node.nodeValue = (match[1] || '') + value.slice(match[0].length);
-
-  var marker = createTaskMarker(/[xX]/.test(match[2]));
-
-  if (target.container === item) {
-    item.insertBefore(marker, target.node);
-  } else {
-    item.insertBefore(marker, target.container);
-  }
-  markTaskListContainer(item);
-
-  var nativeInputs = item.querySelectorAll('input[type="checkbox"]');
-  for (var i = 0; i < nativeInputs.length; i++) {
-    hideNativeTaskInput(nativeInputs[i]);
-  }
-}
-
 function applyTaskLists(root) {
   if (!root) { return; }
   var items = root.querySelectorAll('li');
   for (var i = 0; i < items.length; i++) {
-    applyTaskListItem(items[i]);
+    normalizeExistingTaskInput(items[i]);
   }
 }
 

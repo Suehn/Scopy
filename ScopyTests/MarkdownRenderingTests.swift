@@ -347,6 +347,21 @@ final class MarkdownRenderingTests: XCTestCase {
     | b | 2 |
     """
 
+    /// Only what the parser recognized as a task gets a checkbox; other text that looks like one stays.
+    func testBracketsInListItemsStayTextUnlessTheyAreTasks() throws {
+        let source = "- [x] done\n- [ ] open\n\nText\n\n1. `[x]` means checked\n2. **[ ]** means open\n\nNote[^1]\n\n[^1]: `[x]` footnote\n"
+        let document = try LiveMarkdownDocument()
+        defer { document.close() }
+        let context = MarkdownRenderContextResolver.defaultContext(for: source, layoutScale: .percent100)
+        XCTAssertTrue(try document.load(MarkdownHTMLDocumentBuilder.document(source: source, context: context)))
+
+        XCTAssertEqual(document.evaluate("document.querySelectorAll('.task-list-item-marker').length") as? Int, 2)
+        XCTAssertEqual(
+            document.evaluate("Array.from(document.querySelectorAll('li code, li strong')).map((n) => n.textContent).join('|')") as? String,
+            "[x]|[ ]|[x]"
+        )
+    }
+
     func testDocumentMatchesContractTypographyQuoteCodeAndTableRules() throws {
         let document = try LiveMarkdownDocument()
         defer { document.close() }
