@@ -33,6 +33,8 @@ final class HistoryRowPainter {
         art = HistoryRowArt(style: style)
     }
 
+    var isEmpty: Bool { rows.isEmpty }
+
     /// The row's finished pixels.
     func surface(for id: UUID, content: HistoryRowContent) -> IOSurface? {
         guard let row = row(for: id, content: content) else { return nil }

@@ -20,6 +20,25 @@ final class AppDelegateTests: XCTestCase {
         XCTAssertNil(AppDelegate.QuickSlotShortcut.slot(forKeyCode: UInt16(kVK_ANSI_Z)))
     }
 
+    /// The next shortcut the user presses elsewhere is not meant for Scopy.
+    @MainActor
+    func testLeavingTheWindowCancelsShortcutRecording() async {
+        let recorder = HotKeyRecorder()
+        let cancelled = expectation(description: "The session ends without a shortcut")
+        recorder.beginRecording = {
+            HotKeyRecordingSession(id: UUID()) { completion in
+                if case .cancel = completion { cancelled.fulfill() }
+                return true
+            }
+        }
+        recorder.startRecording()
+        XCTAssertTrue(recorder.isRecording)
+
+        NotificationCenter.default.post(name: NSWindow.didResignKeyNotification, object: NSWindow())
+        XCTAssertFalse(recorder.isRecording)
+        await fulfillment(of: [cancelled], timeout: 2)
+    }
+
     @MainActor
     func testOptionDeleteNeverDeletesWhileTextIsBeingEdited() {
         let history = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 200, height: 100), styleMask: [.titled], backing: .buffered, defer: true)

@@ -406,6 +406,77 @@ final class HistoryRowInteractionTests: XCTestCase {
         }
     }
 
+    /// The files of the old height are gone. A row that was out of view has to ask again.
+    func testANewThumbnailHeightReachesFilteredRowsOutOfView() async throws {
+        let list = try await makeList(images: 45, imageData: try Self.picture())
+        let scroll = try XCTUnwrap(list.table.enclosingScrollView)
+        list.window.orderFront(nil)
+        list.model.typeFilter = .image
+        list.model.search()
+        await waitUntil { list.model.items.count == 45 && list.model.items.allSatisfy { $0.thumbnailPath != nil } }
+        let paths = Set(list.model.items.compactMap(\.thumbnailPath))
+        XCTAssertEqual(paths.count, 45)
+
+        var draft = list.settings.settings
+        draft.thumbnailHeight = 60
+        _ = try await list.settings.updateSettings(.from(baseline: list.settings.settings, draft: draft))
+        await waitUntil { ((try? list.cells()) ?? []).allSatisfy { $0.thumbnail?.size.height == 60 } }
+        XCTAssertTrue(try list.cells().allSatisfy { $0.thumbnail?.size.height == 60 })
+
+        scroll.contentView.scroll(to: NSPoint(x: 0, y: list.table.bounds.height - scroll.contentView.bounds.height))
+        scroll.reflectScrolledClipView(scroll.contentView)
+        await waitUntil { ((try? list.cells()) ?? []).allSatisfy { $0.thumbnail?.size.height == 60 } }
+        XCTAssertTrue(try list.cells().allSatisfy { $0.thumbnail?.size.height == 60 }, "The last rows were out of view")
+    }
+
+    func testANewAccentColorRedrawsTheRowsAndTheSelection() async throws {
+        let list = try await makeList()
+        list.window.orderFront(nil)
+        list.model.selectedID = try list.cells()[1].item?.id
+        func contents(_ z: CGFloat) -> [ObjectIdentifier] {
+            (list.table.layer?.sublayers ?? []).filter { $0.zPosition == z && !$0.isHidden }
+                .compactMap { ($0.contents as AnyObject?).map(ObjectIdentifier.init) }
+        }
+        await waitUntil { contents(-1).count > 5 && contents(-2).count == 1 }
+        try await Task.sleep(for: .milliseconds(100))
+        let rows = Set(contents(-1)), highlight = contents(-2)
+
+        NotificationCenter.default.post(name: NSColor.systemColorsDidChangeNotification, object: nil)
+        await waitUntil { rows.isDisjoint(with: contents(-1)) && contents(-2) != highlight }
+        XCTAssertTrue(rows.isDisjoint(with: contents(-1)))
+        XCTAssertNotEqual(contents(-2), highlight)
+    }
+
+    /// A list shorter than its viewport changes neither its size nor its offset.
+    func testRowsOfAShortListMoveUpWhenTheCollapsedPinnedHeaderGoes() async throws {
+        let list = try await makeList()
+        list.window.orderFront(nil)
+        let pinned = list.model.items[0], kept = list.model.items[1...5].map(\.id)
+        await list.model.togglePin(pinned)
+        await waitUntil { list.model.pinnedItems.count == 1 }
+        list.model.isPinnedCollapsed = true
+        list.model.searchMode = .regex
+        list.model.searchQuery = "item [0-5]$"
+        list.model.search()
+        await waitUntil { list.model.items.map(\.id) == [pinned.id] + kept && list.table.numberOfRows == 7 }
+        func shown() -> [CGFloat] {
+            (list.table.layer?.sublayers ?? []).filter { $0.zPosition == -1 && !$0.isHidden && $0.contents != nil }.map(\.position.y).sorted()
+        }
+        func wanted() -> [CGFloat] {
+            (0..<list.table.numberOfRows).compactMap { row in
+                (list.table.view(atColumn: 0, row: row, makeIfNecessary: false) as? HistoryRowCell).map { list.table.convert($0.bounds, from: $0).minY }
+            }.sorted()
+        }
+        await waitUntil { shown().count == 5 && shown() == wanted() }
+        XCTAssertEqual(shown(), wanted())
+        let before = shown()
+
+        await list.model.delete(pinned)
+        await waitUntil { list.table.numberOfRows == 6 && shown() == wanted() }
+        XCTAssertLessThan(wanted()[0], before[0])
+        XCTAssertEqual(shown(), wanted())
+    }
+
     /// Large enough that a page is read much faster than its thumbnails are made.
     private static func picture() throws -> Data {
         let context = try XCTUnwrap(CGContext(

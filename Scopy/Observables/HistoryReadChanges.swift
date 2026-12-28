@@ -57,6 +57,13 @@ final class HistoryReadChanges {
         return item
     }
 
+    func hasRow(after mutationSeq: Int64, where matches: (ClipboardItemDTO) -> Bool) -> Bool {
+        changes.values.contains {
+            guard case .row(let item, let version) = $0 else { return false }
+            return version > mutationSeq && matches(item)
+        }
+    }
+
     func mutationSeq(for id: UUID) -> Int64? { changes[id]?.mutationSeq }
 
     func record(items: [ClipboardItemDTO], mutationSeq: Int64) {

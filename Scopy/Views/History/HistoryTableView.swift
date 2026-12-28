@@ -325,7 +325,10 @@ struct HistoryTableView: NSViewRepresentable {
                 if replace || changedContext {
                     table.noteHeightOfRows(withIndexesChanged: IndexSet(integersIn: 0..<count))
                     refreshMountedRows(in: table, changedContext: changedContext)
+                    requestMissingThumbnails()
                 }
+                // A list shorter than its viewport moves its rows without scrolling or resizing.
+                canvas?.needsDisplay = true
             }
         }
 

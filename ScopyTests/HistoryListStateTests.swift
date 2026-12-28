@@ -96,6 +96,17 @@ final class HistoryListStateTests: XCTestCase {
         XCTAssertTrue(state.canLoadMore)
     }
 
+    /// The new total already excludes a row whose removal has not reached the list.
+    func testATotalThatMatchesTheLoadedCountKeepsTheRecentCursor() {
+        let items = (0..<3).map { index in
+            makeItem(text: "row \(index)")
+        }
+        var state = HistoryListState()
+        state.replaceRecentPage(items: items, total: 4, continuingAfter: RecentHistoryCursor(items[2]), mutationSeq: 1)
+        state.updateTotalCount(3, mutationSeq: 2)
+        XCTAssertTrue(state.canLoadMore)
+    }
+
     func testRemoveItemsFiltersOnceAndRebuildsDerivedStateForBulkCleanup() {
         let first = makeItem(text: "first", isPinned: true)
         let second = makeItem(text: "second")

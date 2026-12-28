@@ -413,7 +413,7 @@ final class HistoryViewModel {
                 }
             }
         }
-        if hasSemanticSearchQuery, kind == .inserted || kind == .content {
+        if hasSemanticSearchQuery, kind == .inserted || kind == .content || changesRecentRange(changed, kind: kind) {
             refreshSearchAfterHistoryChange()
             return
         }
@@ -436,6 +436,17 @@ final class HistoryViewModel {
             }
         }
         prewarmDisplayText(for: changed)
+    }
+
+    /// A search over the most recent rows only: using or pinning a row outside its result can bring
+    /// that row into the range and push another one out.
+    private func changesRecentRange(_ changed: [ClipboardItemDTO], kind: HistoryItemChangeKind) -> Bool {
+        guard case .recentOnly = searchCoverage else { return false }
+        switch kind {
+        case .usage: return changed.contains { indexOfItem(withID: $0.id) == nil }
+        case .pin: return true
+        case .inserted, .content, .metadata: return false
+        }
     }
 
     @discardableResult
@@ -643,6 +654,11 @@ final class HistoryViewModel {
         for thumbnail in read.thumbnails.values { applyThumbnail(thumbnail) }
     }
 
+    /// The settings replaced every thumbnail file.
+    func removeThumbnailPaths() {
+        mutateProjection { $0.removeThumbnailPaths() }
+    }
+
     private func applyThumbnail(_ thumbnail: HistoryReadChanges.Thumbnail) {
         guard listState.updateThumbnail(thumbnail) else { return }
         projectionGeneration = listState.projectionGeneration
@@ -721,59 +737,33 @@ final class HistoryViewModel {
         await requests.paginate(when: canLoadMore && fetchFailureMessage == nil) { [self] currentVersion in
             do {
                 if !isUnfilteredList {
-                    // When current result is prefilter (total = -1), force full fuzzy before paging.
-                    if (searchCoverage == .stagedRefine || searchCoverage == .incomplete),
-                       (searchMode == .fuzzy || searchMode == .fuzzyPlus) {
-                        let expectedLimit = loadedCount + Self.loadMorePageSize
-                        let request = SearchRequest(
-                            query: searchQuery,
-                            mode: searchMode,
-                            sortMode: ftsSortMode,
-                            appFilter: appFilter,
-                            typeFilter: typeFilter,
-                            typeFilters: typeFilters,
-                            forceFullFuzzy: true,
-                            limit: expectedLimit,
-                            offset: 0,
-                            deferLargeMatchContexts: true
-                        )
-                        ScrollPerformanceProfile.shared.incrementCounter(
-                            name: "list.pagination_request"
-                        )
-                        let readID = UUID()
-                        activeHistoryReads[readID] = HistoryReadChanges()
-                        defer { activeHistoryReads.removeValue(forKey: readID) }
-                        let result = try await service.search(query: request)
-                        guard requests.isCurrent(currentVersion) else { return }
-                        guard await applyRefinedSearchPage(with: result, version: currentVersion) else { return }
-                        searchCoverage = result.coverage
-                        return
-                    }
-
-                    let request = SearchRequest(
-                        query: searchQuery,
-                        mode: searchMode,
-                        sortMode: ftsSortMode,
-                        appFilter: appFilter,
-                        typeFilter: typeFilter,
-                        typeFilters: typeFilters,
-                        // Continue the calibrated ranking. Returning to the interactive prefilter
-                        // mixes two result orders and forces a large replacement on the next page.
-                        forceFullFuzzy: searchMode == .fuzzy || searchMode == .fuzzyPlus,
-                        limit: Self.loadMorePageSize,
-                        offset: loadedCount,
-                        deferLargeMatchContexts: true
-                    )
-                    ScrollPerformanceProfile.shared.incrementCounter(
-                        name: "list.pagination_request"
-                    )
+                    // Changes received while the page is read or mounted.
                     let readID = UUID()
                     activeHistoryReads[readID] = HistoryReadChanges()
                     defer { activeHistoryReads.removeValue(forKey: readID) }
-                    let result = try await service.search(query: request)
+                    let isFuzzy = searchMode == .fuzzy || searchMode == .fuzzyPlus
+                    // A prefilter result (total = -1) has another ranking than the pages after it.
+                    let isStaged = isFuzzy && (searchCoverage == .stagedRefine || searchCoverage == .incomplete)
+                    let snapshot = listState.searchSnapshot
+                    if !isStaged, latestHistoryMutationSeq <= snapshot ?? .min {
+                        // Continue the calibrated ranking. Returning to the interactive prefilter
+                        // mixes two result orders and forces a large replacement on the next page.
+                        let result = try await searchPage(limit: Self.loadMorePageSize, offset: loadedCount, forceFullFuzzy: isFuzzy)
+                        guard requests.isCurrent(currentVersion) else { return }
+                        if result.mutationSeq == snapshot {
+                            await prepareContentRevisions(of: result.hits.map(\.item))
+                            guard requests.isCurrent(currentVersion) else { return }
+                            prewarmDisplayText(for: acceptedSearchHits(result.hits, mutationSeq: result.mutationSeq).map(\.item))
+                            guard await appendSearchPage(with: result, version: currentVersion) else { return }
+                            searchCoverage = result.coverage
+                            return
+                        }
+                    }
+                    // The loaded rows are not the head of the order the next page would be read
+                    // from, so read both together.
+                    let result = try await searchPage(limit: loadedCount + Self.loadMorePageSize, offset: 0, forceFullFuzzy: isFuzzy)
                     guard requests.isCurrent(currentVersion) else { return }
-                    prewarmDisplayText(for: acceptedSearchHits(result.hits, mutationSeq: result.mutationSeq).map(\.item))
-                    guard await appendSearchPage(with: result, version: currentVersion) else { return }
+                    guard await applyRefinedSearchPage(with: result, version: currentVersion) else { return }
                     searchCoverage = result.coverage
                 } else {
                     ScrollPerformanceProfile.shared.incrementCounter(
@@ -785,6 +775,7 @@ final class HistoryViewModel {
                     activeHistoryReads[readID] = read
                     defer { activeHistoryReads.removeValue(forKey: readID) }
                     let page = try await service.fetchHistoryPage(limit: Self.loadMorePageSize, after: cursor)
+                    await prepareContentRevisions(of: page.items)
                     guard requests.isCurrent(currentVersion) else { return }
                     let started = ScrollPerformanceProfile.isEnabled ? CFAbsoluteTimeGetCurrent() : nil
                     defer {
@@ -821,6 +812,27 @@ final class HistoryViewModel {
                 ScopyLog.app.error("Failed to load more: \(error.localizedDescription, privacy: .private)")
             }
         }
+    }
+
+    private func searchPage(limit: Int, offset: Int, forceFullFuzzy: Bool) async throws -> SearchResultPage {
+        ScrollPerformanceProfile.shared.incrementCounter(name: "list.pagination_request")
+        return try await service.search(query: SearchRequest(
+            query: searchQuery,
+            mode: searchMode,
+            sortMode: ftsSortMode,
+            appFilter: appFilter,
+            typeFilter: typeFilter,
+            typeFilters: typeFilters,
+            forceFullFuzzy: forceFullFuzzy,
+            limit: limit,
+            offset: offset,
+            deferLargeMatchContexts: true
+        ))
+    }
+
+    /// Fills the revision memo off the main thread. The digests of a 300-row page took half of a frame.
+    private nonisolated func prepareContentRevisions(of items: [ClipboardItemDTO]) async {
+        for item in items { _ = ClipboardItemContentRevision.resolve(item: item) }
     }
 
     // MARK: - Search
@@ -867,10 +879,16 @@ final class HistoryViewModel {
             do {
                 let startTime = CFAbsoluteTimeGetCurrent()
                 let readID = UUID()
-                activeHistoryReads[readID] = HistoryReadChanges()
+                let read = HistoryReadChanges()
+                activeHistoryReads[readID] = read
                 defer { activeHistoryReads.removeValue(forKey: readID) }
                 let result = try await service.search(query: request)
                 guard requests.isCurrent(currentVersion) else { return }
+                // Filters alone insert new rows without a query, so this older result would drop them.
+                if !request.hasSemanticQuery, read.hasRow(after: result.mutationSeq, where: matchesCurrentFilters) {
+                    startSearch()
+                    return
+                }
                 let prefilterItems = acceptedSearchHits(result.hits, mutationSeq: result.mutationSeq).map(\.item)
                 prewarmDisplayText(for: prefilterItems)
                 let refineFollows = (request.mode == .fuzzy || request.mode == .fuzzyPlus)

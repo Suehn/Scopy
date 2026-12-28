@@ -118,6 +118,8 @@ struct HistoryItemRowLabel: View {
                     height: descriptor.thumbnailHeight,
                     interactionCoordinator: interactionCoordinator
                 )
+                // Another height writes another image to the same path.
+                .id(descriptor.thumbnailHeight)
                 secondaryLine
                     .font(ScopyTypography.caption)
                     .foregroundStyle(ScopyColors.mutedText)
@@ -133,6 +135,7 @@ struct HistoryItemRowLabel: View {
                         kind: descriptor.filePreviewKind ?? .other,
                         interactionCoordinator: interactionCoordinator
                     )
+                    .id(descriptor.thumbnailHeight)
                 } else {
                     Image(systemName: ScopyIcons.file)
                         .foregroundStyle(Color.accentColor)

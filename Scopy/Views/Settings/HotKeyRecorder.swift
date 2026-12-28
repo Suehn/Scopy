@@ -12,7 +12,7 @@ final class HotKeyRecorder: ObservableObject {
     var onApplied: (@MainActor (Bool) async -> Void)?
 
     private var eventMonitor: Any?
-    private var globalEventMonitor: Any?
+    private var focusObserver: NSObjectProtocol?
 
     func startRecording() {
         guard !isRecording, !isApplying, let session = beginRecording?() else { return }
@@ -20,14 +20,17 @@ final class HotKeyRecorder: ObservableObject {
         let sessionID = session.id
 
         eventMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .flagsChanged]) { [weak self] event in
-            self?.handleKeyEvent(event, sessionID: sessionID)
+            guard let self else { return event }
+            handleKeyEvent(event, sessionID: sessionID)
             return nil
         }
 
-        globalEventMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.keyDown, .flagsChanged]) { [weak self] event in
-            Task { @MainActor [weak self] in
-                self?.handleKeyEvent(event, sessionID: sessionID)
-            }
+        // Keys pressed in another window or app are not meant for the recorder, and the current
+        // shortcut stays unregistered while it records.
+        focusObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.didResignKeyNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.stopRecording() }
         }
     }
 
@@ -44,11 +47,11 @@ final class HotKeyRecorder: ObservableObject {
         if let eventMonitor {
             NSEvent.removeMonitor(eventMonitor)
         }
-        if let globalEventMonitor {
-            NSEvent.removeMonitor(globalEventMonitor)
+        if let focusObserver {
+            NotificationCenter.default.removeObserver(focusObserver)
         }
         eventMonitor = nil
-        globalEventMonitor = nil
+        focusObserver = nil
 
         return session
     }

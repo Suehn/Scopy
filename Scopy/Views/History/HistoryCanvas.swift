@@ -60,6 +60,9 @@ final class HistoryCanvas: NSView {
         NotificationCenter.default.addObserver(
             self, selector: #selector(purgeRowCache), name: .scopyPurgeFrontendCaches, object: nil
         )
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(reset), name: NSColor.systemColorsDidChangeNotification, object: nil
+        )
     }
 
     required init?(coder: NSCoder) { nil }
@@ -116,7 +119,7 @@ final class HistoryCanvas: NSView {
     }
 
     /// Dynamic colors and glyphs are baked into the surfaces. The old ones stay up until replaced.
-    private func reset() {
+    @objc private func reset() {
         purgeRowCache()
         for row in shown.values { row.source = nil }
         selection.invalidate()
@@ -130,7 +133,8 @@ final class HistoryCanvas: NSView {
     }
 
     @objc private func releaseSpareRows() {
-        for painter in painters.values { painter.trim { shown[$0] != nil } }
+        for (height, painter) in painters { painter.trim { shows($0, at: height) } }
+        painters = painters.filter { !$0.value.isEmpty }
         free.forEach { $0.removeFromSuperlayer() }
         free.removeAll()
         ahead.removeAll()
@@ -184,8 +188,8 @@ final class HistoryCanvas: NSView {
         selection.removeOthers()
         seen = inView
         prepareRowsAhead(in: table, range: range, step: abs(step), scale: scale)
-        for painter in painters.values {
-            painter.keep { id in shown[id] != nil || ahead.values.contains { $0 == id } }
+        for (height, painter) in painters {
+            painter.keep { id in shows(id, at: height) || ahead.values.contains { $0 == id } }
         }
         while free.count > Self.maximumFreeLayers { free.removeLast().removeFromSuperlayer() }
 
@@ -222,6 +226,9 @@ final class HistoryCanvas: NSView {
         }
         return true
     }
+
+    /// A row whose height changed is drawn by another painter.
+    private func shows(_ id: UUID, at height: CGFloat) -> Bool { shown[id]?.frame.height == height }
 
     private func hide(_ id: UUID) {
         guard let row = shown.removeValue(forKey: id) else { return }

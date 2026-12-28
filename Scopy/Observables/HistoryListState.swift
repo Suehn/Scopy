@@ -7,14 +7,15 @@ struct HistoryListState {
         /// The key of the last applied recent row; nil after the oldest row is loaded.
         case recent(continuingAfter: RecentHistoryCursor?, snapshotFloor: Int64)
         /// Search pages continue at the loaded row count; staged results may have no total yet.
-        case search(hasMore: Bool)
+        /// `snapshot` is the commit the loaded rows were read at.
+        case search(hasMore: Bool, snapshot: Int64?)
     }
 
     private(set) var items: [ClipboardItemDTO] = []
     private(set) var pinnedItems: [ClipboardItemDTO] = []
     private(set) var unpinnedItems: [ClipboardItemDTO] = []
     private(set) var totalCount: Int = 0
-    private var pagination: Pagination = .search(hasMore: false)
+    private var pagination: Pagination = .search(hasMore: false, snapshot: nil)
     private var totalMutationSeq: Int64?
     /// Bumped on every `items` mutation. Observing this instead of `items` avoids SwiftUI's
     /// element-wise array comparison (O(loaded plain-text bytes)) on the main thread.
@@ -35,7 +36,7 @@ struct HistoryListState {
     var canLoadMore: Bool {
         switch pagination {
         case .recent(let cursor, _): return cursor != nil
-        case .search(let hasMore): return hasMore
+        case .search(let hasMore, _): return hasMore
         }
     }
 
@@ -43,6 +44,13 @@ struct HistoryListState {
     var recentCursor: RecentHistoryCursor? {
         guard case .recent(let cursor, _) = pagination else { return nil }
         return cursor
+    }
+
+    /// An offset page read at another commit cannot follow the loaded rows: a pin, a re-copy or an
+    /// undo in between moves rows across the boundary.
+    var searchSnapshot: Int64? {
+        guard case .search(_, let snapshot) = pagination else { return nil }
+        return snapshot
     }
 
     var recentSnapshotFloor: Int64? {
@@ -72,7 +80,7 @@ struct HistoryListState {
         hasMore: Bool,
         mutationSeq: Int64
     ) {
-        pagination = .search(hasMore: hasMore)
+        pagination = .search(hasMore: hasMore, snapshot: mutationSeq)
         totalMutationSeq = mutationSeq
         let previousItems = items
         let previousIndex = itemIndexByID
@@ -108,7 +116,7 @@ struct HistoryListState {
     ) {
         appendItems(newItems, mutationSeq: mutationSeq)
         updateTotalCount(total, mutationSeq: mutationSeq)
-        pagination = .search(hasMore: hasMore)
+        pagination = .search(hasMore: hasMore, snapshot: mutationSeq)
     }
 
     /// Appends rows of a recent page; `cursor` is where the rows after them start.
@@ -150,23 +158,20 @@ struct HistoryListState {
 
     mutating func updatePagination(total: Int, hasMore: Bool, mutationSeq: Int64) {
         updateTotalCount(total, mutationSeq: mutationSeq)
-        pagination = .search(hasMore: hasMore)
+        pagination = .search(hasMore: hasMore, snapshot: mutationSeq)
     }
 
     mutating func updateTotalCount(_ total: Int, mutationSeq: Int64? = nil) {
         if let mutationSeq, let totalMutationSeq, mutationSeq < totalMutationSeq { return }
         totalCount = total
         if let mutationSeq { totalMutationSeq = mutationSeq }
-        if case .recent(_, let floor) = pagination, total >= 0, total <= loadedCount {
-            pagination = .recent(continuingAfter: nil, snapshotFloor: floor)
-        }
         recomputeCanLoadMore()
     }
 
     /// Offset pages only: whether a recent page follows is the cursor's, not a count's.
     mutating func recomputeCanLoadMore() {
-        guard case .search = pagination, totalCount >= 0 else { return }
-        pagination = .search(hasMore: loadedCount < totalCount)
+        guard case .search(_, let snapshot) = pagination, totalCount >= 0 else { return }
+        pagination = .search(hasMore: loadedCount < totalCount, snapshot: snapshot)
     }
 
     func mutationSeq(for itemID: UUID) -> Int64? { itemIndexByID[itemID]?.mutationSeq }
@@ -228,6 +233,13 @@ struct HistoryListState {
         return true
     }
 
+    /// The thumbnail files are gone. A row without a path asks for a new one when it is shown.
+    mutating func removeThumbnailPaths() {
+        guard items.contains(where: { $0.thumbnailPath != nil }) else { return }
+        items = items.map { $0.withThumbnailPath(nil) }
+        rebuildDerivedState()
+    }
+
     private mutating func replaceInSection(_ item: ClipboardItemDTO, at position: ItemPosition) {
         items[position.index] = item
         if item.isPinned {
@@ -268,11 +280,8 @@ struct HistoryListState {
     mutating func upsertRecentItem(_ item: ClipboardItemDTO, mutationSeq: Int64? = nil) -> Bool {
         if let mutationSeq, !acceptsHistoryChange(itemID: item.id, mutationSeq: mutationSeq) { return false }
         let item = preservingThumbnail(in: item)
-        // A row now sorting after the cursor belongs to a later page; kept here, it would sit
-        // ahead of the rows that page still brings.
-        if !item.isPinned, let recentCursor, recentCursor.precedes(item) {
-            return removeItem(withID: item.id)
-        }
+        // Kept here, a row of a later page would sit ahead of the rows that page still brings.
+        if belongsToLaterPage(item) { return removeItem(withID: item.id) }
         if let index = indexOfItem(withID: item.id) {
             if let mutationSeq { itemIndexByID[item.id]?.mutationSeq = mutationSeq }
             guard items[index] != item else { return false }
@@ -288,6 +297,19 @@ struct HistoryListState {
         if let mutationSeq { itemIndexByID[item.id]?.mutationSeq = mutationSeq }
         recomputeCanLoadMore()
         return true
+    }
+
+    private func belongsToLaterPage(_ item: ClipboardItemDTO) -> Bool {
+        guard !item.isPinned else { return false }
+        switch pagination {
+        case .recent(let cursor, _):
+            return cursor?.precedes(item) ?? false
+        case .search(let hasMore, _):
+            // A listed unpinned row only ever moves up.
+            guard hasMore, self.item(withID: item.id)?.isPinned != false,
+                  let last = items.last(where: { $0.id != item.id }) else { return false }
+            return last.isPinned || RecentHistoryCursor(last).precedes(item)
+        }
     }
 
     private mutating func rebuildDerivedState(snapshotVersion: Int64? = nil) {
@@ -317,7 +339,7 @@ struct HistoryListState {
 }
 
 private extension ClipboardItemDTO {
-    func withThumbnailPath(_ path: String) -> ClipboardItemDTO {
+    func withThumbnailPath(_ path: String?) -> ClipboardItemDTO {
         ClipboardItemDTO(
             id: id, type: type, contentHash: contentHash, plainText: plainText,
             note: note, appBundleID: appBundleID, createdAt: createdAt,

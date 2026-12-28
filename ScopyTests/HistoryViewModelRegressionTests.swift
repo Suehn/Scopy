@@ -1349,6 +1349,112 @@ final class HistoryViewModelRegressionTests: XCTestCase {
         XCTAssertTrue(viewModel.isScrolling)
     }
 
+    // MARK: - Order changes between pages
+
+    /// Each change moves a row across the end of the loaded page before the next page is read.
+    func testPagingAfterRowsChangePlacesListsEveryRowOnceInOrder() async throws {
+        enum Change: CaseIterable { case unpinOldest, copyOldest, pinOldest }
+        for query in ["needle", ""] {
+            for change in Change.allCases {
+                let stack = try await makeStack {
+                    _ = try await $0.insertItems(Self.initialPage + 1, prefix: "needle", pinned: change == .unpinOldest ? [Self.initialPage] : [])
+                }
+                let viewModel = makeViewModel(stack, timing: .immediateRegressionTests)
+                viewModel.ftsSortMode = .recent
+                if query.isEmpty { viewModel.typeFilter = .text }
+                try await search(viewModel, stack, query)
+                XCTAssertEqual(viewModel.loadedCount, Self.initialPage)
+                let ranking = try await fullRanking(stack)
+                let oldest = try XCTUnwrap(change == .unpinOldest ? ranking.first : ranking.last)
+
+                switch change {
+                case .unpinOldest: try await stack.client.unpin(itemID: oldest)
+                case .copyOldest: try await stack.client.copyToClipboard(itemID: oldest)
+                case .pinOldest: try await stack.client.pin(itemID: oldest)
+                }
+                await viewModel.handleEvent(try await stack.nextHistoryEvent())
+                while viewModel.canLoadMore { await viewModel.loadMore() }
+
+                let expected = try await fullRanking(stack)
+                XCTAssertEqual(expected.count, Self.initialPage + 1)
+                XCTAssertEqual(viewModel.items.map(\.id), expected, "\(change), query '\(query)'")
+            }
+        }
+    }
+
+    /// The commit is in the next page's snapshot, but its event has not arrived.
+    func testAPageReadAfterAnUnseenCommitIsNotAppendedToOlderRows() async throws {
+        let stack = try await makeStack {
+            _ = try await $0.insertItems(Self.initialPage + 1, prefix: "needle", pinned: [Self.initialPage])
+        }
+        let viewModel = makeViewModel(stack, timing: .immediateRegressionTests)
+        viewModel.ftsSortMode = .recent
+        try await search(viewModel, stack, "needle")
+        let pinned = try XCTUnwrap(viewModel.items.first?.id)
+        try await stack.client.unpin(itemID: pinned)
+        while viewModel.canLoadMore { await viewModel.loadMore() }
+
+        let expected = try await fullRanking(stack)
+        XCTAssertEqual(viewModel.items.map(\.id), expected)
+    }
+
+    func testAFilterResultReadBeforeANewCaptureDoesNotDropIt() async throws {
+        let stack = try await makeStack { _ = try await $0.insertItems(3) }
+        let viewModel = makeViewModel(stack, timing: .immediateRegressionTests)
+        stack.client.onSearch = { _, proceed in
+            let page = try await proceed()
+            stack.client.onSearch = nil
+            _ = try await stack.capture("captured meanwhile")
+            await viewModel.handleEvent(try await stack.nextHistoryEvent())
+            return page
+        }
+        viewModel.typeFilter = .text
+        viewModel.search()
+        await waitUntil(timeout: 5) { stack.client.searchRequests.count >= 2 && !viewModel.isLoading }
+
+        XCTAssertEqual(viewModel.items.map(\.plainText), ["captured meanwhile", "item 0", "item 1", "item 2"])
+    }
+
+    func testUndoOfARowPastAFilteredPageLeavesItToItsPage() async throws {
+        let stack = try await makeStack { _ = try await $0.insertItems(Self.initialPage + 2) }
+        let viewModel = makeViewModel(stack)
+        await viewModel.load()
+        await viewModel.loadMore()
+        let all = viewModel.items.map(\.id)
+        XCTAssertEqual(all.count, Self.initialPage + 2)
+        await viewModel.delete(try XCTUnwrap(viewModel.items.last))
+        await viewModel.handleEvent(try await stack.nextHistoryEvent())
+        viewModel.typeFilter = .text
+        try await search(viewModel, stack)
+        XCTAssertEqual(viewModel.loadedCount, Self.initialPage)
+
+        await viewModel.undoPendingDeletion()
+        XCTAssertEqual(viewModel.items.map(\.id), Array(all.prefix(Self.initialPage)))
+        while viewModel.canLoadMore { await viewModel.loadMore() }
+        XCTAssertEqual(viewModel.items.map(\.id), all)
+    }
+
+    /// A short exact search covers the 2,000 most recent rows.
+    func testUsingARowOutsideTheRecentRangeRefreshesARecentOnlySearch() async throws {
+        let stack = try await makeStack {
+            try await $0.insertItems(1_999)
+            try await $0.insert("zz A", lastUsedAt: Date().addingTimeInterval(-5_000))
+            try await $0.insert("zz B", lastUsedAt: Date().addingTimeInterval(-6_000))
+        }
+        let viewModel = makeViewModel(stack, timing: .immediateRegressionTests)
+        try await search(viewModel, stack, "zz")
+        XCTAssertEqual(viewModel.items.map(\.plainText), ["zz A"])
+        let outside = try await stack.client.base.search(query: SearchRequest(query: "zz B", mode: .exact, limit: 5, offset: 0))
+
+        try await stack.client.copyToClipboard(itemID: try XCTUnwrap(outside.hits.first?.item.id))
+        await viewModel.handleEvent(try await stack.nextHistoryEvent())
+        await waitUntil(timeout: 5) { viewModel.items.map(\.plainText) == ["zz B"] }
+
+        XCTAssertEqual(viewModel.items.map(\.plainText), ["zz B"])
+    }
+
+    private static let initialPage = HistoryViewModel.initialPageSize
+
     // MARK: - Search snapshots and evidence
 
     func testSearchSnapshotKeepsACommitReceivedDuringItsReadAtItsActualVersion() async throws {

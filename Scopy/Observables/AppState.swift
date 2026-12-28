@@ -225,6 +225,7 @@ final class AppState {
             await historyViewModel.handleEvent(event)
         case .settingsChanged:
             let patch = await refreshSettings(applyHotKey: true)
+            if patch.affectsThumbnailCache { historyViewModel.removeThumbnailPaths() }
             if patch.affectsHistoryReload {
                 await historyViewModel.load()
             }
