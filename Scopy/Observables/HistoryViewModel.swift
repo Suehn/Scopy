@@ -882,13 +882,11 @@ final class HistoryViewModel {
             do {
                 let startTime = CFAbsoluteTimeGetCurrent()
                 let readID = UUID()
-                let read = HistoryReadChanges()
-                activeHistoryReads[readID] = read
+                activeHistoryReads[readID] = HistoryReadChanges()
                 defer { activeHistoryReads.removeValue(forKey: readID) }
                 let result = try await service.search(query: request)
                 guard requests.isCurrent(currentVersion) else { return }
-                // Filters alone insert new rows without a query, so this older result would drop them.
-                if !request.hasSemanticQuery, read.hasRow(after: result.mutationSeq, where: matchesCurrentFilters) {
+                if missesNewerFilteredRow(result) {
                     startSearch()
                     return
                 }
@@ -997,6 +995,10 @@ final class HistoryViewModel {
                 defer { activeHistoryReads.removeValue(forKey: readID) }
                 let result = try await service.search(query: request)
                 guard requests.isCurrent(currentVersion) else { return }
+                if missesNewerFilteredRow(result) {
+                    refreshSearchAfterHistoryChange()
+                    return
+                }
                 prewarmDisplayText(for: acceptedSearchHits(result.hits, mutationSeq: result.mutationSeq).map(\.item))
                 replaceSearchPage(with: result, skippingIdenticalRefine: true)
                 searchCoverage = result.coverage
@@ -1530,8 +1532,20 @@ final class HistoryViewModel {
             try? await Task.sleep(nanoseconds: 20_000_000)
         }
         guard requests.isCurrent(version) else { return false }
+        if missesNewerFilteredRow(result) {
+            refreshSearchAfterHistoryChange()
+            return false
+        }
         replaceSearchPage(with: result, skippingIdenticalRefine: true)
         return true
+    }
+
+    /// Filters alone insert new rows without a query, so replacing the list with an older result
+    /// would drop them.
+    private func missesNewerFilteredRow(_ result: SearchResultPage) -> Bool {
+        !hasSemanticSearchQuery && activeHistoryReads.values.contains {
+            $0.hasRow(after: result.mutationSeq, where: matchesCurrentFilters)
+        }
     }
 
     private func appendSearchPage(

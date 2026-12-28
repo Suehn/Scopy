@@ -1415,6 +1415,59 @@ final class HistoryViewModelRegressionTests: XCTestCase {
         XCTAssertEqual(viewModel.items.map(\.plainText), ["captured meanwhile", "item 0", "item 1", "item 2"])
     }
 
+    func testACaptureDuringAFilteredReplacementSurvivesIt() async throws {
+        let stack = try await makeStack { _ = try await $0.insertItems(Self.initialPage + 20) }
+        let viewModel = makeViewModel(stack, timing: .immediateRegressionTests)
+        viewModel.typeFilter = .text
+        try await search(viewModel, stack)
+        await viewModel.loadMore()
+        XCTAssertEqual(viewModel.loadedCount, Self.initialPage + 20)
+        stack.client.onSearch = { _, proceed in
+            let page = try await proceed()
+            stack.client.onSearch = nil
+            _ = try await stack.capture("captured meanwhile")
+            await viewModel.handleEvent(try await stack.nextHistoryEvent())
+            return page
+        }
+        let searches = stack.client.searchRequests.count
+
+        // Deleting a row reads the loaded rows again.
+        await viewModel.delete(try XCTUnwrap(viewModel.items.last))
+        await viewModel.handleEvent(try await stack.nextHistoryEvent())
+        await waitUntil(timeout: 5) { stack.client.searchRequests.count >= searches + 2 && !viewModel.isLoading }
+        await waitUntil(timeout: 5) { viewModel.items.first?.plainText == "captured meanwhile" }
+
+        XCTAssertEqual(viewModel.items.first?.plainText, "captured meanwhile")
+        XCTAssertEqual(viewModel.loadedCount, Self.initialPage + 20)
+    }
+
+    func testACaptureWhileAFilteredPageMountsSurvivesIt() async throws {
+        let stack = try await makeStack { _ = try await $0.insertItems(Self.initialPage + 120) }
+        let viewModel = makeViewModel(stack, timing: .immediateRegressionTests)
+        viewModel.typeFilter = .text
+        try await search(viewModel, stack)
+        // A commit after the first page makes the next one read everything from the top.
+        _ = try await stack.capture("first capture")
+        await viewModel.handleEvent(try await stack.nextHistoryEvent())
+        var secondCapture: ClipboardEvent?
+        stack.client.onSearch = { _, proceed in
+            let page = try await proceed()
+            stack.client.onSearch = nil
+            _ = try await stack.capture("second capture")
+            secondCapture = try await stack.nextHistoryEvent()
+            return page
+        }
+
+        let more = Task { await viewModel.loadMore() }
+        await waitUntil(timeout: 5) { viewModel.loadedCount > Self.initialPage + 1 }
+        await viewModel.handleEvent(try XCTUnwrap(secondCapture))
+        await more.value
+        await waitUntil(timeout: 5) { viewModel.loadedCount == Self.initialPage + 122 }
+
+        XCTAssertEqual(viewModel.items.prefix(2).map(\.plainText), ["second capture", "first capture"])
+        XCTAssertEqual(viewModel.loadedCount, Self.initialPage + 122)
+    }
+
     func testUndoOfARowPastAFilteredPageLeavesItToItsPage() async throws {
         let stack = try await makeStack { _ = try await $0.insertItems(Self.initialPage + 2) }
         let viewModel = makeViewModel(stack)

@@ -485,7 +485,8 @@ final class ClipboardItemDisplayText {
         summary: (firstPath: String?, fileCount: Int)
     ) -> String {
         let fileCount = summary.fileCount
-        let firstName = URL(fileURLWithPath: summary.firstPath ?? "").lastPathComponent
+        // Without `isDirectory`, creating the URL asks the file's volume, which may not answer.
+        let firstName = URL(fileURLWithPath: summary.firstPath ?? "", isDirectory: false).lastPathComponent
         if fileCount <= 1 {
             return firstName.isEmpty ? plainText : firstName
         }
