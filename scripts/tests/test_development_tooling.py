@@ -33,7 +33,7 @@ echo generated >> calls
 if [ "${FAIL_GENERATION:-0}" = "1" ]; then exit 1; fi
 mkdir -p Scopy.xcodeproj
 dir="$(basename "$PWD")"
-printf '%s\n' "A /* $dir */ = {isa = PBXFileReference; name = \"$dir\"; path = .; };" "B /* $dir */," \
+printf '%s\n' "A /* $dir */ = {isa = PBXFileReference; name = \"$dir\"; path = .; };" "A /* $dir */," "C /* Release */," \
     > Scopy.xcodeproj/project.pbxproj
 ''')
         fake.chmod(0o755)
@@ -82,7 +82,19 @@ printf '%s\n' "A /* $dir */ = {isa = PBXFileReference; name = \"$dir\"; path = .
         self.assert_generations(1)
         project = (self.root / "Scopy.xcodeproj/project.pbxproj").read_text()
         self.assertNotIn(self.root.name, project)
-        self.assertEqual(project, "A /* Scopy */ = {isa = PBXFileReference; name = Scopy; path = .; };\nB /* Scopy */,\n")
+        self.assertEqual(project, "A /* Scopy */ = {isa = PBXFileReference; name = Scopy; path = .; };\nA /* Scopy */,\nC /* Release */,\n")
+
+    def test_checkout_named_like_a_configuration_keeps_the_configuration(self):
+        checkout = self.root / "Release"
+        checkout.mkdir()
+        for path in list(self.root.iterdir()):
+            if path != checkout:
+                path.rename(checkout / path.name)
+        self.root = checkout
+        self.env["PATH"] = str(checkout / "bin") + os.pathsep + self.env["PATH"]
+        self.assert_generations(1)
+        project = (checkout / "Scopy.xcodeproj/project.pbxproj").read_text()
+        self.assertEqual(project, "A /* Scopy */ = {isa = PBXFileReference; name = Scopy; path = .; };\nA /* Scopy */,\nC /* Release */,\n")
 
     def test_missing_project_and_forced_generation(self):
         self.assert_generations(1)

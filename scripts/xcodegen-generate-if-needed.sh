@@ -37,9 +37,13 @@ generate() {
     local checkout
     checkout="$(basename "$PWD")"
     if [[ "$checkout" != "Scopy" ]]; then
-        CHECKOUT="$checkout" perl -pi -e \
-            's{/\* \Q$ENV{CHECKOUT}\E \*/}{/* Scopy */}g; s{name = "?\Q$ENV{CHECKOUT}\E"?;}{name = Scopy;}g' \
-            "$PBXPROJ_FILE"
+        # Rename that one reference by its identifier: a checkout may be called "Release" or "Debug".
+        CHECKOUT="$checkout" perl -0777 -pi -e '
+            my $name = quotemeta $ENV{CHECKOUT};
+            for my $id (m{^\s*(\w+) /\* $name \*/ = \{isa = PBXFileReference;[^\n]* path = \.;}mg) {
+                s{\b$id /\* $name \*/}{$id /* Scopy */}g;
+                s{^(\s*$id /\* Scopy \*/ = [^\n]* name = )"?$name"?;}{$1Scopy;}mg;
+            }' "$PBXPROJ_FILE"
     fi
 }
 

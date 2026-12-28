@@ -2499,7 +2499,7 @@
 			};
 			name = Debug;
 		};
-		3124B18EA38DA16E1E9E7FB6 /* Scopy */ = {
+		3124B18EA38DA16E1E9E7FB6 /* Release */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				BUNDLE_LOADER = "$(TEST_HOST)";
@@ -2517,7 +2517,7 @@
 				SDKROOT = macosx;
 				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/ScopyTestHost.app/Contents/MacOS/ScopyTestHost";
 			};
-			name = Scopy;
+			name = Release;
 		};
 		36DBD8D06352B75B93DCB7BD /* Debug */ = {
 			isa = XCBuildConfiguration;
@@ -2535,7 +2535,7 @@
 			};
 			name = Debug;
 		};
-		901B491A124197B09151C178 /* Scopy */ = {
+		901B491A124197B09151C178 /* Release */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				ALWAYS_SEARCH_USER_PATHS = NO;
@@ -2597,9 +2597,9 @@
 				SWIFT_OPTIMIZATION_LEVEL = "-O";
 				SWIFT_VERSION = 6.0;
 			};
-			name = Scopy;
+			name = Release;
 		};
-		B5DEB8D371F21D6F086E3730 /* Scopy */ = {
+		B5DEB8D371F21D6F086E3730 /* Release */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
@@ -2613,7 +2613,7 @@
 				PRODUCT_NAME = ScopyTestHost;
 				SDKROOT = macosx;
 			};
-			name = Scopy;
+			name = Release;
 		};
 		CCEBA968221EA9EE22DF5B89 /* Debug */ = {
 			isa = XCBuildConfiguration;
@@ -2630,7 +2630,7 @@
 			};
 			name = Debug;
 		};
-		D2789A325AA45ADA12B2803A /* Scopy */ = {
+		D2789A325AA45ADA12B2803A /* Release */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				BUNDLE_LOADER = "$(TEST_HOST)";
@@ -2648,9 +2648,9 @@
 				SDKROOT = macosx;
 				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/ScopyTestHost.app/Contents/MacOS/ScopyTestHost";
 			};
-			name = Scopy;
+			name = Release;
 		};
-		E43AEA075ED0CAD2B20BB27F /* Scopy */ = {
+		E43AEA075ED0CAD2B20BB27F /* Release */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
@@ -2663,7 +2663,7 @@
 				SDKROOT = macosx;
 				SWIFT_EMIT_LOC_STRINGS = YES;
 			};
-			name = Scopy;
+			name = Release;
 		};
 		EB3108274A0EE7F20A7DFB19 /* Debug */ = {
 			isa = XCBuildConfiguration;
@@ -2763,7 +2763,7 @@
 			isa = XCConfigurationList;
 			buildConfigurations = (
 				F0AE10B77432899C6DD11C55 /* Debug */,
-				3124B18EA38DA16E1E9E7FB6 /* Scopy */,
+				3124B18EA38DA16E1E9E7FB6 /* Release */,
 			);
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Debug;
@@ -2772,7 +2772,7 @@
 			isa = XCConfigurationList;
 			buildConfigurations = (
 				EB3108274A0EE7F20A7DFB19 /* Debug */,
-				901B491A124197B09151C178 /* Scopy */,
+				901B491A124197B09151C178 /* Release */,
 			);
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Debug;
@@ -2781,7 +2781,7 @@
 			isa = XCConfigurationList;
 			buildConfigurations = (
 				22B374447D68B659714798EE /* Debug */,
-				D2789A325AA45ADA12B2803A /* Scopy */,
+				D2789A325AA45ADA12B2803A /* Release */,
 			);
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Debug;
@@ -2790,7 +2790,7 @@
 			isa = XCConfigurationList;
 			buildConfigurations = (
 				36DBD8D06352B75B93DCB7BD /* Debug */,
-				B5DEB8D371F21D6F086E3730 /* Scopy */,
+				B5DEB8D371F21D6F086E3730 /* Release */,
 			);
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Debug;
@@ -2799,7 +2799,7 @@
 			isa = XCConfigurationList;
 			buildConfigurations = (
 				CCEBA968221EA9EE22DF5B89 /* Debug */,
-				E43AEA075ED0CAD2B20BB27F /* Scopy */,
+				E43AEA075ED0CAD2B20BB27F /* Release */,
 			);
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Debug;
