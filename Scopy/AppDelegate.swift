@@ -183,7 +183,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         MarkdownPreviewCache.shared.removeDocuments()
         ClipboardItemDisplayText.shared.clearCaches()
         HistoryItemPresentationCache.shared.clearCaches()
-        ThumbnailCache.shared.clear()
+        ThumbnailCache.shared.removeImages()
+        NotificationCenter.default.post(name: .scopyPurgeFrontendCaches, object: nil)
     }
 
     private func makeHostingWindow<V: View>(

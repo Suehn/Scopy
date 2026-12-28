@@ -2,6 +2,10 @@ import Foundation
 import ScopyKit
 import ScopyUISupport
 
+extension Notification.Name {
+    static let scopyPurgeFrontendCaches = Notification.Name("ScopyPurgeFrontendCaches")
+}
+
 /// Presentation-only cache for row-level derived values that are safe to precompute off the main thread.
 @MainActor
 final class HistoryItemPresentationCache {
@@ -73,11 +77,29 @@ final class HistoryItemPresentationCache {
     private var activePrewarmToken: UInt64?
     private var activePrewarmCancellation: PresentationPrewarmCancellationFlag?
     private var activePrewarmIdentities: Set<PrewarmIdentity> = []
-    private let relativeTimeFormatter: RelativeDateTimeFormatter = {
+    private let relativeTimeFormatter = HistoryItemPresentationCache.makeRelativeTimeFormatter()
+    private let upcomingTimes = UpcomingTimes()
+
+    nonisolated private static func makeRelativeTimeFormatter() -> RelativeDateTimeFormatter {
         let formatter = RelativeDateTimeFormatter()
         formatter.unitsStyle = .short
         return formatter
-    }()
+    }
+
+    /// Never share a formatter between the main thread and speculative work.
+    private actor UpcomingTimes {
+        private let formatter = HistoryItemPresentationCache.makeRelativeTimeFormatter()
+
+        func format(_ dates: [Date], relativeTo reference: Date) -> [String] {
+            var labels: [String] = []
+            labels.reserveCapacity(dates.count)
+            for date in dates {
+                if Task.isCancelled { break }
+                labels.append(formatter.localizedString(for: date, relativeTo: reference))
+            }
+            return labels
+        }
+    }
 
     private init() {
         prewarmBatchLimit = Self.defaultCacheLimit
@@ -321,6 +343,28 @@ final class HistoryItemPresentationCache {
         )
         markdownMenuSignalCache.insert(computed, forKey: revision)
         return computed
+    }
+
+    /// Keep the same per-item cache and clock boundary as a synchronous miss. A recopy,
+    /// clock tick or memory-pressure purge must not be undone by an older completion.
+    func prewarmRelativeTimes(_ rows: [(id: UUID, date: Date)], bucket: Int64) async {
+        let missing = rows.filter { row in
+            guard let cached = relativeTimeCache[row.id] else { return true }
+            return cached.lastUsedAt != row.date || cached.bucket != bucket
+        }
+        guard !missing.isEmpty, !Task.isCancelled else { return }
+        let generation = cacheGeneration
+        let reference = Date(timeIntervalSince1970: TimeInterval(bucket) * HistoryRelativeTimeClock.bucketDuration)
+        let labels = await upcomingTimes.format(missing.map(\.date), relativeTo: reference)
+        guard !Task.isCancelled, generation == cacheGeneration else { return }
+        for (row, label) in zip(missing, labels) {
+            if let existing = relativeTimeCache[row.id],
+               existing.bucket > bucket || existing.lastUsedAt > row.date { continue }
+            relativeTimeCache.insert(
+                RelativeTimeCacheEntry(lastUsedAt: row.date, bucket: bucket, text: label),
+                forKey: row.id
+            )
+        }
     }
 
     func relativeTimeText(

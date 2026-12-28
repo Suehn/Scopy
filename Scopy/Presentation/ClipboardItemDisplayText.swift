@@ -253,8 +253,12 @@ final class ClipboardItemDisplayText {
             while let work = await MainActor.run(body: {
                 ClipboardItemDisplayText.shared.takeNextPrewarmWork()
             }) {
+                // Make the leading rows available while the rest of a long page is
+                // still being counted. Otherwise a single slow tail forces the main
+                // thread to repeat all the preceding work as those rows scroll in.
+                let batchSize = 24
                 var entries: [PrewarmEntry] = []
-                entries.reserveCapacity(work.snapshots.count)
+                entries.reserveCapacity(min(batchSize, work.snapshots.count))
                 for snapshot in work.snapshots {
                     guard !work.cancellation.isCancelled else { break }
                     let pair = Self.computeDisplayTextPair(
@@ -279,6 +283,13 @@ final class ClipboardItemDisplayText {
                             )
                         )
                     )
+                    if entries.count == batchSize {
+                        let batch = entries
+                        await MainActor.run {
+                            ClipboardItemDisplayText.shared.publishPrewarm(work: work, entries: batch)
+                        }
+                        entries.removeAll(keepingCapacity: true)
+                    }
                 }
 
                 let preparedEntries = entries
@@ -363,15 +374,19 @@ final class ClipboardItemDisplayText {
         return work
     }
 
+    private func publishPrewarm(work: PrewarmWork, entries: [PrewarmEntry]) {
+        guard activePrewarmToken == work.token,
+              !work.cancellation.isCancelled,
+              cacheGeneration == work.cacheGeneration else { return }
+        storePrewarmEntries(entries)
+    }
+
     private func completePrewarm(work: PrewarmWork, entries: [PrewarmEntry]) {
         guard activePrewarmToken == work.token else { return }
+        publishPrewarm(work: work, entries: entries)
         activePrewarmToken = nil
         activePrewarmCancellation = nil
         activePrewarmIdentities.removeAll(keepingCapacity: true)
-
-        guard !work.cancellation.isCancelled,
-              cacheGeneration == work.cacheGeneration else { return }
-        storePrewarmEntries(entries)
     }
 
     #if DEBUG

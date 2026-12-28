@@ -242,6 +242,8 @@ final class HistoryItemInteractionSessionStore {
         self.capacity = max(1, capacity)
     }
 
+    func hasRetainedWork(for id: UUID) -> Bool { retainedByItemID[id] != nil }
+
     var retainedCount: Int {
         retainedByItemID.count
     }

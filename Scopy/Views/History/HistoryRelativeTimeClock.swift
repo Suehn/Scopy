@@ -30,6 +30,8 @@ final class HistoryRelativeTimeClock {
     typealias Scheduler = (_ delay: TimeInterval, _ action: @escaping TickAction) -> Cancellation
 
     private(set) var bucket: Int64
+    /// The AppKit table updates only its mounted time labels. SwiftUI labels observe `bucket` directly.
+    @ObservationIgnored var onBucketChange: ((Int64) -> Void)?
     @ObservationIgnored private(set) var isRunning = false
     @ObservationIgnored private(set) var isScrolling = false
     @ObservationIgnored private(set) var isWindowVisible = false
@@ -101,6 +103,7 @@ final class HistoryRelativeTimeClock {
         let nextBucket = Self.bucket(for: currentDate)
         if bucket != nextBucket {
             bucket = nextBucket
+            onBucketChange?(nextBucket)
         }
 
         let nextBoundary = (TimeInterval(nextBucket) + 1) * Self.bucketDuration

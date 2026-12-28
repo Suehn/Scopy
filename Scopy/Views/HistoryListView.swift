@@ -40,52 +40,52 @@ struct HistoryListView: View {
     @State private var presentation = HoverPreviewPresentation()
     @State private var programmaticScrollGate = ListProgrammaticScrollGate()
 
-    private static let isUITesting: Bool = ProcessInfo.processInfo.arguments.contains("--uitesting")
-    private static let isScrollProfile: Bool = ProcessInfo.processInfo.environment["SCOPY_SCROLL_PROFILE"] == "1"
-    private static let profileAccessibility: Bool = ProcessInfo.processInfo.environment["SCOPY_PROFILE_ACCESSIBILITY"] == "1"
-    private static let shouldExposeAccessibility: Bool = isScrollProfile ? profileAccessibility : isUITesting
-
     var body: some View {
         let _ = ScrollPerformanceProfile.incrementCounter(name: "list.body")
         let rowContext = HistoryRowContext(
             settings: settingsViewModel.settings,
             markdownWebViewController: sharedMarkdownPreview.controller
         )
-        HistoryTableView(
-            history: historyViewModel,
-            structure: historyViewModel.listStructure,
-            collapsed: historyViewModel.isPinnedCollapsed,
-            hasMore: historyViewModel.canLoadMore,
-            rowContext: rowContext,
-            scrollGate: programmaticScrollGate
-        ) { row in
-            AnyView(
-                tableContent(row, context: rowContext)
-                    // Match the previous plain list's outer insets and trailing gutter.
-                    .padding(.horizontal, ScopySpacing.md)
-                    .padding(.trailing, ScopySize.Stroke.normal)
-                    .environment(historyViewModel)
-                    .environment(settingsViewModel)
-                    .environment(\.historyRelativeTimeClock, relativeTimeClock)
-            )
-        }
-        .background(
-            ListLiveScrollObserverView(
-                interactionCoordinator: interactionCoordinator,
-                onScrollStart: {
-                    interactionCoordinator.beginScrolling()
-                    relativeTimeClock.scrollDidStart()
-                    historyViewModel.scrollDidStart()
-                },
-                onScrollEnd: {
-                    interactionCoordinator.endScrolling()
-                    relativeTimeClock.scrollDidEnd()
-                    historyViewModel.scrollDidEnd()
-                },
-                onScrollViewAttach: scrollViewAttachHandler,
-                programmaticScrollGate: programmaticScrollGate
-            )
+        // Use the fixed viewport to size the list. Invalidating an individual
+        // AppKit row must not cause the parent to remeasure the header and footer.
+        ListLiveScrollObserverView(
+            interactionCoordinator: interactionCoordinator,
+            onScrollStart: {
+                interactionCoordinator.beginScrolling()
+                relativeTimeClock.scrollDidStart()
+                historyViewModel.scrollDidStart()
+            },
+            onScrollEnd: {
+                interactionCoordinator.endScrolling()
+                relativeTimeClock.scrollDidEnd()
+                historyViewModel.scrollDidEnd()
+            },
+            onScrollViewAttach: scrollViewAttachHandler,
+            programmaticScrollGate: programmaticScrollGate
         )
+        .overlay {
+            HistoryTableView(
+                history: historyViewModel,
+                structure: historyViewModel.listStructure,
+                collapsed: historyViewModel.isPinnedCollapsed,
+                hasMore: historyViewModel.canLoadMore,
+                rowContext: rowContext,
+                scrollGate: programmaticScrollGate,
+                interaction: interactionCoordinator,
+                sessions: interactionSessionStore,
+                clock: relativeTimeClock
+            ) { row in
+                AnyView(
+                    tableContent(row, context: rowContext)
+                        // Match the previous plain list's outer insets and trailing gutter.
+                        .padding(.horizontal, ScopySpacing.md)
+                        .padding(.trailing, ScopySize.Stroke.normal)
+                        .environment(historyViewModel)
+                        .environment(settingsViewModel)
+                        .environment(\.historyRelativeTimeClock, relativeTimeClock)
+                )
+            }
+        }
         .background(ScrollFrameSamplerView())
         .overlay { HistoryListEmptyOverlay(openSettings: openSettings) }
         .background(
@@ -405,13 +405,14 @@ struct HistoryListView: View {
         )
         .equatable()
 
-        if Self.isScrollProfile && !Self.profileAccessibility {
+        switch HistoryRowAccessibility.current {
+        case .hidden:
             row.accessibilityHidden(true)
-        } else if Self.shouldExposeAccessibility {
-            row.accessibilityIdentifier("History.Item.\(item.id.uuidString)")
+        case .automation:
+            row.accessibilityIdentifier(HistoryRowAccessibility.itemIdentifier(item.id))
                 .accessibilityValue(isSelected ? "selected" : "unselected")
                 .accessibilityAddTraits(isSelected ? .isSelected : [])
-        } else {
+        case .standard:
             row.accessibilityAddTraits(isSelected ? .isSelected : [])
         }
     }
@@ -511,6 +512,7 @@ private struct HistoryLiveRow<Content: View>: View, Equatable {
     let context: HistoryRowContext
     let fanout: HistoryRowLiveStateFanout
     let content: (ClipboardItemDTO, HistoryRowContext, HistoryRowLiveState) -> Content
+    @Environment(\.historyRowOccupancy) private var occupancy
     @State private var live: HistoryRowLiveState
     @State private var registrationToken: HistoryRowLiveStateFanout.RegistrationToken?
 
@@ -532,7 +534,13 @@ private struct HistoryLiveRow<Content: View>: View, Equatable {
     }
 
     var body: some View {
-        content(item, context, live)
+        // On appearance the fanout publishes the new selection. Start with
+        // the last visible value so the same SwiftUI highlight animation runs.
+        var displayed = live
+        if registrationToken == nil, let previous = occupancy?.previousSelection {
+            displayed.isSelected = previous
+        }
+        return content(item, context, displayed)
             .onAppear {
                 let token: HistoryRowLiveStateFanout.RegistrationToken
                 if let registrationToken {

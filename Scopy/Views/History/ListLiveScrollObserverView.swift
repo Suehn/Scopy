@@ -93,6 +93,7 @@ extension ListLiveScrollObserverView {
         private var pointerInteractionOwnership: PointerInteractionOwnership?
         private var isLiveScrolling = false
         private var isBoundsScrolling = false
+        private var boundsSettleDeadline = DispatchTime.now()
         private var boundsSettleWorkItem: DispatchWorkItem?
         private(set) var isScrollingReported = false
         /// Counts reported scrolls, so a settle check outlived by a newer scroll is dropped.
@@ -234,15 +235,26 @@ extension ListLiveScrollObserverView {
             } else {
                 logLayoutDrivenClipMove()
             }
-            boundsSettleWorkItem?.cancel()
+            boundsSettleDeadline = .now() + boundsSettleInterval
+            if boundsSettleWorkItem == nil { scheduleBoundsSettle() }
+        }
+
+        /// A gesture can move the clip view hundreds of times per second. Keep
+        /// one pending check and extend its deadline instead of queuing a new
+        /// delayed work item (and cancelling its predecessor) for every step.
+        private func scheduleBoundsSettle() {
             let workItem = DispatchWorkItem { [weak self] in
                 guard let self else { return }
+                if DispatchTime.now() < self.boundsSettleDeadline {
+                    self.scheduleBoundsSettle()
+                    return
+                }
                 self.boundsSettleWorkItem = nil
                 self.isBoundsScrolling = false
                 self.reportScrollEndIfSettled()
             }
             boundsSettleWorkItem = workItem
-            DispatchQueue.main.asyncAfter(deadline: .now() + boundsSettleInterval, execute: workItem)
+            DispatchQueue.main.asyncAfter(deadline: boundsSettleDeadline, execute: workItem)
         }
 
         private func reportScrollStartIfNeeded() {

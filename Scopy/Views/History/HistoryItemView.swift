@@ -58,6 +58,7 @@ struct HistoryItemView: View, Equatable {
     /// which measured as roughly an eighth of the busy main thread and most of the worst-case
     /// stall during a 12 s scroll.
     @State private var control = HistoryRowControlState()
+    @Environment(\.historyRowOccupancy) private var occupancy
 
     private static let inactivePopoverToken = UUID(uuidString: "00000000-0000-0000-0000-000000000000")!
 
@@ -574,6 +575,8 @@ struct HistoryItemView: View, Equatable {
 
     // MARK: - Computed Properties
 
+    private var drawsSelection: Bool { occupancy?.isSelectionOnCanvas != true }
+
     private var backgroundColor: Color {
         if isSelected {
             return ScopyColors.selection
@@ -818,14 +821,14 @@ struct HistoryItemView: View, Equatable {
         .frame(minHeight: descriptor.needsThumbnailHeight ? descriptor.thumbnailHeight + ScopySpacing.lg : ScopySize.Height.listItem)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background {
-            if isSelected || isHovering {
+            if isSelected ? drawsSelection : isHovering {
                 RoundedRectangle(cornerRadius: ScopySize.Corner.lg, style: .continuous)
                     .fill(backgroundColor)
             }
         }
         // The selected row also gets a border.
         .overlay {
-            if isSelected {
+            if isSelected, drawsSelection {
                 RoundedRectangle(cornerRadius: ScopySize.Corner.lg, style: .continuous)
                     .stroke(ScopyColors.selectionBorder, lineWidth: ScopySize.Stroke.medium)
             }
@@ -843,15 +846,22 @@ struct HistoryItemView: View, Equatable {
         .onAppear {
             control.isAppeared = true
             attachRetainedInteractionStateIfNeeded()
+            // The selection may have moved on while this row was being mounted for it.
+            occupancy?.rowDidChange()
         }
         .onChange(of: contentRevision) { _, _ in
             reconcileInteractionStateIfNeeded()
         }
+        .onChange(of: interactionState == nil, initial: true) { _, isIdle in
+            occupancy?.update(hasSession: !isIdle)
+        }
+        .onChange(of: isSelected) { _, _ in occupancy?.rowDidChange() }
         .onChange(of: isAnyPreviewPresented) { _, presented in
             if presented {
                 _ = ensureInteractionState(for: .presentedPopover)
             } else {
                 releaseInteractionStateIfIdle()
+                occupancy?.rowDidChange()
             }
         }
     }
