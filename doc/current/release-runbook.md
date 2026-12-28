@@ -62,7 +62,7 @@ related_versions:
 - Explicitly build for generic macOS with both arm64 and x86_64. Check the staged main executable with `lipo "$executable" -verify_arch arm64 x86_64` before creating an image. After publication, inspect the executable in the downloaded image and verify both slices again.
 - Stage the built bundle with `ditto` so the links in Sparkle.framework survive. The packager verifies the staged bundle with `codesign --verify --deep --strict`. Repeat this check on the downloaded DMG and installed app. This checks local signature integrity only. Developer ID signing and notarization are separate.
 - GitHub sets `SCOPY_XCODE_DERIVED_DATA=${{ runner.temp }}/Scopy-Release`. The app stays under `<DerivedData>/Build/Products/Release/Scopy.app`; only final `Scopy-<version>.dmg` and `.dmg.sha256` artifacts live under repository `.build/`.
-- `softprops/action-gh-release` uploads `.build/Scopy-*.dmg` and `.build/Scopy-*.dmg.sha256`. The existing-release reuse path downloads the checksum to the same `.build` location before resolving the cask SHA.
+- `softprops/action-gh-release` uploads `.build/Scopy-*.dmg`, `.build/Scopy-*.dmg.sha256` and `.build/appcast.xml` in one step. The existing-release reuse path downloads the checksum to the same `.build` location before resolving the cask SHA.
 - `make test-release-policy` includes a packaging-path regression: the real workflow must call the shared packager, must not reference `.build/Release/Scopy.app`, and the packager must emit both artifacts.
 - Failure evidence: [v0.65.0 run 29150976451](https://github.com/Suehn/Scopy/actions/runs/29150976451) built the Release app successfully, then failed immediately in `Create DMG` because the workflow still copied the pre-isolation `.build/Release/Scopy.app` path. `v0.65.1` supersedes that failed tag; do not move or reuse `v0.65.0`.
 
@@ -73,10 +73,9 @@ related_versions:
 3. Run `make build` and `make test-unit`; add TSan, UI, snapshot/backend, frontend, packaging, and deployment gates required by the change scope.
 4. Run `make docs-validate`, `make release-validate`, and `make test-release-policy`.
 5. Commit the coherent release candidate and confirm the worktree is clean. Do not tag an uncommitted or partially verified tree.
-6. Create the tag deliberately with `make tag-release`.
-7. Push `main` and the tag with `make push-release`.
-8. Wait for the `Build and Release` workflow to publish `Scopy-<version>.dmg` and `.sha256`.
-9. Verify Homebrew sync and installation.
+6. Run `make push-release`. It pushes `main`, waits until CI and Hosted TSan have passed for that commit, then creates and pushes the tag. If either fails, no tag exists yet: fix it on `main` and run the command again. The release workflow checks the same runs before it builds.
+7. Wait for the `Build and Release` workflow to publish `Scopy-<version>.dmg`, `.sha256` and the signed `appcast.xml` together. Without the signing key it publishes nothing.
+8. Verify Homebrew sync and installation.
 
 ## Release Environment
 

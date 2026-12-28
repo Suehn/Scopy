@@ -262,7 +262,7 @@ help:
 	@echo ""
 	@echo "Release:"
 	@echo "  make tag-release  - Tag HEAD from doc/meta/release-current.yml"
-	@echo "  make push-release - Push main and the current tag"
+	@echo "  make push-release - Push main, wait for its CI, then tag and push the tag"
 	@echo "  make release-bump-patch - Bump the patch version in the release metadata"
 	@echo ""
 	@echo "Development:"

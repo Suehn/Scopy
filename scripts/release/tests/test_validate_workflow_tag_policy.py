@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import textwrap
@@ -226,6 +228,65 @@ class WorkflowTagPolicyTests(unittest.TestCase):
             """
         )
         self.assertTrue(any("executes git tag" in violation.reason for violation in violations))
+
+
+class ReleaseGateTests(unittest.TestCase):
+    """A release follows only a commit whose CI and Hosted TSan runs passed."""
+
+    def fake_gh(self, directory: Path, runs: dict[str, list[tuple[str, str | None]]]) -> dict[str, str]:
+        """A `gh` that answers each query of a workflow with its next state, through the real jq filter."""
+        for workflow, states in runs.items():
+            for index, (status, conclusion) in enumerate(states):
+                value = "null" if conclusion is None else f'"{conclusion}"'
+                (directory / f"{workflow}.{index}").write_text(
+                    f'{{"workflow_runs":[{{"status":"{status}","conclusion":{value}}}]}}', encoding="utf-8"
+                )
+        gh = directory / "gh"
+        gh.write_text(textwrap.dedent(f"""\
+            #!/bin/bash
+            [[ "$2" == *"head_sha=abc123"* && "$2" == *"branch=main"* ]] || exit 9
+            workflow="${{2#*workflows/}}"; workflow="${{workflow%%/*}}"
+            count="$(cat "{directory}/$workflow.count" 2>/dev/null || echo 0)"
+            echo $((count + 1)) > "{directory}/$workflow.count"
+            while [[ ! -f "{directory}/$workflow.$count" ]]; do count=$((count - 1)); done
+            jq -r "$4" "{directory}/$workflow.$count"
+            """), encoding="utf-8")
+        gh.chmod(0o755)
+        return {**os.environ, "PATH": f"{directory}:{os.environ['PATH']}", "SCOPY_CI_POLL_SECONDS": "0"}
+
+    def require_ci(self, runs: dict[str, list[tuple[str, str | None]]]) -> int:
+        with tempfile.TemporaryDirectory(prefix="scopy-require-ci-") as temporary_directory:
+            environment = self.fake_gh(Path(temporary_directory), runs)
+            return subprocess.run(
+                ["bash", str(RELEASE_SCRIPTS / "require-ci.sh"), "abc123"],
+                env=environment, capture_output=True, timeout=30, check=False,
+            ).returncode
+
+    def test_waits_for_both_workflows_to_pass(self) -> None:
+        running, passed = ("in_progress", None), ("completed", "success")
+        self.assertEqual(self.require_ci({"ci.yml": [running, running, passed], "tsan.yml": [running, passed]}), 0)
+
+    def test_failed_or_cancelled_run_stops_the_release(self) -> None:
+        passed = ("completed", "success")
+        for conclusion in ("failure", "cancelled"):
+            self.assertNotEqual(self.require_ci({"ci.yml": [("completed", conclusion)], "tsan.yml": [passed]}), 0)
+            self.assertNotEqual(self.require_ci({"ci.yml": [passed], "tsan.yml": [("completed", conclusion)]}), 0)
+
+    def test_tag_is_pushed_only_after_the_gate(self) -> None:
+        script = (RELEASE_SCRIPTS / "push-main.sh").read_text(encoding="utf-8")
+        steps = ["git push origin main", "require-ci.sh", "tag-from-doc.sh --ensure", 'git push origin "${TAG}"']
+        positions = [script.index(step) for step in steps]
+        self.assertEqual(positions, sorted(positions))
+
+    def test_release_publishes_every_asset_at_once_after_the_gate(self) -> None:
+        workflow = (REPO_ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+        steps = ["require-ci.sh", "build-release.sh", "generate_appcast", "softprops/action-gh-release"]
+        positions = [workflow.index(step) for step in steps]
+        self.assertEqual(positions, sorted(positions))
+        self.assertEqual(workflow.count("softprops/action-gh-release"), 1)
+        upload = workflow[positions[-1]:].split("- name:", 1)[0]
+        for asset in ("Scopy-*.dmg\n", "Scopy-*.dmg.sha256", "appcast.xml"):
+            self.assertIn(asset, upload)
 
 
 if __name__ == "__main__":

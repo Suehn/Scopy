@@ -15,6 +15,7 @@ jobs:
   build_release:
     runs-on: macos-15
     permissions:
+      actions: read
       contents: write
     outputs:
       tag: ${{ steps.version.outputs.tag }}
@@ -63,6 +64,7 @@ jobs:
           VERSION="${{ steps.version.outputs.version }}"
           DMG="Scopy-${VERSION}.dmg"
           SHA="Scopy-${VERSION}.dmg.sha256"
+          APPCAST="appcast.xml"
 
           echo "has_assets=false" >> "$GITHUB_OUTPUT"
 
@@ -75,13 +77,14 @@ jobs:
           if [[ "${HTTP_CODE}" == "200" ]]; then
             SHA_URL="$(SHA_NAME="${SHA}" python3 -c "import json,os; data=json.load(open('release.json','r',encoding='utf-8')); assets=data.get('assets',[]); url_map={a.get('name'): a.get('browser_download_url') for a in assets}; print(url_map.get(os.environ['SHA_NAME'], ''))")"
             DMG_URL="$(DMG_NAME="${DMG}" python3 -c "import json,os; data=json.load(open('release.json','r',encoding='utf-8')); assets=data.get('assets',[]); url_map={a.get('name'): a.get('browser_download_url') for a in assets}; print(url_map.get(os.environ['DMG_NAME'], ''))")"
+            APPCAST_URL="$(APPCAST_NAME="${APPCAST}" python3 -c "import json,os; data=json.load(open('release.json','r',encoding='utf-8')); assets=data.get('assets',[]); url_map={a.get('name'): a.get('browser_download_url') for a in assets}; print(url_map.get(os.environ['APPCAST_NAME'], ''))")"
 
-            if [[ -n "${SHA_URL}" && -n "${DMG_URL}" ]]; then
+            if [[ -n "${SHA_URL}" && -n "${DMG_URL}" && -n "${APPCAST_URL}" ]]; then
               echo "Found existing release assets for ${TAG}; will reuse them (no rebuild/no overwrite)."
               echo "has_assets=true" >> "$GITHUB_OUTPUT"
               echo "sha_url=${SHA_URL}" >> "$GITHUB_OUTPUT"
             else
-              echo "Release exists for ${TAG} but assets are incomplete; rebuilding is required." >&2
+              echo "Release exists for ${TAG} but its DMG, checksum or appcast.xml is missing. Published assets are never overwritten; publish a new version." >&2
               exit 1
             fi
           elif [[ "${HTTP_CODE}" == "404" ]]; then
@@ -93,6 +96,13 @@ jobs:
             fi
             exit 1
           fi
+
+      # A published tag cannot be withdrawn, so the tagged commit must have passed CI on main.
+      - name: Require passing CI for this commit
+        if: ${{ steps.existing.outputs.has_assets != 'true' }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: ./scripts/release/require-ci.sh "$(git rev-parse HEAD)"
 
       - name: Install xcodegen
         if: ${{ steps.existing.outputs.has_assets != 'true' }}
@@ -156,26 +166,15 @@ jobs:
           EOF
           } > release_body.md
 
-      - name: Create or Update Release
-        if: ${{ steps.existing.outputs.has_assets != 'true' }}
-        uses: softprops/action-gh-release@v1
-        with:
-          tag_name: ${{ steps.version.outputs.tag }}
-          name: ${{ steps.version.outputs.tag }}
-          files: |
-            .build/Scopy-*.dmg
-            .build/Scopy-*.dmg.sha256
-          body_path: release_body.md
-
-      - name: Generate and upload Sparkle appcast
+      - name: Generate Sparkle appcast
         if: ${{ steps.existing.outputs.has_assets != 'true' }}
         env:
           SPARKLE_ED_PRIVATE_KEY: ${{ secrets.SPARKLE_ED_PRIVATE_KEY }}
         run: |
           set -euo pipefail
           if [[ -z "${SPARKLE_ED_PRIVATE_KEY:-}" ]]; then
-            echo "::warning title=Sparkle appcast skipped::SPARKLE_ED_PRIVATE_KEY secret is not set; auto-update feed was NOT published for this release."
-            exit 0
+            echo "SPARKLE_ED_PRIVATE_KEY is not set; without appcast.xml no installed copy would find this release." >&2
+            exit 1
           fi
           VERSION="${{ steps.version.outputs.version }}"
           TAG="${{ steps.version.outputs.tag }}"
@@ -191,14 +190,21 @@ jobs:
             --download-url-prefix "https://github.com/Suehn/Scopy/releases/download/${TAG}/" \
             --maximum-versions 1
           rm -f /tmp/sparkle_ed_key
+          # Without a signature every installed copy rejects the update.
+          grep -q 'sparkle:edSignature=' /tmp/appcast/appcast.xml
           cp /tmp/appcast/appcast.xml .build/appcast.xml
 
-      - name: Attach appcast to release
-        if: ${{ steps.existing.outputs.has_assets != 'true' && hashFiles('.build/appcast.xml') != '' }}
+      - name: Create or Update Release
+        if: ${{ steps.existing.outputs.has_assets != 'true' }}
         uses: softprops/action-gh-release@v1
         with:
           tag_name: ${{ steps.version.outputs.tag }}
-          files: .build/appcast.xml
+          name: ${{ steps.version.outputs.tag }}
+          files: |
+            .build/Scopy-*.dmg
+            .build/Scopy-*.dmg.sha256
+            .build/appcast.xml
+          body_path: release_body.md
 
       - name: Fetch SHA256 file (reuse existing)
         if: ${{ steps.existing.outputs.has_assets == 'true' }}
