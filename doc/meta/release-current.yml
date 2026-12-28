@@ -8,10 +8,10 @@ runbook_doc: doc/current/release-runbook.md
 spec_doc: doc/current/product-spec.md
 development_doc: doc/current/development-guide.md
 architecture_doc: doc/current/architecture.md
-last_verified_at: 2026-12-28T15:55:19+08:00
+last_verified_at: 2026-12-28T17:14:31+08:00
 summary: Keep every copy through full disks, busy databases and hidden limits, and fix search, input method and preview errors
 verification:
-  release_status: candidate
+  release_status: published
   build: pass_local_debug_and_universal_release
   test_unit: pass_906_strict_native_tests
   renderer: pass_219_tests_and_bundled_assets
@@ -23,6 +23,8 @@ verification:
   performance: pass_search_scroll_and_memory_against_v0_88_0_on_synthetic_libraries
   local_xcuitest: not_run_system_authentication_constraint
   local_tsan: pass_891_tests
-  hosted_ci: pending
-  test_tsan: pending
-  publication: pending
+  hosted_ci: pass_52255598815_after_runner_capacity_retries
+  test_tsan: pass_52255598943
+  publication: pass_dmg_architectures_bundle_and_sparkle_signatures_checksum_both_casks_build_799
+  external_tap_sync: automatic_job_failed_repaired_with_commit_e71e38e
+  homebrew_installation: fetched_and_checksum_verified_not_installed
