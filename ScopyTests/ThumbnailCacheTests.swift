@@ -76,6 +76,51 @@ final class ThumbnailCacheTests: XCTestCase {
         }
     }
 
+    /// A row asks for its thumbnail once per path. If the file is written, or only reported, again
+    /// while it is being read, the row must still get an image.
+    func testAFileThatChangesWhileItIsReadIsReadAgainForTheSameConsumers() async throws {
+        let gate = ThumbnailDecodeGate()
+        let cache = ThumbnailCache.makeForTesting(limit: 1) { path, _ in await gate.decode(path: path) }
+        let prefetch = Task { await cache.loadImage(path: "row", priority: .background) }
+        try await waitUntil { await gate.startedCount == 1 }
+        let row = Task { await cache.loadImage(path: "row", priority: .userInitiated) }
+        try await waitUntil { cache.snapshotForTesting().waiterCount == 2 }
+
+        cache.fileDidChange(path: "row")
+        XCTAssertEqual(cache.snapshotForTesting().waiterCount, 2)
+        XCTAssertEqual(cache.snapshotForTesting().pendingUserInitiated, [true], "It is as urgent as the row that joined it")
+        XCTAssertEqual(cache.snapshotForTesting().activeCount, 1, "The old decode keeps its slot until it returns")
+        await gate.complete(0, with: try image(width: 1))
+        try await waitUntil { await gate.startedCount == 2 }
+        XCTAssertNil(cache.cachedImage(path: "row"), "The old file's image must never be published")
+
+        await gate.complete(1, with: try image(width: 2))
+        let shown = await row.value
+        let prefetched = await prefetch.value
+        XCTAssertEqual(shown?.size.width, 2)
+        XCTAssertTrue(shown === cache.cachedImage(path: "row"))
+        XCTAssertTrue(shown === prefetched)
+        XCTAssertEqual(cache.snapshotForTesting().waiterCount, 0)
+
+        cache.fileDidChange(path: "row")
+        XCTAssertNil(cache.cachedImage(path: "row"))
+        XCTAssertEqual(cache.snapshotForTesting().pendingCount, 0, "Nobody waits for this one")
+    }
+
+    /// Memory pressure takes the images, not the answers to the rows that wait for one.
+    func testRemovingTheImagesKeepsTheLoads() async throws {
+        let gate = ThumbnailDecodeGate()
+        let cache = ThumbnailCache.makeForTesting { path, _ in await gate.decode(path: path) }
+        let row = Task { await cache.loadImage(path: "row") }
+        try await waitUntil { await gate.startedCount == 1 }
+        cache.removeImages()
+        await gate.complete(0, with: try image(width: 2))
+        let shown = await row.value
+        XCTAssertNotNil(shown)
+        cache.removeImages()
+        XCTAssertNil(cache.cachedImage(path: "row"))
+    }
+
     func testRemovingOnePathPreservesOtherQueuedLoads() async throws {
         let gate = ThumbnailDecodeGate()
         let cache = ThumbnailCache.makeForTesting(limit: 1, maxPending: 2) { path, _ in await gate.decode(path: path) }

@@ -5,6 +5,9 @@ import Foundation
 @MainActor
 final class RealClipboardService: ClipboardServiceProtocol {
     private let backend: ClipboardBackend
+    #if DEBUG
+    var backendForTesting: ClipboardBackend { backend }
+    #endif
 
     var eventStream: AsyncStream<ClipboardEvent> {
         backend.eventStream
@@ -50,6 +53,10 @@ final class RealClipboardService: ClipboardServiceProtocol {
 
     func fetchHistoryItems(itemIDs: Set<UUID>) async throws -> HistoryItemsSnapshot {
         try await backend.fetchHistoryItems(itemIDs: itemIDs)
+    }
+
+    func requestThumbnails(itemIDs: [UUID]) async {
+        await backend.requestThumbnails(itemIDs: itemIDs)
     }
 
     func prepareSearchSession() async {

@@ -56,6 +56,8 @@ actor BoundedCoalescingWorkerQueue<Key: Hashable & Sendable, Work: Sendable, Out
     private var pendingOrder: [Key] = []
     private var pendingByKey: [Key: Entry] = [:]
     private var activeByKey: [Key: Entry] = [:]
+    /// The keys of the last `prioritize`.
+    private var prioritized: Set<Key> = []
     private var workerTasks: [UUID: Task<Void, Never>] = [:]
     private var workerWaiters: [WorkerWaiter] = []
     private var maxObservedActiveCount = 0
@@ -137,6 +139,18 @@ actor BoundedCoalescingWorkerQueue<Key: Hashable & Sendable, Work: Sendable, Out
         return .accepted
     }
 
+    /// Puts a batch first, in its own order. What only the previous batch asked for falls back
+    /// behind everything urgent, and is the first to go when the queue is full.
+    func prioritize(_ batch: [(key: Key, work: Work)]) {
+        let keys = Set(batch.map(\.key))
+        for key in prioritized.subtracting(keys) { pendingByKey[key]?.priority = .utility }
+        prioritized = keys
+        for (key, work) in batch { submit(key: key, work: work, priority: .userInitiated) }
+        var moved: Set<Key> = []
+        let first = batch.map(\.key).filter { pendingByKey[$0] != nil && moved.insert($0).inserted }
+        pendingOrder = first + pendingOrder.filter { !moved.contains($0) }
+    }
+
     @discardableResult
     func cancelPending(key: Key) -> Bool {
         guard pendingByKey.removeValue(forKey: key) != nil else { return false }
@@ -171,6 +185,7 @@ actor BoundedCoalescingWorkerQueue<Key: Hashable & Sendable, Work: Sendable, Out
 
         isRunning = false
         generation &+= 1
+        prioritized.removeAll()
         pendingOrder.removeAll(keepingCapacity: true)
         pendingByKey.removeAll(keepingCapacity: true)
         activeByKey.removeAll(keepingCapacity: true)

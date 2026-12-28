@@ -27,6 +27,10 @@ public protocol ClipboardServiceProtocol: AnyObject {
     /// Authoritative states for explicitly retained rows, from one read snapshot.
     func fetchHistoryItems(itemIDs: Set<UUID>) async throws -> HistoryItemsSnapshot
 
+    /// Names the rows on or near the screen that have no thumbnail, most urgent first. Theirs are
+    /// made before all others, and reported as `thumbnailUpdated`. Replaces the previous request.
+    func requestThumbnails(itemIDs: [UUID]) async
+
     /// Searches the clipboard history.
     func search(query: SearchRequest) async throws -> SearchResultPage
 

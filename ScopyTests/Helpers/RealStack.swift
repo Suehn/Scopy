@@ -128,16 +128,17 @@ final class RealStack {
         appBundleID: String? = "com.test.app",
         note: String? = nil,
         pinned: Bool = false,
-        lastUsedAt: Date? = nil
+        lastUsedAt: Date? = nil,
+        data: Data? = nil
     ) async throws -> ClipboardStoredItem {
         let storage = try await writableStorage()
         var item = try await storage.upsertItem(ClipboardMonitor.ClipboardContent(
             type: type,
             plainText: text,
-            payload: .none,
+            payload: data.map { .data($0) } ?? .none,
             appBundleID: appBundleID,
             contentHash: "real-stack-\(UUID().uuidString)",
-            sizeBytes: text.utf8.count,
+            sizeBytes: data?.count ?? text.utf8.count,
             capturedAt: lastUsedAt
         ))
         if let note {

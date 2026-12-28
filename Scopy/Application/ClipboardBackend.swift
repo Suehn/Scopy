@@ -52,6 +52,18 @@ actor ClipboardBackend {
     private struct ThumbnailGenerationKey: Hashable, Sendable {
         let typeNamespace: String
         let contentHash: String
+
+        init(_ item: ClipboardStoredItem) {
+            typeNamespace = item.type == .file ? "file" : "image"
+            contentHash = item.contentHash
+        }
+    }
+
+    private enum ThumbnailState {
+        /// This item shows none.
+        case none
+        case ready(String)
+        case missing
     }
 
     private struct ThumbnailGenerationWork: Sendable {
@@ -222,6 +234,13 @@ actor ClipboardBackend {
     private let maxConcurrentThumbnailGenerations = 2
     private let maxPendingThumbnailGenerations = 128
     private var thumbnailGenerationQueue: ThumbnailWorkQueue?
+    #if DEBUG
+    private(set) var thumbnailAttemptsForTesting = 0
+    #endif
+    private var latestThumbnailRequest = 0
+    /// A picture that could not be read is not tried again each time its row comes into view.
+    private let thumbnailRetryInterval: TimeInterval = 10 * 60
+    private var failedThumbnails = BoundedRetryTimestamps<ThumbnailGenerationKey>(capacity: 512)
 
     // MARK: - Image Optimization
 
@@ -587,6 +606,30 @@ actor ClipboardBackend {
         return HistoryItemsSnapshot(
             requestedItemIDs: itemIDs, items: items, mutationSeq: snapshot.mutationSeq
         )
+    }
+
+    /// Loading a page queues every missing thumbnail, but a full queue turns the rest away. The
+    /// rows that are looked at ask again here.
+    func requestThumbnails(itemIDs: [UUID]) async {
+        guard settings.showImageThumbnails, let queue = thumbnailGenerationQueue,
+              let storage = try? beginStorageRequest() else { return }
+        defer { endStorageRequest() }
+        latestThumbnailRequest += 1
+        let request = latestThumbnailRequest
+        guard let found = try? await storage.fetchHistoryItems(itemIDs: Set(itemIDs)).items else { return }
+        let items = Dictionary(found.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        var missing: [ClipboardStoredItem] = []
+        for item in itemIDs.compactMap({ items[$0] }) {
+            switch thumbnailState(of: item, storage: storage) {
+            case .none: break
+            case .ready(let path): await publishThumbnail(path, of: item, to: [item.id])
+            case .missing where failedThumbnails.containsRecent(.init(item), now: Date(), interval: thumbnailRetryInterval): break
+            case .missing: missing.append(item)
+            }
+        }
+        // A later request knows better which rows are in view.
+        guard request == latestThumbnailRequest else { return }
+        await queue.prioritize(missing.map { (ThumbnailGenerationKey($0), thumbnailWork(for: $0, storage: storage)) })
     }
 
     func prepareSearchSession() async {
@@ -1884,8 +1927,7 @@ actor ClipboardBackend {
                 return await self.performThumbnailGeneration(work, priority: priority)
             },
             completion: { [weak self] work, thumbnailPath in
-                guard let self, let thumbnailPath else { return }
-                await self.publishGeneratedThumbnail(work, thumbnailPath: thumbnailPath)
+                await self?.thumbnailGenerationDidEnd(work, thumbnailPath: thumbnailPath)
             }
         )
         thumbnailGenerationQueue = queue
@@ -1922,6 +1964,7 @@ actor ClipboardBackend {
     private func stopThumbnailGenerationQueue() async {
         let queue = thumbnailGenerationQueue
         thumbnailGenerationQueue = nil
+        failedThumbnails.removeAll()
         await queue?.stop()
     }
 
@@ -1930,6 +1973,7 @@ actor ClipboardBackend {
         let fileSizeQueue = fileSizeComputationQueue
         thumbnailGenerationQueue = nil
         fileSizeComputationQueue = nil
+        failedThumbnails.removeAll()
         await thumbnailQueue?.stop()
         await fileSizeQueue?.stop()
         fileSizeComputationLastAttemptAt.removeAll()
@@ -1943,35 +1987,11 @@ actor ClipboardBackend {
         var thumbnailPath: String? = nil
         let fileSizeBytes: Int? = item.fileSizeBytes
         if settings.showImageThumbnails {
-            let thumbnailCacheRoot = storage.thumbnailCacheDirectoryPath
-            switch item.type {
-            case .image:
-                let filename = "\(item.contentHash).png"
-                if let path = thumbnailPathIfExists(filename: filename, thumbnailCacheRoot: thumbnailCacheRoot) {
-                    thumbnailPath = path
-                } else if shouldScheduleImageThumbnailGeneration(for: item, externalStorageRoot: storage.externalStorageDirectoryPath) {
-                    await scheduleThumbnailGenerationIfNeeded(
-                        for: item,
-                        storage: storage,
-                        priority: thumbnailGenerationPriority
-                    )
-                }
-            case .file:
-                if let preview = FilePreviewSupport.previewSummary(from: item.plainText, requireExists: false),
-                   preview.shouldGenerateThumbnail {
-                    let filename = StorageService.fileThumbnailFilename(for: item.contentHash)
-                    if let path = thumbnailPathIfExists(filename: filename, thumbnailCacheRoot: thumbnailCacheRoot) {
-                        thumbnailPath = path
-                    } else {
-                        await scheduleThumbnailGenerationIfNeeded(
-                            for: item,
-                            storage: storage,
-                            priority: thumbnailGenerationPriority
-                        )
-                    }
-                }
-            default:
-                break
+            switch thumbnailState(of: item, storage: storage) {
+            case .none: break
+            case .ready(let path): thumbnailPath = path
+            case .missing:
+                await scheduleThumbnailGeneration(for: item, storage: storage, priority: thumbnailGenerationPriority)
             }
         }
 
@@ -1997,25 +2017,43 @@ actor ClipboardBackend {
         )
     }
 
-    private func scheduleThumbnailGenerationIfNeeded(
+    private func thumbnailState(of item: ClipboardStoredItem, storage: StorageService) -> ThumbnailState {
+        let root = storage.thumbnailCacheDirectoryPath
+        switch item.type {
+        case .image:
+            if let path = thumbnailPathIfExists(filename: "\(item.contentHash).png", thumbnailCacheRoot: root) { return .ready(path) }
+            return shouldScheduleImageThumbnailGeneration(for: item, externalStorageRoot: storage.externalStorageDirectoryPath)
+                ? .missing : .none
+        case .file:
+            guard let preview = FilePreviewSupport.previewSummary(from: item.plainText, requireExists: false),
+                  preview.shouldGenerateThumbnail else { return .none }
+            let filename = StorageService.fileThumbnailFilename(for: item.contentHash)
+            return thumbnailPathIfExists(filename: filename, thumbnailCacheRoot: root).map { .ready($0) } ?? .missing
+        default:
+            return .none
+        }
+    }
+
+    private func scheduleThumbnailGeneration(
         for item: ClipboardStoredItem,
         storage: StorageService,
         priority: TaskPriority
     ) async {
-        guard let queue = thumbnailGenerationQueue else { return }
-        let typeNamespace = item.type == .file ? "file" : "image"
-        let key = ThumbnailGenerationKey(typeNamespace: typeNamespace, contentHash: item.contentHash)
-        let work = ThumbnailGenerationWork(
+        // A full queue may turn this away. Nothing is lost: the row asks again when it is in view.
+        _ = await thumbnailGenerationQueue?.submit(
+            key: ThumbnailGenerationKey(item),
+            work: thumbnailWork(for: item, storage: storage),
+            priority: Self.backgroundWorkPriority(from: priority)
+        )
+    }
+
+    private func thumbnailWork(for item: ClipboardStoredItem, storage: StorageService) -> ThumbnailGenerationWork {
+        ThumbnailGenerationWork(
             item: item,
             itemIDs: [item.id],
             maxHeight: settings.thumbnailHeight,
             externalStorageRoot: storage.externalStorageDirectoryPath,
             thumbnailCacheRoot: storage.thumbnailCacheDirectoryPath
-        )
-        _ = await queue.submit(
-            key: key,
-            work: work,
-            priority: Self.backgroundWorkPriority(from: priority)
         )
     }
 
@@ -2085,6 +2123,9 @@ actor ClipboardBackend {
         priority: BackgroundWorkPriority
     ) async -> String? {
         guard isStarted, !Task.isCancelled, let storage else { return nil }
+        #if DEBUG
+        thumbnailAttemptsForTesting += 1
+        #endif
         let item = work.item
         let quickLookScale = await MainActor.run { NSScreen.main?.backingScaleFactor ?? 2.0 }
         let storagePath = item.storageRef
@@ -2205,18 +2246,24 @@ actor ClipboardBackend {
         }
     }
 
-    private func publishGeneratedThumbnail(
-        _ work: ThumbnailGenerationWork,
-        thumbnailPath: String
-    ) async {
+    private func thumbnailGenerationDidEnd(_ work: ThumbnailGenerationWork, thumbnailPath: String?) async {
         guard isStarted, settings.showImageThumbnails else { return }
+        guard let thumbnailPath else {
+            failedThumbnails.record(ThumbnailGenerationKey(work.item), at: Date())
+            return
+        }
+        failedThumbnails.remove(ThumbnailGenerationKey(work.item))
         rememberThumbnailExists(thumbnailPath: thumbnailPath)
-        for itemID in work.itemIDs.sorted(by: { $0.uuidString < $1.uuidString }) {
+        await publishThumbnail(thumbnailPath, of: work.item, to: work.itemIDs)
+    }
+
+    private func publishThumbnail(_ path: String, of item: ClipboardStoredItem, to itemIDs: Set<UUID>) async {
+        for itemID in itemIDs.sorted(by: { $0.uuidString < $1.uuidString }) {
             await yieldEvent(.thumbnailUpdated(
                 itemID: itemID,
-                expectedType: work.item.type,
-                expectedContentHash: work.item.contentHash,
-                thumbnailPath: thumbnailPath
+                expectedType: item.type,
+                expectedContentHash: item.contentHash,
+                thumbnailPath: path
             ))
         }
     }

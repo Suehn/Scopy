@@ -131,6 +131,10 @@ final class InterceptingClipboardService: ClipboardServiceProtocol {
         try await intercept(onFetchHistoryItems, itemIDs) { try await self.base.fetchHistoryItems(itemIDs: itemIDs) }
     }
 
+    func requestThumbnails(itemIDs: [UUID]) async {
+        await base.requestThumbnails(itemIDs: itemIDs)
+    }
+
     func prepareSearchSession() async {
         await base.prepareSearchSession()
     }

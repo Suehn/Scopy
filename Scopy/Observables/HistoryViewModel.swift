@@ -376,8 +376,13 @@ final class HistoryViewModel {
                 expectedContentHash: expectedContentHash, path: thumbnailPath
             )
             for read in activeHistoryReads.values { read.recordThumbnail(thumbnail) }
-            ThumbnailCache.shared.remove(path: thumbnailPath)
-            applyThumbnail(thumbnail)
+            ThumbnailCache.shared.fileDidChange(path: thumbnailPath)
+            // A new thumbnail height writes the same files again.
+            if listState.item(withID: itemID)?.thumbnailPath == thumbnailPath {
+                thumbnailDidChange?(itemID)
+            } else {
+                applyThumbnail(thumbnail)
+            }
         case .captureReadBlocked(let blocked):
             captureReadBlocked = blocked
         case .settingsChanged:
@@ -683,6 +688,11 @@ final class HistoryViewModel {
     /// Rows before the end of the loaded page start the next fetch, so the page is usually applied
     /// before the user reaches the end trigger.
     static let loadMorePrefetchRows = 40
+
+    /// Rows on or near the screen that have no thumbnail, most urgent first.
+    func requestThumbnails(for itemIDs: [UUID]) async {
+        await service.requestThumbnails(itemIDs: itemIDs)
+    }
 
     func rowDidAppear(itemID: UUID) {
         // Merely mounting the first panel can show 10+ of the first 50 rows. Keep the

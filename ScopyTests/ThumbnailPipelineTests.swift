@@ -2,6 +2,7 @@ import AppKit
 import ImageIO
 import UniformTypeIdentifiers
 import XCTest
+@testable import Scopy
 @testable import ScopyKit
 @testable import ScopyUISupport
 
@@ -220,6 +221,58 @@ final class ThumbnailPipelineTests: XCTestCase {
         await queue.stop()
     }
 
+    /// Rows scrolled past fall back, so that a queue full of them still takes the rows in view.
+    func testANewBatchGoesBeforeThePreviousOne() async throws {
+        let gate = AsyncExecutionGate<Int>()
+        let queue = BoundedCoalescingWorkerQueue<Int, Int, Int>(
+            workerLimit: 1, pendingLimit: 2, merge: { _, incoming in incoming },
+            operation: { work, _ in
+                await gate.run(work)
+                return work
+            },
+            completion: { _, _ in }
+        )
+        await queue.start()
+        _ = await queue.submit(key: 0, work: 0, priority: .utility)
+        try await waitUntil { await queue.snapshot().activeCount == 1 }
+        await queue.prioritize([(1, 1), (2, 2)])
+        guard case .rejectedFull = await queue.submit(key: 3, work: 3, priority: .userInitiated) else {
+            return XCTFail("A queue full of urgent work takes no more")
+        }
+
+        await queue.prioritize([(2, 2), (3, 3)])
+        var pending = await queue.snapshot()
+        XCTAssertEqual(pending.pendingKeys, [2, 3], "The row scrolled past made room")
+        await queue.prioritize([(3, 3)])
+        pending = await queue.snapshot()
+        XCTAssertEqual(pending.pendingKeys, [3, 2])
+        XCTAssertEqual(pending.pendingPriorities, [.userInitiated, .utility])
+        await queue.prioritize([(2, 2), (3, 3)])
+        pending = await queue.snapshot()
+        XCTAssertEqual(pending.pendingKeys, [2, 3], "A batch is served in its own order")
+        for key in [0, 2, 3] { await gate.release(key) }
+        try await waitUntil { await gate.snapshot().finished.count == 3 }
+        let started = await gate.snapshot().started
+        XCTAssertEqual(started, [0, 2, 3])
+        await queue.stop()
+    }
+
+    func testAPictureThatCannotBeReadIsNotTriedAgainWheneverItsRowComesIntoView() async throws {
+        let stack = try await RealStack.service(start: false)
+        defer { Task { await stack.tearDown() } }
+        let item = try await stack.insert("broken", type: .image, data: Data("no picture".utf8))
+        try await stack.start()
+        let backend = try XCTUnwrap(stack.service).backendForTesting
+
+        await stack.client.requestThumbnails(itemIDs: [item.id])
+        try await waitUntil { await backend.thumbnailAttemptsForTesting == 1 }
+        try await Task.sleep(for: .milliseconds(100))
+        for _ in 0..<3 { await stack.client.requestThumbnails(itemIDs: [item.id]) }
+        try await Task.sleep(for: .milliseconds(100))
+        let attempts = await backend.thumbnailAttemptsForTesting
+        XCTAssertEqual(attempts, 1)
+    }
+
     func testBoundedWorkerQueueStopCancelsWorkersAndClearsOwnership() async throws {
         let gate = AsyncExecutionGate<Int>()
         let queue = BoundedCoalescingWorkerQueue<Int, Int, Int>(
@@ -309,6 +362,55 @@ final class ThumbnailPipelineTests: XCTestCase {
         XCTAssertEqual(execution.invocationCount["upgraded"], 1, "Duplicate paths must share one decode")
         XCTAssertNil(execution.invocationCount["utility"], "Visible replacement must drop the oldest utility decode")
         XCTAssertEqual(execution.started, ["active", "upgraded", "visible"])
+    }
+
+    /// Rows ahead of the viewport load last, and give up their place to a visible row.
+    func testThumbnailCacheServesVisibleRowsBeforeRowsAhead() async throws {
+        let gate = AsyncExecutionGate<String>()
+        let cache = ThumbnailCache.makeForTesting(
+            limit: 1, maxPending: 2, maxWaiters: 8,
+            decodeOperation: { path, _ in
+                await gate.run(path)
+                return nil
+            }
+        )
+        var loads = [Task { await cache.loadImage(path: "active", priority: .background) }]
+        try await waitUntil { cache.snapshotForTesting().activeCount == 1 }
+        for path in ["ahead 1", "ahead 2"] {
+            loads.append(Task { await cache.loadImage(path: path, priority: .background) })
+            try await waitUntil { cache.snapshotForTesting().pendingPaths.last == path }
+        }
+        let refused = await cache.loadImage(path: "ahead 3", priority: .background)
+        XCTAssertNil(refused, "A full queue takes no more rows ahead")
+        loads.append(Task { await cache.loadImage(path: "visible", priority: .utility) })
+        try await waitUntil { cache.snapshotForTesting().pendingPaths == ["ahead 2", "visible"] }
+
+        for path in ["active", "visible", "ahead 2"] { await gate.release(path) }
+        for load in loads { _ = await load.value }
+        let started = await gate.snapshot().started
+        XCTAssertEqual(started, ["active", "visible", "ahead 2"])
+    }
+
+    func testPrefetcherReportsLoadedRowsAndForgetsRowsNoLongerApproached() async throws {
+        let urls = try (0..<3).map { try writeTestPNG(width: 40 + $0, height: 40) }
+        defer { urls.forEach { try? FileManager.default.removeItem(at: $0) } }
+        let ids = urls.map { _ in UUID() }
+        ThumbnailCache.shared.clear()
+        let prefetcher = HistoryThumbnailPrefetcher()
+        var loaded: [UUID] = []
+        prefetcher.didLoad = { loaded.append($0) }
+
+        prefetcher.prefetch([ids[0]: urls[0].path, ids[1]: urls[1].path])
+        // The list turned around before anything was read.
+        prefetcher.prefetch([ids[1]: urls[1].path, ids[2]: urls[2].path])
+        try await waitUntil { loaded.count == 2 }
+        XCTAssertEqual(Set(loaded), [ids[1], ids[2]])
+        XCTAssertNotNil(ThumbnailCache.shared.cachedImage(path: urls[2].path))
+
+        prefetcher.prefetch([ids[1]: urls[1].path])
+        prefetcher.cancelAll()
+        try await Task.sleep(for: .milliseconds(20))
+        XCTAssertEqual(loaded.count, 2, "A cached thumbnail is not loaded again")
     }
 
     func testThumbnailDecodeCancellationDoesNotLeakWaitersOrActiveOwnership() async throws {

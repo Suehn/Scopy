@@ -20,7 +20,8 @@ public final class ThumbnailCache {
     }
 
     private final class Load {
-        let id = UUID()
+        /// One decode. A file that is written again gets another one.
+        var id = UUID()
         let path: String
         let queuedAt: CFAbsoluteTime?
         var priority: TaskPriority
@@ -93,6 +94,19 @@ public final class ThumbnailCache {
         load.waiters.values.forEach { $0.continuation.resume(returning: nil) }
     }
 
+    /// The file is new or was written again. Whoever waits for it gets the new image.
+    public func fileDidChange(path: String) {
+        cache.removeObject(forKey: path as NSString)
+        guard let load = loads[path], let decode = active[load.id] else { return }
+        decode.cancel()
+        load.id = UUID()
+        pending.insert(path, at: 0)
+        startAvailableLoads()
+    }
+
+    /// Frees the images. Loads that rows are waiting for go on.
+    public func removeImages() { cache.removeAllObjects() }
+
     public func clear() {
         cache.removeAllObjects()
         let removed = loads.values
@@ -113,8 +127,9 @@ public final class ThumbnailCache {
     ) {
         let existing = loads[path]
         if existing == nil, pending.count >= maxPending {
-            guard Self.isUserInitiated(priority),
-                  let replaced = pending.first(where: { !Self.isUserInitiated(loads[$0]!.priority) }) else {
+            // The oldest of the least urgent loads makes room for a more urgent one.
+            guard let replaced = pending.min(by: { loads[$0]!.priority < loads[$1]!.priority }),
+                  loads[replaced]!.priority < priority else {
                 continuation.resume(returning: nil)
                 return
             }
@@ -130,7 +145,7 @@ public final class ThumbnailCache {
             continuation: continuation
         )
         if let load = existing {
-            if active[load.id] == nil, Self.isUserInitiated(priority) { load.priority = .userInitiated }
+            load.priority = max(load.priority, priority)
             load.waiters[waiterID] = waiter
         } else {
             loads[path] = Load(path: path, priority: priority, waiterID: waiterID, waiter: waiter)
@@ -142,14 +157,16 @@ public final class ThumbnailCache {
 
     private func startAvailableLoads() {
         while active.count < limit, !pending.isEmpty {
-            let index = pending.firstIndex(where: { Self.isUserInitiated(loads[$0]!.priority) }) ?? 0
-            let path = pending.remove(at: index)
+            // The first of the most urgent loads.
+            let urgent = pending.map { loads[$0]!.priority }.max()
+            let path = pending.remove(at: pending.firstIndex { loads[$0]!.priority == urgent } ?? 0)
             let load = loads[path]!
             let id = load.id
             let priority = load.priority
             let queuedAt = load.queuedAt
             let operation = decodeOperation
-            active[id] = Task.detached(priority: priority) {
+            // A row in view may join this decode at any time. `.background` could be held back for long.
+            active[id] = Task.detached(priority: max(priority, .utility)) {
                 if let queuedAt {
                     ScrollPerformanceProfile.recordTiming(
                         name: "image.thumbnail_queue_wait_ms",
@@ -218,10 +235,6 @@ public final class ThumbnailCache {
         }
     }
 
-    private static func isUserInitiated(_ priority: TaskPriority) -> Bool {
-        priority == .userInitiated || priority == .high
-    }
-
     private nonisolated static func decode(path: String) -> SendableThumbnailCGImage? {
         guard !Task.isCancelled else { return nil }
         let url = URL(fileURLWithPath: path)
@@ -256,7 +269,7 @@ public final class ThumbnailCache {
             pendingCount: pending.count,
             waiterCount: waiterCount,
             pendingPaths: pending,
-            pendingUserInitiated: pending.map { Self.isUserInitiated(loads[$0]!.priority) }
+            pendingUserInitiated: pending.map { loads[$0]!.priority >= .userInitiated }
         )
     }
 #endif
