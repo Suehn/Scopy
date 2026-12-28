@@ -1,32 +1,26 @@
-version: v0.87.1
-date: 2026-12-13
-release_doc: doc/releases/history/v0.87.1.md
+version: v0.88.0
+date: 2026-12-28
+release_doc: doc/releases/history/v0.88.0.md
 release_index: doc/releases/README.md
 changelog_file: doc/releases/CHANGELOG.md
-profile_doc: doc/perf/release-profiles/v0.87.0-profile.md
+profile_doc: doc/perf/release-profiles/v0.88.0-profile.md
 runbook_doc: doc/current/release-runbook.md
 spec_doc: doc/current/product-spec.md
 development_doc: doc/current/development-guide.md
 architecture_doc: doc/current/architecture.md
-last_verified_at: 2026-12-13T19:24:14+08:00
-summary: Ship a universal Intel and Apple silicon build of the history, search and capture improvements
+last_verified_at: 2026-12-28T11:46:56+08:00
+summary: Keep the memory of the original list while history scrolls with a fraction of its CPU work
 verification:
-  release_status: published_and_installed
+  release_status: candidate
   build: pass_local_debug_and_release
-  test_unit: pass_820_strict_native_tests
-  renderer: pass_219_tests_and_bundled_assets
-  snapshot_release: pass_10678_records_service_and_engine_thresholds
-  migration: pass_v9_to_v10_all_10678_rows_14_fields_identical
-  test_tooling: pass_28_tests_and_structure_lint
+  test_unit: pass_858_strict_native_tests
+  test_tooling: pass
   release_policy: pass_14_tests
   macos_14_runtime: not_run_deployment_target_preserved
   docs_validate: pass
   release_validate: pass
-  local_ui: pass_mixed_scrolling_typing_keyboard_notes_preview_pins_settings_delete_and_restart
-  global_hotkey_input: pass_two_synthetic_events_query_restored
+  performance: pass_116_interleaved_runs_against_v0_87_1_before_final_thumbnail_fixes
   local_xcuitest: not_run_system_authentication_constraint
-  hosted_ci: pass_49102670531_820_tests
-  test_tsan: pass_49102670434_813_tests
-  publication: pass_dmg_sparkle_signature_checksum_both_casks_installed_0_87_1_build_776
-  external_tap_sync: automatic_job_failed_repaired_with_commit_5ab1084
-  installed_data: pass_10678_original_items_14_fields_and_sqlite_quick_check
+  hosted_ci: pending
+  test_tsan: pending
+  publication: pending

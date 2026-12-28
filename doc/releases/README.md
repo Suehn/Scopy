@@ -2,7 +2,7 @@
 doc_type: portal
 status: active
 owner: maintainers
-last_reviewed: 2026-12-13
+last_reviewed: 2026-12-28
 canonical: true
 ---
 
@@ -20,16 +20,17 @@ This page is the human-facing index for current release state. Automation should
 ## Current Release
 
 <!-- release-current:start -->
-- Version: `v0.87.1`
-- Date: `2026-12-13`
-- Release note: [v0.87.1](./history/v0.87.1.md)
+- Version: `v0.88.0`
+- Date: `2026-12-28`
+- Release note: [v0.88.0](./history/v0.88.0.md)
 - Changelog: [CHANGELOG.md](./CHANGELOG.md)
-- Profile doc: [v0.87.0 profile](../perf/release-profiles/v0.87.0-profile.md)
+- Profile doc: [v0.88.0 profile](../perf/release-profiles/v0.88.0-profile.md)
 <!-- release-current:end -->
 
 ## Recent Releases
 
 <!-- release-recent:start -->
+- `2026-12-28` [v0.88.0](./history/v0.88.0.md) - Keep the memory of the original list while history scrolls with a fraction of its CPU work
 - `2026-12-13` [v0.87.1](./history/v0.87.1.md) - Ship a universal Intel and Apple silicon build of the history, search and capture improvements
 - `2026-12-13` [v0.87.0](./history/v0.87.0.md) - Keep deep scrolling smooth and reduce the wait for copied text, history and search results
 - `2026-10-28` [v0.86.0](./history/v0.86.0.md) - Synchronize history snapshots, preserve recopied items, and share frozen preview and export documents
