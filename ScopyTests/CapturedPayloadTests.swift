@@ -39,7 +39,7 @@ final class CapturedPayloadTests: XCTestCase {
         XCTAssertEqual(content.contentHash, ClipboardMonitor.computeHashStatic(bytes))
 
         let destination = directory.appendingPathComponent("stored-original")
-        try file.copyOrMove(to: destination.path)
+        try file.copy(to: destination.path)
         XCTAssertEqual(try Data(contentsOf: destination), bytes)
         XCTAssertEqual(try Data(contentsOf: ingest.payloadURL), bytes)
         XCTAssertTrue(FileManager.default.fileExists(atPath: ingest.envelopeURL.path))
@@ -191,7 +191,7 @@ final class CapturedPayloadTests: XCTestCase {
             return XCTFail("Large original payload must remain file-backed")
         }
         let destination = directory.appendingPathComponent("must-not-be-published")
-        XCTAssertThrowsError(try source.copyOrMove(to: destination.path))
+        XCTAssertThrowsError(try source.copy(to: destination.path))
         XCTAssertFalse(FileManager.default.fileExists(atPath: destination.path))
         XCTAssertEqual(try Data(contentsOf: outside), original)
         XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: directory.path)
@@ -241,7 +241,7 @@ final class CapturedPayloadTests: XCTestCase {
         guard case .file(let file) = prepared.storage else {
             throw CocoaError(.fileReadUnknown)
         }
-        try file.copyOrMove(to: destination.path)
+        try file.copy(to: destination.path)
         return file.url
     }
 }

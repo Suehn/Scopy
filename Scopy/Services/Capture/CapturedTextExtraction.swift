@@ -65,9 +65,8 @@ enum CapturedTextExtraction {
         return false
     }
 
-    /// Text-representation extraction off the main thread. RTF import, normalization and the Markdown/TeX
-    /// heuristics run here; the WebKit HTML import must run on the main thread and is requested only when
-    /// it can change the stored text.
+    /// Text-representation extraction off the main thread. HTML text is extracted only when it can change
+    /// the stored text.
     static func makeTextRawData(
         rtfData: Data?,
         htmlData: Data?,
@@ -82,12 +81,12 @@ enum CapturedTextExtraction {
             var plainText = rtfPlainText
             if let htmlData {
                 // The HTML text can only win when the RTF text is empty or fragmented, or when TeX may be
-                // involved (`shouldPreferRichPlainText`); otherwise the 0.3-0.7 s/MB HTML import is skipped.
+                // involved (`shouldPreferRichPlainText`); otherwise the extraction is skipped.
                 let htmlTextCanWin = rtfPlainText.isEmpty
                     || Self.isLikelyFragmentedCopyText(rtfPlainText)
                     || Self.mayContainTeXCharacters(htmlData: htmlData, string: string)
                 if htmlTextCanWin {
-                    let extracted = await Self.extractPlainTextFromHTML(htmlData)
+                    let extracted = Self.extractPlainTextFromHTML(htmlData)
                     let htmlPlainText = Self.normalizeText(
                         Self.preferredPlainText(candidate: string, extracted: extracted, type: .html)
                     )
@@ -109,13 +108,13 @@ enum CapturedTextExtraction {
         if let htmlData {
             let candidate = string ?? ""
             // `preferredPlainText` returns the pasteboard string unless it is empty, is authored Markdown,
-            // or the HTML text carries TeX; only those cases need the import.
-            let needsImport = candidate.isEmpty
+            // or the HTML text carries TeX; only those cases need the HTML text.
+            let needsHTMLText = candidate.isEmpty
                 || Self.isClearlyStructuredMarkdown(candidate)
                 || Self.mayContainTeXCharacters(htmlData: htmlData, string: string)
             let plainText: String
-            if needsImport {
-                let extracted = await Self.extractPlainTextFromHTML(htmlData)
+            if needsHTMLText {
+                let extracted = Self.extractPlainTextFromHTML(htmlData)
                 plainText = Self.normalizeText(Self.preferredPlainText(candidate: string, extracted: extracted, type: .html))
             } else {
                 plainText = Self.normalizeText(candidate)
@@ -420,56 +419,81 @@ enum CapturedTextExtraction {
             .replacingOccurrences(of: "\r", with: "\n")
     }
 
-    private static func extractPlainTextFromRTF(_ data: Data) -> String? {
+    static func extractPlainTextFromRTF(_ data: Data) -> String? {
         guard let attributedString = NSAttributedString(rtf: data, documentAttributes: nil) else {
             return nil
         }
         return attributedString.string
     }
 
-    private static func extractPlainTextFromHTML(_ data: Data) async -> String? {
-        if let html = Self.decodeHTMLDataToString(data),
-           html.range(of: "application/x-tex", options: .caseInsensitive) != nil {
+    /// Reads only `data`; resources the document refers to are never loaded.
+    static func extractPlainTextFromHTML(_ data: Data) -> String? {
+        guard let html = Self.decodeHTMLDataToString(data) else { return nil }
+        if html.range(of: "application/x-tex", options: .caseInsensitive) != nil {
             let extracted = Self.extractMarkdownLikeTextFromKaTeXHTML(html)
             if !extracted.isEmpty {
                 return extracted
             }
         }
-
-        return await Self.importHTMLOnMain(data)
+        return HTMLPlainText.text(of: html)
     }
 
-    /// The WebKit-backed attributed-string importer requires the main thread; decoding and
-    /// KaTeX extraction above operate only on the capture's owned bytes.
-    @MainActor private static func importHTMLOnMain(_ data: Data) -> String? {
-        let options: [NSAttributedString.DocumentReadingOptionKey: Any] = [
-            .documentType: NSAttributedString.DocumentType.html
-        ]
-        guard let attributedString = try? NSAttributedString(data: data, options: options, documentAttributes: nil) else {
+    /// Byte order mark, then the declared charset, then UTF-8, which pasteboard HTML normally is
+    /// without saying so. Bytes that fit none of these keep the declared charset, or are guessed without one.
+    private static func decodeHTMLDataToString(_ data: Data) -> String? {
+        let start = Array(data.prefix(3))
+        if start == [0xEF, 0xBB, 0xBF] { return String(decoding: data.dropFirst(3), as: UTF8.self) }
+        if start.starts(with: [0xFF, 0xFE]) || start.starts(with: [0xFE, 0xFF]) {
+            return String(data: data, encoding: .utf16)
+        }
+        // Markup starts with ASCII, so a zero in the first pair is UTF-16 without a mark.
+        if start.count > 1, start[0] == 0 || start[1] == 0 {
+            return String(data: data, encoding: start[0] == 0 ? .utf16BigEndian : .utf16LittleEndian)
+        }
+        let declared = Self.declaredHTMLEncoding(in: data)
+        if let declared, let html = String(data: data, encoding: declared) { return html }
+        if let html = String(data: data, encoding: .utf8) { return html }
+        // A few damaged bytes do not change a declared encoding; they become U+FFFD.
+        let options: [StringEncodingDetectionOptionsKey: Any] = if let declared {
+            [.suggestedEncodingsKey: [declared.rawValue], .useOnlySuggestedEncodingsKey: true, .allowLossyKey: true]
+        } else {
+            [.allowLossyKey: false]
+        }
+        var decoded: NSString?
+        let encoding = NSString.stringEncoding(
+            for: data, encodingOptions: options, convertedString: &decoded, usedLossyConversion: nil
+        )
+        if encoding != 0, let decoded { return decoded as String }
+        return String(data: data, encoding: .isoLatin1)
+    }
+
+    private static func declaredHTMLEncoding(in data: Data) -> String.Encoding? {
+        guard let head = String(data: data.prefix(4_096), encoding: .isoLatin1),
+              let declaration = head.range(
+                of: #"<meta[^>]*charset\s*=\s*["']?\s*[A-Za-z0-9_:.-]+"#, options: [.regularExpression, .caseInsensitive]
+              ),
+              let name = head[declaration].split(whereSeparator: { "=\"' \t\r\n\u{0C}".contains($0) }).last else {
             return nil
         }
-        return attributedString.string
-    }
-
-    private static func decodeHTMLDataToString(_ data: Data) -> String? {
-        // In practice pasteboard HTML is usually UTF-8, but some producers emit UTF-16.
-        let encodings: [String.Encoding] = [
-            .utf8,
-            .utf16,
-            .utf16LittleEndian,
-            .utf16BigEndian,
-            .unicode,
-            .isoLatin1,
-            .windowsCP1252
-        ]
-
-        for encoding in encodings {
-            if let string = String(data: data, encoding: encoding) {
-                return string
-            }
+        // Like browsers, read each label as the superset that real pages use.
+        let encoding: CFStringEncodings
+        switch name.lowercased() {
+        case "utf-16", "utf-16le", "utf-16be":
+            return .utf8 // The declaration itself was readable as ASCII.
+        case "iso-8859-1", "latin1", "us-ascii", "ascii":
+            return .windowsCP1252
+        case "gb2312", "gb_2312-80", "gbk", "x-gbk", "gb18030": encoding = .GB_18030_2000
+        case "big5", "big5-hkscs": encoding = .big5_HKSCS_1999
+        case "shift_jis", "shift-jis", "sjis", "x-sjis": encoding = .dosJapanese
+        case "euc-kr", "ks_c_5601-1987": encoding = .dosKorean
+        default:
+            let encoding = CFStringConvertIANACharSetNameToEncoding(String(name) as CFString)
+            guard encoding != kCFStringEncodingInvalidId else { return nil }
+            return String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(encoding))
         }
-
-        return nil
+        return String.Encoding(
+            rawValue: CFStringConvertEncodingToNSStringEncoding(CFStringEncoding(encoding.rawValue))
+        )
     }
 
     private static func extractMarkdownLikeTextFromKaTeXHTML(_ html: String) -> String {
@@ -481,7 +505,6 @@ enum CapturedTextExtraction {
         var output = ""
         output.reserveCapacity(min(html.utf8.count, 16_384))
 
-        var index = html.startIndex
         var inKaTeX = false
         var kaTeXSpanDepth = 0
         var kaTeXIsDisplay = false
@@ -490,35 +513,24 @@ enum CapturedTextExtraction {
         var annotationIsDisplay = false
         var annotationBuffer = ""
 
-        while index < html.endIndex {
-            guard let tagStart = html[index...].firstIndex(of: "<") else {
-                let tail = String(html[index...])
-                Self.appendHTMLText(tail, to: &output, inKaTeX: inKaTeX, inAnnotation: &inAnnotation, annotationBuffer: &annotationBuffer)
-                break
+        var tokenizer = HTMLTokenizer(html)
+        while let token = tokenizer.next() {
+            let tag: HTMLTokenizer.Tag
+            switch token {
+            case .text(let text):
+                if inAnnotation {
+                    annotationBuffer.append(String(decoding: text, as: UTF8.self))
+                } else if !inKaTeX {
+                    Self.appendCollapsingWhitespace(String(decoding: text, as: UTF8.self), to: &output)
+                }
+                continue
+            case .tag(let next):
+                tag = next
             }
 
-            let textSegment = String(html[index..<tagStart])
-            Self.appendHTMLText(textSegment, to: &output, inKaTeX: inKaTeX, inAnnotation: &inAnnotation, annotationBuffer: &annotationBuffer)
-
-            guard let tagEnd = html[tagStart...].firstIndex(of: ">") else { break }
-            let rawTag = String(html[html.index(after: tagStart)..<tagEnd])
-            index = html.index(after: tagEnd)
-
-            let tag = rawTag.trimmingCharacters(in: .whitespacesAndNewlines)
-            if tag.isEmpty { continue }
-            if tag.hasPrefix("!--") { continue }
-
-            let isClosing = tag.hasPrefix("/")
-            let tagBody = isClosing ? tag.dropFirst() : Substring(tag)
-            let tagName = tagBody
-                .prefix { !$0.isWhitespace && $0 != "/" }
-                .lowercased()
-
-            if tagName.isEmpty { continue }
-
             if inAnnotation {
-                if isClosing, tagName == "annotation" {
-                    let tex = Self.decodeHTMLEntities(annotationBuffer).trimmingCharacters(in: .whitespacesAndNewlines)
+                if tag.isClosing, tag.name == "annotation" {
+                    let tex = annotationBuffer.trimmingCharacters(in: .whitespacesAndNewlines)
                     annotationBuffer = ""
                     inAnnotation = false
 
@@ -539,37 +551,36 @@ enum CapturedTextExtraction {
                 continue
             }
 
-            switch tagName {
+            switch tag.name {
             case "br":
                 Self.appendNewlines(1, to: &output)
             case "p", "div", "section", "article":
-                if isClosing {
+                if tag.isClosing {
                     Self.appendNewlines(2, to: &output)
                 }
             case "h1", "h2", "h3", "h4", "h5", "h6":
-                if isClosing {
+                if tag.isClosing {
                     Self.appendNewlines(2, to: &output)
-                } else if let level = Int(tagName.dropFirst()) {
+                } else if let level = Int(tag.name.dropFirst()) {
                     Self.appendNewlines(output.isEmpty ? 0 : 2, to: &output)
                     output.append(String(repeating: "#", count: level))
                     output.append(" ")
                 }
             case "li":
-                if isClosing {
+                if tag.isClosing {
                     Self.appendNewlines(1, to: &output)
                 } else {
                     Self.appendNewlines(output.isEmpty ? 0 : 1, to: &output)
                     output.append("- ")
                 }
             case "annotation":
-                if !isClosing,
-                   Self.attribute(named: "encoding", in: tag)?.lowercased() == "application/x-tex" {
+                if !tag.isClosing, tag.attribute("encoding")?.lowercased() == "application/x-tex" {
                     inAnnotation = true
                     annotationIsDisplay = kaTeXIsDisplay
                     annotationBuffer = ""
                 }
             case "span":
-                if isClosing {
+                if tag.isClosing {
                     if inKaTeX {
                         kaTeXSpanDepth -= 1
                         if kaTeXSpanDepth <= 0 {
@@ -581,7 +592,7 @@ enum CapturedTextExtraction {
                 } else {
                     if inKaTeX {
                         kaTeXSpanDepth += 1
-                    } else if let classAttr = Self.attribute(named: "class", in: tag),
+                    } else if let classAttr = tag.attribute("class"),
                               classAttr.localizedCaseInsensitiveContains("katex") {
                         inKaTeX = true
                         kaTeXSpanDepth = 1
@@ -596,24 +607,8 @@ enum CapturedTextExtraction {
         return output.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    private static func appendHTMLText(
-        _ text: String,
-        to output: inout String,
-        inKaTeX: Bool,
-        inAnnotation: inout Bool,
-        annotationBuffer: inout String
-    ) {
-        guard !text.isEmpty else { return }
-        if inAnnotation {
-            annotationBuffer.append(text)
-            return
-        }
-        if inKaTeX {
-            return
-        }
-
-        let decoded = Self.decodeHTMLEntities(text)
-        for ch in decoded {
+    private static func appendCollapsingWhitespace(_ text: String, to output: inout String) {
+        for ch in text {
             if ch.isWhitespace || ch.isNewline {
                 if output.isEmpty { continue }
                 if output.last == " " || output.last == "\n" { continue }
@@ -626,114 +621,10 @@ enum CapturedTextExtraction {
 
     private static func appendNewlines(_ count: Int, to output: inout String) {
         guard count > 0 else { return }
-        var trimmed = output
-        while trimmed.last == " " {
-            trimmed.removeLast()
+        while output.last == " " {
+            output.removeLast()
         }
-        output = trimmed
-        if output.isEmpty {
-            output.append(String(repeating: "\n", count: count))
-            return
-        }
-
         let existingNewlines = output.reversed().prefix { $0 == "\n" }.count
-        let needed = max(0, count - existingNewlines)
-        if needed > 0 {
-            output.append(String(repeating: "\n", count: needed))
-        }
-    }
-
-    private static func attribute(named name: String, in tag: String) -> String? {
-        // Extremely small attribute parser: looks for name="..." or name='...'.
-        // Tag is the raw content inside "<" and ">".
-        let needle = "\(name.lowercased())="
-        guard let range = tag.range(of: needle, options: [.caseInsensitive]) else { return nil }
-
-        var i = range.upperBound
-        while i < tag.endIndex, tag[i].isWhitespace {
-            i = tag.index(after: i)
-        }
-        guard i < tag.endIndex else { return nil }
-
-        let quote = tag[i]
-        if quote == "\"" || quote == "'" {
-            let start = tag.index(after: i)
-            guard let end = tag[start...].firstIndex(of: quote) else { return nil }
-            return String(tag[start..<end])
-        }
-
-        // Unquoted value: read until whitespace.
-        let start = i
-        var end = start
-        while end < tag.endIndex, !tag[end].isWhitespace {
-            end = tag.index(after: end)
-        }
-        return String(tag[start..<end])
-    }
-
-    private static func decodeHTMLEntities(_ text: String) -> String {
-        guard text.contains("&") else { return text }
-
-        var output = ""
-        output.reserveCapacity(text.count)
-
-        var index = text.startIndex
-        while index < text.endIndex {
-            let ch = text[index]
-            if ch != "&" {
-                output.append(ch)
-                index = text.index(after: index)
-                continue
-            }
-
-            guard let semi = text[index...].firstIndex(of: ";") else {
-                output.append(ch)
-                index = text.index(after: index)
-                continue
-            }
-
-            let entity = String(text[text.index(after: index)..<semi])
-            if let decoded = Self.decodeHTMLEntity(entity) {
-                output.append(decoded)
-                index = text.index(after: semi)
-                continue
-            }
-
-            output.append("&")
-            index = text.index(after: index)
-        }
-
-        return output
-    }
-
-    private static func decodeHTMLEntity(_ entity: String) -> String? {
-        switch entity.lowercased() {
-        case "amp": return "&"
-        case "lt": return "<"
-        case "gt": return ">"
-        case "quot": return "\""
-        case "#39", "apos": return "'"
-        case "nbsp": return " "
-        default:
-            break
-        }
-
-        if entity.hasPrefix("#x") || entity.hasPrefix("#X") {
-            let hex = entity.dropFirst(2)
-            if let value = UInt32(hex, radix: 16), let scalar = UnicodeScalar(value) {
-                return String(Character(scalar))
-            }
-            return nil
-        }
-
-        if entity.hasPrefix("#") {
-            let dec = entity.dropFirst()
-            if let value = UInt32(dec, radix: 10), let scalar = UnicodeScalar(value) {
-                return String(Character(scalar))
-            }
-            return nil
-        }
-
-        return nil
+        output.append(String(repeating: "\n", count: max(0, count - existingNewlines)))
     }
 }

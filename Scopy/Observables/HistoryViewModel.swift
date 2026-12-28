@@ -76,7 +76,8 @@ final class HistoryViewModel {
     /// Why the last search, history load or page fetch failed. The rows on screen are kept; the
     /// footer shows this with a retry until the next search or load starts.
     private(set) var fetchFailureMessage: String?
-    private(set) var captureReadBlocked = false
+    /// Why captured content is waiting to be saved; the footer shows it until the backend clears it.
+    private(set) var captureBlock: CaptureBlock?
 
     static let initialPageSize = 50
     static let loadMorePageSize = 300
@@ -342,7 +343,7 @@ final class HistoryViewModel {
     func stop() {
         requests.cancel()
         rowLiveState.replaceEvidence([:])
-        captureReadBlocked = false
+        captureBlock = nil
         cancelTask(&storageDetailsTask)
         cancelTask(&recentAppsRefreshTask)
         cancelTask(&storageStatsRefreshTask)
@@ -392,8 +393,8 @@ final class HistoryViewModel {
             } else {
                 applyThumbnail(thumbnail)
             }
-        case .captureReadBlocked(let blocked):
-            captureReadBlocked = blocked
+        case .captureBlocked(let block):
+            captureBlock = block
         case .settingsChanged:
             break
         }

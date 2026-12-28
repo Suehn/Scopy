@@ -999,7 +999,7 @@ final class StorageServiceTests: XCTestCase {
         XCTAssertNil(FilePreviewSupport.checkedTotalFileSizeBytes([Int.max, 1]))
     }
 
-    func testWorkFilePublicationCopiesWhenRenameIsDeniedAndPreservesExistingDestination() throws {
+    func testPreparedFilePublicationRetainsItsSourceAndPreservesExistingDestination() throws {
         let directory = try makeTemporaryDirectory(prefix: "scopy-work-file-placement")
         let sourceDirectory = directory.appendingPathComponent("read-only", isDirectory: true)
         try FileManager.default.createDirectory(at: sourceDirectory, withIntermediateDirectories: true)
@@ -1014,7 +1014,7 @@ final class StorageServiceTests: XCTestCase {
         try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: sourceDirectory.path)
         XCTAssertFalse(FileManager.default.isWritableFile(atPath: sourceDirectory.path))
 
-        try StorageService.moveOrCopyFile(from: source, to: destination.path)
+        try StorageService.copyFileRetainingSource(from: source, to: destination.path)
         XCTAssertEqual(try Data(contentsOf: destination), bytes)
         XCTAssertEqual(try Data(contentsOf: source), bytes, "Only the payload owner reclaims the copy source")
         XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: directory.path)
@@ -1022,7 +1022,7 @@ final class StorageServiceTests: XCTestCase {
 
         let replacement = directory.appendingPathComponent("replacement.dat")
         try Data([0x01]).write(to: replacement)
-        XCTAssertThrowsError(try StorageService.moveOrCopyFile(from: replacement, to: destination.path))
+        XCTAssertThrowsError(try StorageService.copyFileRetainingSource(from: replacement, to: destination.path))
         XCTAssertEqual(try Data(contentsOf: destination), bytes)
         XCTAssertEqual(try Data(contentsOf: replacement), Data([0x01]))
     }

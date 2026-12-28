@@ -111,6 +111,29 @@ final class StorageCommitProtocolTests: XCTestCase {
         XCTAssertEqual(storage.commitJournal.currentMutationSeq, committedSequence)
     }
 
+    func testStoredCaptureIsRecognizedByContentAndCaptureTime() async throws {
+        let storage = try await makeStorage(prefix: "scopy-stored-capture")
+        let text = "capture whose commit reported a failure"
+        let hash = ClipboardMonitor.computeHashStatic(Data(text.utf8))
+        let first = Date(timeIntervalSince1970: 1_700_000_000.123_456)
+        func content(at capturedAt: Date) -> ClipboardMonitor.ClipboardContent {
+            ClipboardMonitor.ClipboardContent(
+                type: .text, plainText: text, payload: .none, appBundleID: nil,
+                contentHash: hash, sizeBytes: text.utf8.count, capturedAt: capturedAt
+            )
+        }
+        var isStored = try await storage.hasStored(contentHash: hash, capturedAt: first)
+        XCTAssertFalse(isStored)
+        _ = try await storage.upsertItemWithOutcome(content(at: first))
+        isStored = try await storage.hasStored(contentHash: hash, capturedAt: first)
+        XCTAssertTrue(isStored, "A committed capture must not be repeated and counted twice")
+
+        let second = first.addingTimeInterval(1)
+        isStored = try await storage.hasStored(contentHash: hash, capturedAt: second)
+        XCTAssertFalse(isStored, "Copying the same content again is another use")
+        await storage.close()
+    }
+
     func testReceiptPreventsDeletedItemResurrection() async throws {
         let storage = try await makeStorage(prefix: "scopy-ingest-receipt-delete")
         let ingestID = UUID()
@@ -577,7 +600,7 @@ final class StorageCommitProtocolTests: XCTestCase {
         }
 
         XCTAssertEqual(
-            IngestSpool.discoverPendingEnvelopeURLs(in: spool).map(\.lastPathComponent),
+            try IngestSpool.discoverPendingEnvelopeURLs(in: spool).map(\.lastPathComponent),
             [early, legacy, late].map(\.lastPathComponent)
         )
 
@@ -607,7 +630,7 @@ final class StorageCommitProtocolTests: XCTestCase {
         XCTAssertEqual(acknowledgement.ingestID, id)
         XCTAssertFalse(FileManager.default.fileExists(atPath: pending.path))
         XCTAssertTrue(FileManager.default.fileExists(atPath: marker.path))
-        XCTAssertTrue(IngestSpool.discoverPendingEnvelopeURLs(in: spool).isEmpty)
+        XCTAssertTrue(try IngestSpool.discoverPendingEnvelopeURLs(in: spool).isEmpty)
     }
 
     func testStalePayloadOfAQuarantinedEnvelopeRemains() throws {

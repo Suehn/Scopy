@@ -116,7 +116,7 @@ final class ClipboardBackendLifecycleTests: XCTestCase {
         await capture.value
         await shutdown.value
 
-        let pending = IngestSpool.discoverPendingEnvelopeURLs(in: spool)
+        let pending = try IngestSpool.discoverPendingEnvelopeURLs(in: spool)
         XCTAssertEqual(pending.count, 1)
         let envelope = try IngestSpool.loadValidatedEnvelope(
             from: XCTUnwrap(pending.first), ingestDirectory: spool, suffix: IngestSpool.pendingEnvelopeSuffix
@@ -135,7 +135,7 @@ final class ClipboardBackendLifecycleTests: XCTestCase {
         try await backend.start()
         await waitForConditionAsync(timeout: 3, pollInterval: 0.01) {
             let items = try? await backend.fetchRecent(limit: 10, offset: 0)
-            return items?.count == 1 && IngestSpool.discoverPendingEnvelopeURLs(in: spool).isEmpty
+            return items?.count == 1 && (try? IngestSpool.discoverPendingEnvelopeURLs(in: spool).isEmpty) == true
         }
         await backend.stop()
 
@@ -371,22 +371,185 @@ final class ClipboardBackendLifecycleTests: XCTestCase {
         XCTAssertEqual(emptySearch.mutationSeq, emptyPage.mutationSeq)
     }
 
-    func testInMemoryCaptureSurvivesABrieflyLockedDatabase() async throws {
-        let fixture = try await makeHistoryFixture(monitorPollingInterval: 0.01)
+    /// Copies `texts` one by one through the private pasteboard, waiting until each was read.
+    private func copy(_ texts: [String], to pasteboard: NSPasteboard) async {
+        for text in texts {
+            let baseline = await ClipboardIngestMetrics.shared.getSummary().changeJumpCount
+            pasteboard.clearContents()
+            pasteboard.clearContents()
+            XCTAssertTrue(pasteboard.setString(text, forType: .string))
+            await waitForConditionAsync(timeout: 3, pollInterval: 0.01) {
+                await ClipboardIngestMetrics.shared.getSummary().changeJumpCount > baseline
+            }
+        }
+    }
+
+    private func lockDatabase(in directory: URL) throws -> OpaquePointer {
         var locker: OpaquePointer?
-        XCTAssertEqual(sqlite3_open(fixture.directory.appendingPathComponent("clipboard.db").path, &locker), SQLITE_OK)
-        defer { sqlite3_close(locker) }
-        XCTAssertEqual(sqlite3_exec(locker, "BEGIN EXCLUSIVE", nil, nil, nil), SQLITE_OK)
+        XCTAssertEqual(sqlite3_open(directory.appendingPathComponent("clipboard.db").path, &locker), SQLITE_OK)
+        XCTAssertEqual(sqlite3_exec(locker, "BEGIN IMMEDIATE", nil, nil, nil), SQLITE_OK)
+        return try XCTUnwrap(locker)
+    }
+
+    func testCapturesAreStoredAfterTheContentDirectoryWasRemoved() async throws {
+        let fixture = try await makeHistoryFixture(monitorPollingInterval: 0.01)
+        try FileManager.default.removeItem(at: fixture.directory.appendingPathComponent("content"))
+        // Rich data this large is stored in its own file.
+        let html = "<p>large rich copy</p><!--" + String(repeating: "x", count: 200_000) + "-->"
         fixture.pasteboard.clearContents()
-        XCTAssertTrue(fixture.pasteboard.setString("captured while locked", forType: .string))
-        // Outlast the first attempt's 500 ms busy timeout, then release the write lock.
-        try await Task.sleep(for: .milliseconds(1_000))
+        XCTAssertTrue(fixture.pasteboard.setData(Data(html.utf8), forType: .html))
+        var stored: [ClipboardItemDTO] = []
+        await waitForConditionAsync(timeout: 3, pollInterval: 0.02) {
+            stored = (try? await fixture.backend.fetchRecent(limit: 10, offset: 0)) ?? []
+            return stored.count == 2
+        }
+        XCTAssertEqual(stored.first?.plainText, "large rich copy")
+        XCTAssertNotNil(stored.first?.storageRef)
+    }
+
+    func testCapturesSurviveADatabaseThatStaysLockedAndAreStoredOnceInOrder() async throws {
+        let fixture = try await makeHistoryFixture(monitorPollingInterval: 0.01)
+        var blocks: [CaptureBlock?] = []
+        let observer = Task {
+            for await event in fixture.backend.eventStream {
+                if case .captureBlocked(let block) = event { blocks.append(block) }
+            }
+        }
+        defer { observer.cancel() }
+        let locker = try lockDatabase(in: fixture.directory)
+        defer { sqlite3_close(locker) }
+        let lockedAt = ContinuousClock.now
+        // One capture that exists only in memory and one with an envelope on disk.
+        let copies = ["small copy while locked", String(repeating: "large copy while locked ", count: 4_000) + "end"]
+        await copy(copies, to: fixture.pasteboard)
+        await waitForConditionAsync(timeout: 3, pollInterval: 0.01) {
+            blocks == [CaptureBlock(reason: .unwritableStorage, isPaused: false)]
+        }
+        // Outlast the few quick attempts after which a capture used to be dropped.
+        try await Task.sleep(until: lockedAt + .milliseconds(2_600))
         XCTAssertEqual(sqlite3_exec(locker, "COMMIT", nil, nil, nil), SQLITE_OK)
 
-        await waitForConditionAsync(timeout: 3, pollInterval: 0.02) {
-            let items = try? await fixture.backend.fetchRecent(limit: 10, offset: 0)
-            return items?.contains { $0.plainText == "captured while locked" } == true
+        var stored: [ClipboardItemDTO] = []
+        await waitForConditionAsync(timeout: 6, pollInterval: 0.02) {
+            stored = (try? await fixture.backend.fetchRecent(limit: 10, offset: 0)) ?? []
+            return stored.count == 3 && blocks.count == 2
         }
+        XCTAssertEqual(stored.prefix(2).map(\.plainText), copies.reversed())
+        XCTAssertEqual(stored.prefix(2).map(\.useCount), [1, 1])
+        XCTAssertEqual(blocks.last, .some(nil), "The warning must disappear once everything is saved")
+    }
+
+    func testStopKeepsCapturesThatALockedDatabaseRefusedForTheNextStart() async throws {
+        let fixture = try await makeHistoryFixture(monitorPollingInterval: 0.01)
+        let locker = try lockDatabase(in: fixture.directory)
+        defer { sqlite3_close(locker) }
+        let copies = ["first copy while locked", "second copy while locked"]
+        await copy(copies, to: fixture.pasteboard)
+
+        let stoppedIn = await ContinuousClock().measure { await fixture.backend.stop() }
+        XCTAssertLessThan(stoppedIn, .seconds(4), "Quit gives the backend five seconds")
+        XCTAssertEqual(sqlite3_exec(locker, "COMMIT", nil, nil, nil), SQLITE_OK)
+
+        try await fixture.backend.start()
+        var stored: [ClipboardItemDTO] = []
+        await waitForConditionAsync(timeout: 3, pollInterval: 0.02) {
+            stored = (try? await fixture.backend.fetchRecent(limit: 10, offset: 0)) ?? []
+            return stored.count == 3
+        }
+        XCTAssertEqual(stored.prefix(2).map(\.plainText), copies.reversed())
+        XCTAssertEqual(stored.prefix(2).map(\.useCount), [1, 1])
+    }
+
+    func testStopStoresSmallCapturesQueuedBehindAnUnreadableEnvelope() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("scopy-ingest-queue-stop-\(UUID().uuidString)", isDirectory: true)
+        let spool = directory.appendingPathComponent("ingest", isDirectory: true)
+        let envelopeURL = try IngestSpool.persistPendingEnvelope(
+            for: ClipboardMonitor.RawClipboardData(
+                type: .text, plainText: "unreadable for now", rawData: nil, appBundleID: nil, sizeBytes: 18
+            ),
+            in: spool
+        )
+        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: envelopeURL.path)
+        let settingsStore = SettingsStore(suiteName: directory.appendingPathComponent("settings").path)
+        await settingsStore.save(.default)
+        let pasteboard = NSPasteboard.withUniqueName()
+        let backend = ClipboardBackend(
+            databasePath: directory.appendingPathComponent("clipboard.db").path,
+            settingsStore: settingsStore, monitorPasteboardName: pasteboard.name.rawValue,
+            monitorPollingInterval: 0.01
+        )
+        addTeardownBlock {
+            await backend.stop()
+            try? FileManager.default.removeItem(at: directory)
+        }
+        try await backend.start()
+        let copies = ["queued first", "queued second"]
+        await copy(copies, to: pasteboard)
+        let queuedItems = try await backend.fetchRecent(limit: 10, offset: 0)
+        XCTAssertTrue(queuedItems.isEmpty, "Both copies wait behind the unreadable envelope")
+        await backend.stop()
+
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: envelopeURL.path)
+        let verifier = StorageService(databasePath: directory.appendingPathComponent("clipboard.db").path)
+        try await verifier.open()
+        let stored = try await verifier.fetchRecent(limit: 10, offset: 0)
+        await verifier.close()
+        XCTAssertEqual(stored.map(\.plainText), copies.reversed())
+        XCTAssertTrue(FileManager.default.fileExists(atPath: envelopeURL.path), "The envelope replays on the next start")
+    }
+
+    func testCompressedReplayKeepsItsCaptureTime() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("scopy-ingest-compressed-replay-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let binary = directory.appendingPathComponent("pngquant-test-double")
+        let script = """
+        #!/bin/sh
+        while [ "$#" -gt 0 ]; do
+            case "$1" in
+                --output) shift; output="$1" ;;
+                --) shift; input="$1" ;;
+            esac
+            shift
+        done
+        /usr/bin/head -c 64 "$input" > "$output"
+        """
+        try script.write(to: binary, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: binary.path)
+        let settingsStore = SettingsStore(suiteName: directory.appendingPathComponent("settings").path)
+        var settings = SettingsDTO.default
+        settings.pngquantBinaryPath = binary.path
+        settings.pngquantCopyImageEnabled = true
+        settings.showImageThumbnails = false
+        await settingsStore.save(settings)
+        let png = try Data(contentsOf: URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .deletingLastPathComponent().appendingPathComponent("Scopy/Assets.xcassets/AppIcon.appiconset/icon_16x16.png"))
+        let capturedAt = Date().addingTimeInterval(-3_600)
+        try IngestSpool.persistPendingEnvelope(
+            for: ClipboardMonitor.RawClipboardData(
+                type: .image, plainText: "", rawData: png, appBundleID: nil, sizeBytes: png.count, capturedAt: capturedAt
+            ),
+            in: directory.appendingPathComponent("ingest", isDirectory: true)
+        )
+        let backend = ClipboardBackend(
+            databasePath: directory.appendingPathComponent("clipboard.db").path, settingsStore: settingsStore,
+            monitorPasteboardName: NSPasteboard.withUniqueName().name.rawValue, monitorPollingInterval: 60
+        )
+        addTeardownBlock {
+            await backend.stop()
+            try? FileManager.default.removeItem(at: directory)
+        }
+        try await backend.start()
+        var stored: [ClipboardItemDTO] = []
+        await waitForConditionAsync(timeout: 5, pollInterval: 0.02) {
+            stored = (try? await backend.fetchRecent(limit: 10, offset: 0)) ?? []
+            return stored.count == 1
+        }
+        let item = try XCTUnwrap(stored.first)
+        XCTAssertEqual(item.sizeBytes, 64, "The fixture must take the compression path")
+        XCTAssertEqual(item.createdAt.timeIntervalSince(capturedAt), 0, accuracy: 0.001)
+        XCTAssertEqual(item.lastUsedAt.timeIntervalSince(capturedAt), 0, accuracy: 0.001)
     }
 
     func testStopCancelsInlineCompressionAndStillStoresQueuedInMemoryCaptures() async throws {

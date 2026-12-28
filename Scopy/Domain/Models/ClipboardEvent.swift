@@ -13,5 +13,6 @@ public enum ClipboardEvent: Sendable {
         thumbnailPath: String
     )
     case settingsChanged
-    case captureReadBlocked(Bool)
+    /// Captured content is waiting to be saved; nil once it no longer is.
+    case captureBlocked(CaptureBlock?)
 }

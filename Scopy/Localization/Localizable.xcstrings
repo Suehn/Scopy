@@ -698,6 +698,16 @@
         }
       }
     },
+    "Clipboard capture is paused: too many items are waiting": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "剪贴板采集已暂停：等待保存的内容过多"
+          }
+        }
+      }
+    },
     "Clipboard capture is waiting for an unreadable item": {
       "localizations": {
         "zh-Hans": {
@@ -1529,6 +1539,26 @@
         }
       }
     },
+    "New copies are not recorded until the waiting items are saved. Check that the disk has free space.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "等待中的内容保存之前，不会记录新的复制。请检查磁盘剩余空间。"
+          }
+        }
+      }
+    },
+    "New copies are waiting to be saved": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "新复制的内容正等待保存"
+          }
+        }
+      }
+    },
     "New copies will appear here": {
       "localizations": {
         "zh-Hans": {
@@ -2057,6 +2087,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "已保存"
+          }
+        }
+      }
+    },
+    "Scopy cannot write to disk and will retry automatically. Copies that are still waiting may be lost if you quit.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Scopy 暂时无法写入磁盘，会自动重试。此时退出，仍在等待的内容可能丢失。"
           }
         }
       }

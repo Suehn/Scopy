@@ -10,9 +10,13 @@ enum ScopyThresholds {
     /// Rationale: avoid large `Data` payloads accumulating in memory when consumers are slower.
     static let ingestSpoolBytes = externalStorageBytes
 
-    /// ClipboardMonitor: capacity of the serial ingest FIFO; polling waits once it is full.
+    /// ClipboardMonitor: captures waiting in the serial ingest FIFO before polling stops reading more.
     /// Also the backlog size at which pending envelopes are reported as a soft-limit hit.
     static let ingestMaxPendingItems = 32
+
+    /// ClipboardMonitor: bytes kept in memory because the spool cannot be written, before polling
+    /// stops reading more. A single larger capture is still kept.
+    static let ingestMaxUnpersistedBytes = 64 * 1024 * 1024
 
     /// StorageService: content >= threshold will be stored in external file (not inline DB blob).
     static let externalStorageBytes = 100 * 1024

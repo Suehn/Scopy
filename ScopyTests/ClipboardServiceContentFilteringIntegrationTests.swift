@@ -115,7 +115,7 @@ final class ClipboardServiceContentFilteringIntegrationTests: XCTestCase {
             var readStates: [Bool] = []
             let observer = Task {
                 for await event in runningService.eventStream {
-                    if case .captureReadBlocked(let blocked) = event { readStates.append(blocked) }
+                    if case .captureBlocked(let block) = event { readStates.append(block?.reason == .unreadableItem) }
                 }
             }
             defer { observer.cancel() }

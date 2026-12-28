@@ -474,6 +474,10 @@ actor StorageService {
             // Decide storage location based on size. An external path is reserved
             // before publishing bytes and remains reserved through the DB insert, so orphan
             // cleanup cannot validate it as unreferenced and remove it in between.
+            if content.sizeBytes >= Self.externalStorageThreshold {
+                // The directory may have been removed since the start; without it no retry could succeed.
+                try FileManager.default.createDirectory(atPath: externalStoragePath, withIntermediateDirectories: true)
+            }
             switch content.payload.storage {
             case .none:
                 inlineData = nil
@@ -523,7 +527,7 @@ actor StorageService {
                     }
                     externalReservation = reservation
                     try await Task.detached(priority: .utility) {
-                        try file.copyOrMove(to: path)
+                        try file.copy(to: path)
                     }.value
                 } else {
                     let data = try await Task.detached(priority: .utility) {
@@ -641,6 +645,14 @@ actor StorageService {
             }
             throw error
         }
+    }
+
+    /// Whether an earlier attempt to store this capture took effect although it reported a failure.
+    /// A capture without an ingest receipt is retried only after this returns false.
+    nonisolated func hasStored(contentHash: String, capturedAt: Date) async throws -> Bool {
+        guard let item = try await repository.fetchItemByHash(contentHash) else { return false }
+        // The stored time went through a Unix-time conversion, which can round by a microsecond.
+        return item.lastUsedAt.timeIntervalSince(capturedAt) > -0.001
     }
 
     nonisolated func removeIngestReceipt(_ ingestID: UUID) async throws {
@@ -1925,21 +1937,6 @@ actor StorageService {
                     NSDebugDescriptionErrorKey: "Failed to atomically publish staged payload"
                 ]
             )
-        }
-    }
-
-    /// Work files are moved atomically when possible. A copy leaves source reclamation with
-    /// its payload owner and never materializes the whole file in memory.
-    nonisolated static func moveOrCopyFile(from sourceURL: URL, to destinationPath: String) throws {
-        let destinationURL = URL(fileURLWithPath: destinationPath)
-        guard !FileManager.default.fileExists(atPath: destinationPath) else {
-            throw StorageError.fileOperationFailed("Managed ingest destination already exists")
-        }
-
-        do {
-            try replaceFileAtomically(from: sourceURL, to: destinationURL)
-        } catch {
-            try copyFileRetainingSource(from: sourceURL, to: destinationPath)
         }
     }
 

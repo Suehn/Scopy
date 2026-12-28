@@ -86,7 +86,10 @@ struct PasteboardWriter {
         pasteboard.clearContents()
 
         let item = NSPasteboardItem()
-        item.setString(text, forType: .string)
+        // A copy without any text, such as an image-only web selection, offers only its rich data.
+        if !text.isEmpty {
+            item.setString(text, forType: .string)
+        }
         item.setData(data, forType: type)
         guard pasteboard.writeObjects([item]) else {
             throw ClipboardMonitor.PasteboardWriteFailure.rejectedByPasteboard

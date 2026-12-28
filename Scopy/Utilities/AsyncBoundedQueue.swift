@@ -31,18 +31,20 @@ public actor AsyncBoundedQueue<Element: Sendable> {
         self.buffer = Array(repeating: nil, count: safeCapacity)
     }
 
-    public func enqueue(_ element: Element) async {
-        guard !isFinished else { return }
-        guard !Task.isCancelled else { return }
+    /// Returns false when the queue is finished or the caller is cancelled; the element was not taken.
+    @discardableResult
+    public func enqueue(_ element: Element) async -> Bool {
+        guard !isFinished else { return false }
+        guard !Task.isCancelled else { return false }
 
         if !waitingReceivers.isEmpty {
             let receiver = waitingReceivers.removeFirst()
             receiver.continuation.resume(returning: element)
-            return
+            return true
         }
 
         while bufferedCount >= capacity && !isFinished {
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled else { return false }
             let waiterID = UUID()
             await withTaskCancellationHandler {
                 await withCheckedContinuation { cont in
@@ -54,18 +56,19 @@ public actor AsyncBoundedQueue<Element: Sendable> {
                 }
             }
         }
-        guard !isFinished else { return }
-        guard !Task.isCancelled else { return }
+        guard !isFinished else { return false }
+        guard !Task.isCancelled else { return false }
 
         if !waitingReceivers.isEmpty {
             let receiver = waitingReceivers.removeFirst()
             receiver.continuation.resume(returning: element)
-            return
+            return true
         }
 
         buffer[tailIndex] = element
         tailIndex = (tailIndex + 1) % capacity
         bufferedCount += 1
+        return true
     }
 
     public func dequeue() async -> Element? {

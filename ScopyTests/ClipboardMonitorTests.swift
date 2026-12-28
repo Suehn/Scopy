@@ -164,7 +164,7 @@ final class ClipboardMonitorTests: XCTestCase {
         let content = await captureClipboard(expectContent: false)
 
         XCTAssertNil(content, "A new session starts from the current changeCount")
-        XCTAssertTrue(IngestSpool.discoverPendingEnvelopeURLs(in: ingestSpoolDirectory).isEmpty)
+        XCTAssertTrue(try IngestSpool.discoverPendingEnvelopeURLs(in: ingestSpoolDirectory).isEmpty)
     }
 
     func testCaptureDiscardsRepresentationsChangedByLazyProvider() async {
@@ -1465,7 +1465,7 @@ final class ClipboardMonitorTests: XCTestCase {
         }, message: "A payload that no longer exists must not block later captures")
         XCTAssertEqual(log.items.map(\.plainText), ["after missing payload"])
         XCTAssertTrue(FileManager.default.fileExists(atPath: envelopeURL.path + ".quarantine"))
-        XCTAssertFalse(monitor.isCaptureReadBlocked)
+        XCTAssertNil(monitor.captureStatus.blockReason)
     }
 
     func testMalformedEnvelopeIsQuarantinedWithoutDeletingItsPayload() async throws {
@@ -1492,7 +1492,7 @@ final class ClipboardMonitorTests: XCTestCase {
             .filter { $0.hasSuffix(".quarantine") }
         XCTAssertEqual(quarantined.count, 2)
         XCTAssertEqual(try Data(contentsOf: payloadURL), bytes)
-        XCTAssertFalse(monitor.isCaptureReadBlocked)
+        XCTAssertNil(monitor.captureStatus.blockReason)
     }
 
     private func persistHTMLEnvelope(_ plainText: String, bytes: Data? = nil) throws -> (envelope: URL, payload: URL) {
@@ -1552,6 +1552,216 @@ final class ClipboardMonitorTests: XCTestCase {
             log.items.count == 2
         }, message: "Both captures should be delivered")
         XCTAssertEqual(log.items.map(\.sizeBytes), [large.utf8.count, "small".utf8.count])
+    }
+
+    // MARK: - Offline HTML Text
+
+    private func capturePlainText(html: Data, string: String? = nil) async -> String? {
+        let item = NSPasteboardItem()
+        item.setData(html, forType: .html)
+        if let string { item.setString(string, forType: .string) }
+        pasteboard.clearContents()
+        pasteboard.writeObjects([item])
+        let content = await captureClipboard()
+        XCTAssertEqual(content?.type, .html)
+        XCTAssertEqual(content?.rawData, html, "The stored HTML bytes must not change")
+        return content?.plainText
+    }
+
+    func testHTMLCaptureNeverLoadsReferencedResources() async throws {
+        let listener = try LoopbackListener()
+        let origin = "http://127.0.0.1:\(listener.port)"
+        let html = """
+        <html><head><link rel="stylesheet" href="\(origin)/a.css"><style>@import url("\(origin)/b.css");</style></head>
+        <body><p>Price&#32;$10 vs $20</p><img src="\(origin)/c.png"><iframe src="\(origin)/d"></iframe></body></html>
+        """
+        monitor.setPollingInterval(5.0)
+        monitor.startMonitoring()
+
+        let text = await capturePlainText(html: Data(html.utf8))
+
+        XCTAssertEqual(text, "Price $10 vs $20")
+        XCTAssertFalse(listener.acceptConnection(), "Copying a web page must not contact any address in it")
+    }
+
+    func testHTMLCaptureDecodesDeclaredAndUndeclaredEncodings() async throws {
+        monitor.setPollingInterval(5.0)
+        monitor.startMonitoring()
+        let body = "<p>公司收入增长，利润率提升</p>"
+        let gb18030 = String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(
+            CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue)
+        ))
+        let documents: [(String, Data?)] = [
+            ("UTF-8 without a declaration", Data(body.utf8)),
+            ("GB2312", "<meta charset=gb2312>\(body)".data(using: gb18030)),
+            ("GBK by http-equiv", "<meta http-equiv=\"Content-Type\" content=\"text/html; charset=gbk\">\(body)".data(using: gb18030)),
+            ("UTF-16 with a mark", body.data(using: .utf16)),
+            ("UTF-16 without a mark", body.data(using: .utf16LittleEndian))
+        ]
+        for (name, data) in documents {
+            let text = await capturePlainText(html: try XCTUnwrap(data))
+            XCTAssertEqual(text, "公司收入增长，利润率提升", name)
+        }
+
+        // A character cut in half must not turn the rest into another encoding.
+        let damaged: [(String, Data?)] = [
+            ("UTF-8", Data("<meta charset=utf-8>\(body)".utf8) + [0xE4, 0xB8]),
+            ("GBK", "<meta charset=gbk>\(body)".data(using: gb18030).map { $0 + [0xD6] })
+        ]
+        for (name, data) in damaged {
+            let text = await capturePlainText(html: try XCTUnwrap(data))
+            XCTAssertEqual(text?.hasPrefix("公司收入增长，利润率提升"), true, "\(name): \(text ?? "nil")")
+        }
+        let mislabelled = await capturePlainText(html: Data("<meta charset=gbk><p>公</p>".utf8))
+        XCTAssertEqual(mislabelled, "公", "Intact UTF-8 wins over a declaration its bytes do not fit")
+
+        let markdown = "# 估值结果\n\n- 公司收入增长\n- 利润率提升"
+        let related = "<h1>估值结果</h1><ul><li>公司收入增长</li><li>利润率提升</li></ul>"
+        let text = await capturePlainText(html: Data(related.utf8), string: markdown)
+        XCTAssertEqual(text, markdown, "Undeclared Chinese HTML must not replace its intact Markdown source")
+    }
+
+    /// The expected texts are what AppKit's HTML importer returned for the same fragments. History
+    /// was deduplicated by them, so copying the same content again must produce the same text.
+    func testHTMLCaptureKeepsTheTextThatExistingHistoryWasHashedWith() async {
+        monitor.setPollingInterval(5.0)
+        monitor.startMonitoring()
+        let expectations: [(html: String, text: String)] = [
+            ("<h1>T</h1>text<p>a <b> b</b>\n c</p><p></p><p>d<br>e<br></p><div>f</div>g", "T\ntext\na b c\n\nd\ne\nf\ng"),
+            ("<table><tr><th>a</th><th>b</th></tr>\n<tr><td>1</td><td></td><td><p>x</p><p>y</p></td></tr></table>tail",
+             "a\nb\n1\n\nx\ny\ntail"),
+            ("<p>x</p><ul>\n<li>one</li>\n<li>two<ul><li>in</li></ul></li></ul><ol start=3><li>a</li><li><p>b</p><p>c</p></li></ol>",
+             "x\n\t•\tone\n\t•\ttwo\n\t◦\tin\n\t3\ta\n\t4\tb\nc"),
+            ("<p>q</p><pre>\nx\ty\n\n  z\n</pre><p style='white-space: pre-wrap'>a  b</p>", "q\nx\ty\n\n  z\na  b"),
+            ("&lt;p&gt; &amp; &#39;e&#x27; &copy;&nbsp;&hellip;&dollar;5 &bsol; &#128; a < b", "<p> & 'e' © …$5 \\ € a < b"),
+            ("<title>t</title><script>if (a<b) x('</p>')</script><style>p{}</style><!-- c --><p>x</p><div style='display:none'>h</div>y", "x\ny"),
+            ("<p title='a > b'>quoted</p>", "quoted"),
+            ("<html>\n<body>\n<!--StartFragment--><p>a</p><!--EndFragment-->\n</body>\n</html>", "a"),
+            ("<p>a\0b</p>\0", "ab"),
+            ("<p>x</p><p style='display:none !important'>h</p>y", "x\ny"),
+            ("<ul style='display:inline-block'><li>One<li>Two</ul><p>After</p>", "•\tOne\n\t•\tTwo\nAfter")
+        ]
+        for (html, text) in expectations {
+            let captured = await capturePlainText(html: Data(html.utf8))
+            XCTAssertEqual(captured, text, html)
+        }
+    }
+
+    func testImageOnlyHTMLCopiesStayDistinct() async {
+        monitor.setPollingInterval(5.0)
+        monitor.startMonitoring()
+        var hashes = Set<String>()
+        for name in ["first", "second"] {
+            pasteboard.clearContents()
+            pasteboard.setData(Data("<img alt='\(name)' src='data:image/gif;base64,R0lGODlhAQABAAAAACw='>".utf8), forType: .html)
+            let content = await captureClipboard()
+            XCTAssertEqual(content?.plainText, "")
+            hashes.insert(content?.contentHash ?? "")
+        }
+        XCTAssertEqual(hashes.count, 2, "Two different pictures must not be one history item")
+    }
+
+    func testKaTeXExtractionSkipsStylesAndScripts() async {
+        monitor.setPollingInterval(5.0)
+        monitor.startMonitoring()
+        let html = """
+        <style>.katex{color:red}</style><script>render("katex")</script><p>Energy \
+        <span class="katex"><annotation encoding="application/x-tex">E = mc^2</annotation></span></p>
+        """
+        let text = await capturePlainText(html: Data(html.utf8))
+        XCTAssertEqual(text, "Energy $E = mc^2$")
+    }
+
+    // MARK: - Waiting Captures
+
+    private func copyAndCheck(_ text: String) async {
+        pasteboard.clearContents()
+        XCTAssertTrue(pasteboard.setString(text, forType: .string))
+        await monitor.checkClipboard()
+    }
+
+    /// A regular file where the spool directory belongs makes every durable write fail.
+    private func breakSpool() throws {
+        try FileManager.default.removeItem(at: ingestSpoolDirectory)
+        try Data().write(to: ingestSpoolDirectory)
+    }
+
+    func testUnwritableSpoolKeepsLaterCapturesAndRecoversInOrder() async throws {
+        monitor.setPollingInterval(5.0)
+        monitor.startMonitoring()
+        let log = collectContents()
+        defer { log.consumer?.cancel() }
+        // Delivery of a first copy shows that the startup replay has already listed the spool.
+        await copyAndCheck("before the failure")
+        await assertEventually(timeout: 2, pollInterval: 0.01, { log.items.count == 1 })
+        log.items.removeAll()
+        try breakSpool()
+
+        let large = String(repeating: "durable retry ", count: 5_000) + "end"
+        let copies = [large, "first small copy", "second small copy"]
+        for copy in copies {
+            await copyAndCheck(copy)
+            XCTAssertEqual(monitor.handledChangeCountForTesting, pasteboard.changeCount)
+        }
+        await assertEventually(timeout: 2, pollInterval: 0.01, {
+            self.monitor.captureStatus == .init(blockReason: .unwritableStorage)
+        }, message: "The user must be able to see that captures are waiting")
+        XCTAssertTrue(log.items.isEmpty)
+
+        try FileManager.default.removeItem(at: ingestSpoolDirectory)
+        await assertEventually(timeout: 5, pollInterval: 0.01, { log.items.count == copies.count },
+                               message: "Every waiting capture must be delivered once the spool is writable")
+        XCTAssertEqual(log.items.map(\.plainText), copies)
+        XCTAssertEqual(monitor.captureStatus, .init())
+        let times = log.items.compactMap(\.capturedAt)
+        XCTAssertEqual(times.count, copies.count)
+        XCTAssertEqual(times, times.sorted(), "Each capture keeps the time it was copied")
+    }
+
+    func testCapturePausesVisiblyAtTheLimitAndKeepsWhatItAccepted() async throws {
+        monitor.setPollingInterval(5.0)
+        monitor.startMonitoring()
+        let log = collectContents()
+        defer { log.consumer?.cancel() }
+        try breakSpool()
+
+        var accepted = [String(repeating: "durable retry ", count: 5_000) + "end"]
+        accepted += (1..<ScopyThresholds.ingestMaxPendingItems).map { "small copy \($0)" }
+        for copy in accepted { await copyAndCheck(copy) }
+        XCTAssertFalse(monitor.captureStatus.isPaused)
+
+        await copyAndCheck("copied while paused")
+        XCTAssertTrue(monitor.captureStatus.isPaused)
+        XCTAssertNotEqual(monitor.handledChangeCountForTesting, pasteboard.changeCount)
+
+        try FileManager.default.removeItem(at: ingestSpoolDirectory)
+        await assertEventually(timeout: 5, pollInterval: 0.01, { log.items.count == accepted.count })
+        await assertEventually(timeout: 2, pollInterval: 0.01, { self.monitor.captureStatus == .init() })
+        await monitor.checkClipboard()
+        await assertEventually(timeout: 2, pollInterval: 0.01, { log.items.count == accepted.count + 1 },
+                               message: "The change left unread is read once there is room")
+        XCTAssertEqual(log.items.map(\.plainText), accepted + ["copied while paused"])
+    }
+
+    func testReplayWaitsForASpoolDirectoryThatCannotBeListed() async throws {
+        _ = try persistHTMLEnvelope("left by the previous run")
+        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: ingestSpoolDirectory.path)
+        let directory = ingestSpoolDirectory.path
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: directory) }
+        monitor.setPollingInterval(5.0)
+        monitor.startMonitoring()
+        let log = collectContents()
+        defer { log.consumer?.cancel() }
+        await copyAndCheck("copied after the start")
+        await assertEventually(timeout: 2, pollInterval: 0.01, {
+            self.monitor.captureStatus.blockReason == .unreadableItem
+        }, message: "A directory that cannot be listed is not an empty one")
+        XCTAssertTrue(log.items.isEmpty)
+
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: directory)
+        await assertEventually(timeout: 5, pollInterval: 0.01, { log.items.count == 2 })
+        XCTAssertEqual(log.items.map(\.plainText), ["left by the previous run", "copied after the start"])
+        XCTAssertEqual(monitor.captureStatus, .init())
     }
 
     @MainActor

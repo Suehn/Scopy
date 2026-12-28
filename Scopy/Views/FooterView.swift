@@ -77,13 +77,12 @@ struct FooterView: View {
                     .font(ScopyTypography.microMono)
                     .foregroundStyle(ScopyColors.warning)
                     .accessibilityIdentifier("Footer.FetchFailure")
-                } else if historyViewModel.captureReadBlocked {
-                    Text("Clipboard capture is waiting for an unreadable item")
+                } else if let captureBlock = historyViewModel.captureBlock {
+                    captureBlockText(captureBlock)
                         .font(ScopyTypography.microMono)
                         .foregroundStyle(ScopyColors.warning)
                         .lineLimit(1)
-                        .help("Capture will retry automatically. Later items wait in order.")
-                        .accessibilityIdentifier("Footer.CaptureReadBlocked")
+                        .accessibilityIdentifier("Footer.CaptureBlocked")
                 } else {
                 HStack(spacing: ScopySpacing.sm) {
                     Text(summaryText)
@@ -124,6 +123,21 @@ struct FooterView: View {
         // A fixed height keeps the list from moving when the status text changes.
         .frame(height: ScopySize.Height.footer)
         .frame(maxWidth: .infinity)
+    }
+
+    @ViewBuilder
+    private func captureBlockText(_ block: CaptureBlock) -> some View {
+        switch (block.reason, block.isPaused) {
+        case (.unreadableItem, false):
+            Text("Clipboard capture is waiting for an unreadable item")
+                .help("Capture will retry automatically. Later items wait in order.")
+        case (.unwritableStorage, false):
+            Text("New copies are waiting to be saved")
+                .help("Scopy cannot write to disk and will retry automatically. Copies that are still waiting may be lost if you quit.")
+        case (_, true):
+            Text("Clipboard capture is paused: too many items are waiting")
+                .help("New copies are not recorded until the waiting items are saved. Check that the disk has free space.")
+        }
     }
 }
 

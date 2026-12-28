@@ -215,7 +215,7 @@ final class RealStack {
                     switch event {
                     case .history, .historyResnapshotRequired:
                         self?.historyEvents.append(event)
-                    case .thumbnailUpdated, .settingsChanged, .captureReadBlocked:
+                    case .thumbnailUpdated, .settingsChanged, .captureBlocked:
                         continue
                     }
                 }

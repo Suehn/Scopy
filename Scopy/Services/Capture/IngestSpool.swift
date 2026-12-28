@@ -45,11 +45,20 @@ enum IngestSpool {
 
     private static let maxControlledArtifactsPerSweep = 256
 
+    static func pendingEnvelopeURL(id: UUID, in ingestDirectory: URL) -> URL {
+        ingestDirectory.appendingPathComponent("\(id.uuidString)\(pendingEnvelopeSuffix)")
+    }
+
+    /// Repeating a failed call with the same `id` rewrites the same files, so a capture never
+    /// becomes two envelopes.
+    @discardableResult
     static func persistPendingEnvelope(
         for rawData: ClipboardMonitor.RawClipboardData,
+        id: UUID = UUID(),
         in ingestDirectory: URL
     ) throws -> URL {
-        let id = UUID()
+        // The directory may have been removed since the start; without it no retry could succeed.
+        try FileManager.default.createDirectory(at: ingestDirectory, withIntermediateDirectories: true)
         let payloadFileName = rawData.rawData.map { _ in "\(id.uuidString).payload" }
         var payloadURL: URL?
         var envelopeCommitted = false
@@ -73,10 +82,10 @@ enum IngestSpool {
             precomputedHash: rawData.precomputedHash,
             imageDataWasTIFF: rawData.imageDataWasTIFF,
             payloadFileName: payloadFileName,
-            capturedAt: Date()
+            capturedAt: rawData.capturedAt
         )
 
-        let envelopeURL = ingestDirectory.appendingPathComponent("\(id.uuidString).envelope.json")
+        let envelopeURL = pendingEnvelopeURL(id: id, in: ingestDirectory)
         try Self.writePendingEnvelope(envelope, to: envelopeURL)
         envelopeCommitted = true
         return envelopeURL
@@ -94,13 +103,17 @@ enum IngestSpool {
 
     /// Pending envelopes in capture order: the recorded capture time, or for an older envelope
     /// without one its creation date (it was renamed into place right after capture); the file
-    /// name breaks ties deterministically.
-    static func discoverPendingEnvelopeURLs(in directory: URL) -> [URL] {
-        guard let urls = try? FileManager.default.contentsOfDirectory(
-            at: directory,
-            includingPropertiesForKeys: [.creationDateKey],
-            options: [.skipsHiddenFiles]
-        ) else {
+    /// name breaks ties deterministically. Throws when the directory cannot be listed, which says
+    /// nothing about its contents; a directory that does not exist has none.
+    static func discoverPendingEnvelopeURLs(in directory: URL) throws -> [URL] {
+        let urls: [URL]
+        do {
+            urls = try FileManager.default.contentsOfDirectory(
+                at: directory,
+                includingPropertiesForKeys: [.creationDateKey],
+                options: [.skipsHiddenFiles]
+            )
+        } catch where isNoSuchFile(error) {
             return []
         }
 
@@ -493,10 +506,9 @@ enum IngestSpool {
         to destinationDirectory: URL
     ) {
         guard legacyDirectory.standardizedFileURL.path != destinationDirectory.standardizedFileURL.path,
-              FileManager.default.fileExists(atPath: legacyDirectory.path) else {
+              let pendingURLs = try? discoverPendingEnvelopeURLs(in: legacyDirectory) else {
             return
         }
-        let pendingURLs = discoverPendingEnvelopeURLs(in: legacyDirectory)
         for legacyEnvelopeURL in pendingURLs {
             guard let envelope = try? loadValidatedEnvelope(
                 from: legacyEnvelopeURL,

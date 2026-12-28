@@ -52,16 +52,11 @@ public struct CapturedPayload: Sendable {
             }
         }
 
-        /// Called off the main actor while storage holds the destination reservation.
-        /// A source remains replayable; moving a work file never transfers the source.
-        func copyOrMove(to destinationPath: String) throws {
+        /// Called off the main actor while storage holds the destination reservation. The prepared
+        /// file stays with this payload, so a failed commit can be retried with it.
+        func copy(to destinationPath: String) throws {
             try validate()
-            switch location {
-            case .source:
-                try StorageService.copyFileRetainingSource(from: url, to: destinationPath)
-            case .work:
-                try StorageService.moveOrCopyFile(from: url, to: destinationPath)
-            }
+            try StorageService.copyFileRetainingSource(from: url, to: destinationPath)
         }
     }
 

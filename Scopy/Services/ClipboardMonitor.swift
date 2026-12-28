@@ -41,7 +41,7 @@ public final class ClipboardMonitor {
         public let contentHash: String
         public let sizeBytes: Int
         public let fileSizeBytes: Int?
-        /// When a replayed envelope was captured; nil means now.
+        /// When the pasteboard was read, however much later the content is stored; nil means now.
         public let capturedAt: Date?
 
         public init(
@@ -93,6 +93,7 @@ public final class ClipboardMonitor {
         let sizeBytes: Int
         let precomputedHash: String?  // A hash decided at read time overrides the content-hash policy.
         let imageDataWasTIFF: Bool
+        let capturedAt: Date
 
         init(
             type: ClipboardItemType,
@@ -101,7 +102,8 @@ public final class ClipboardMonitor {
             appBundleID: String?,
             sizeBytes: Int,
             precomputedHash: String? = nil,
-            imageDataWasTIFF: Bool = false
+            imageDataWasTIFF: Bool = false,
+            capturedAt: Date = Date()
         ) {
             self.type = type
             self.plainText = plainText
@@ -110,6 +112,7 @@ public final class ClipboardMonitor {
             self.sizeBytes = sizeBytes
             self.precomputedHash = precomputedHash
             self.imageDataWasTIFF = imageDataWasTIFF
+            self.capturedAt = capturedAt
         }
     }
 
@@ -117,16 +120,35 @@ public final class ClipboardMonitor {
     /// are durable envelopes processed off the main actor in queue order.
     private enum IngestJob: Sendable {
         case ready(ClipboardContent, sessionID: UInt64)
-        case envelope(URL, sessionID: UInt64)
+        case envelope(DurableCapture, sessionID: UInt64)
+        /// Starts the session's replay when no capture follows.
+        case replay(sessionID: UInt64)
+
+        var sessionID: UInt64 {
+            switch self {
+            case .ready(_, let sessionID), .envelope(_, let sessionID), .replay(let sessionID): sessionID
+            }
+        }
     }
 
-    /// Extracted content whose durable envelope could not be written yet. It is retried from
-    /// memory on later polls instead of rereading or dropping the pasteboard.
-    private struct PendingPersistRetry {
-        let rawData: RawClipboardData
-        let changeCount: Int
-        let ownWriteGeneration: UInt64
-        let sessionID: UInt64
+    /// A capture whose envelope belongs at `envelopeURL`. `unpersisted` keeps the extracted content
+    /// while that envelope could not be written; the worker writes it when its turn comes.
+    private struct DurableCapture: Sendable {
+        let id: UUID
+        let envelopeURL: URL
+        var unpersisted: RawClipboardData?
+
+        var unpersistedBytes: Int {
+            guard let unpersisted else { return 0 }
+            return unpersisted.plainText.utf8.count + (unpersisted.rawData?.count ?? 0)
+        }
+    }
+
+    /// What the monitor knows about waiting captures. The backend adds the state of the database.
+    struct CaptureStatus: Equatable, Sendable {
+        var blockReason: CaptureBlock.Reason?
+        /// A pasteboard change was left unread because too much is waiting already.
+        var isPaused = false
     }
 
     public struct TerminalIngestAcknowledgement: Sendable {
@@ -163,8 +185,6 @@ public final class ClipboardMonitor {
     private var ingestWorkerTask: Task<Void, Never>?
     private var shutdownTask: Task<Void, Never>?
 
-    private var pendingPersistRetry: PendingPersistRetry?
-
     /// The changeCount whose last read found no types. A second empty read at the same count
     /// settles it, so a pasteboard left cleared is not reread on every poll.
     private var noTypesChangeCount: Int?
@@ -172,16 +192,21 @@ public final class ClipboardMonitor {
     /// Serial, bounded FIFO shared by small and large captures, so history order follows
     /// capture order and a full queue applies backpressure to polling.
     private let ingestJobs: AsyncBoundedQueue<IngestJob>
+    /// Captures handed to the FIFO whose processing has not ended, and the bytes among them that
+    /// exist only in memory. Polling reads no further change once either reaches its limit.
+    private var pendingCaptureCount = 0
+    private var unpersistedBytes = 0
 
     private var activeEnvelopeWork: Task<IngestEnvelopeProcessor.Outcome, Never>?
-
-    private var replayTask: Task<Void, Never>?
+    private var retryWait: Task<Void, Never>?
+    /// The session whose envelopes from earlier sessions were already looked up.
+    private var replayedSessionID: UInt64?
 
     private var trackedPendingEnvelopePaths = Set<String>()
 
-    private(set) var isCaptureReadBlocked = false
-    private var captureReadStatusRevision: UInt64 = 0
-    var onCaptureReadBlockedChanged: (@MainActor @Sendable (Bool, UInt64) -> Void)?
+    private(set) var captureStatus = CaptureStatus()
+    private var captureStatusRevision: UInt64 = 0
+    var onCaptureStatusChanged: (@MainActor @Sendable (CaptureStatus, UInt64) -> Void)?
 
     /// Test injection: delay applied before each envelope is processed.
     var ingestProcessingDelay: Duration = .zero
@@ -338,50 +363,50 @@ public final class ClipboardMonitor {
         handledChangeCount = pasteboard.changeCount
         lastPoll = ProcessInfo.processInfo.systemUptime
         rapidUntil = lastPoll + Self.burstDuration
-        replayPendingLargeContentFromDisk()
+        let sessionID = monitoringSessionID
+        Task { await ingestJobs.enqueue(.replay(sessionID: sessionID)) }
         installMonitoringTimer()
     }
 
     public func stopMonitoring() {
         guard isMonitoring else { return }
+        // The worker skips jobs of an ended session; their envelopes stay on disk and replay on the
+        // next start, which itself begins at the then current changeCount.
         isMonitoring = false
         monitoringSessionID &+= 1
-        // A retry belongs to the stopped session; the next session starts from the current
-        // changeCount and must not store a capture taken before the stop.
-        pendingPersistRetry = nil
 
         if let timer = timerBox.take() {
             timer.invalidate()
         }
-        // Envelope jobs queued by this session are skipped by the worker; their envelopes stay
-        // on disk and replay on the next start.
         activeEnvelopeWork?.cancel()
-        replayTask?.cancel()
-        replayTask = nil
+        retryWait?.cancel()
         trackedPendingEnvelopePaths.removeAll()
-        setCaptureReadBlocked(false)
+        updateCaptureStatus(CaptureStatus())
         publishIngestSnapshot()
     }
 
     /// Permanently closes this monitor and waits for every task that can touch its spool.
     /// `stopMonitoring` alone only pauses polling so the same monitor can be started again.
+    ///
+    /// Captures already read still reach `contentStream` when they exist only in memory; those with
+    /// an envelope stay on disk for the next start.
     func stopAndWait() async {
         if let shutdownTask {
             await shutdownTask.value
             return
         }
-        let replay = replayTask
-        stopMonitoring()
-        ingestWorkerTask?.cancel()
+        timerBox.take()?.invalidate()
+        activeEnvelopeWork?.cancel()
+        retryWait?.cancel()
         let task = Task {
-            await ingestJobs.finish()
-            await contentQueue.finish()
-            await replay?.value
-            await ingestWorkerTask?.value
-            ingestWorkerTask = nil
             if isCheckingClipboard {
                 await withCheckedContinuation { captureDrained = $0 }
             }
+            await ingestJobs.finish()
+            await ingestWorkerTask?.value
+            ingestWorkerTask = nil
+            await contentQueue.finish()
+            stopMonitoring()
         }
         shutdownTask = task
         await task.value
@@ -389,7 +414,7 @@ public final class ClipboardMonitor {
 
     public func setPollingInterval(_ interval: TimeInterval) {
         pollingInterval = max(0.1, min(5.0, interval)) // Clamp between 100ms and 5s
-        if isMonitoring {
+        if isMonitoring, shutdownTask == nil {
             installMonitoringTimer()
         }
     }
@@ -397,7 +422,7 @@ public final class ClipboardMonitor {
     // MARK: - Polling And Baseline
 
     func checkClipboard() async {
-        guard isMonitoring else { return }
+        guard isMonitoring, shutdownTask == nil else { return }
         guard !isCheckingClipboard else { return }
         let sessionID = monitoringSessionID
         isCheckingClipboard = true
@@ -407,17 +432,15 @@ public final class ClipboardMonitor {
             captureDrained = nil
         }
 
-        if let retry = pendingPersistRetry {
-            guard await submitDurableCapture(retry.rawData, logFailure: false) else { return }
-            pendingPersistRetry = nil
-            settle(retry.changeCount, ownWriteGeneration: retry.ownWriteGeneration, sessionID: retry.sessionID)
-            guard isMonitoring, monitoringSessionID == sessionID else { return }
-        }
-
         let currentChangeCount = pasteboard.changeCount
         let previousChangeCount = handledChangeCount
 
         guard currentChangeCount != previousChangeCount else { return }
+        guard hasRoomForCapture else {
+            // Everything already read is kept; this change is read once something is saved.
+            updateCaptureStatus(CaptureStatus(blockReason: captureStatus.blockReason, isPaused: true))
+            return
+        }
         rapidUntil = ProcessInfo.processInfo.systemUptime + Self.burstDuration
         let generation = ownWriteGeneration
         let delta = currentChangeCount - previousChangeCount
@@ -462,15 +485,7 @@ public final class ClipboardMonitor {
         // actor; other content does so from the durable-envelope size up. Everything smaller
         // is hashed inline and queued directly.
         if rawData.type == .image || rawData.sizeBytes >= ScopyThresholds.ingestDurableEnvelopeBytes {
-            guard await submitDurableCapture(rawData, logFailure: true) else {
-                pendingPersistRetry = PendingPersistRetry(
-                    rawData: rawData,
-                    changeCount: currentChangeCount,
-                    ownWriteGeneration: generation,
-                    sessionID: sessionID
-                )
-                return
-            }
+            await submitDurableCapture(rawData, sessionID: sessionID)
             settle(currentChangeCount, ownWriteGeneration: generation, sessionID: sessionID)
             return
         }
@@ -488,11 +503,11 @@ public final class ClipboardMonitor {
             payload: rawData.rawData.map(CapturedPayload.data) ?? .none,
             appBundleID: rawData.appBundleID,
             contentHash: hash,
-            sizeBytes: rawData.sizeBytes
+            sizeBytes: rawData.sizeBytes,
+            capturedAt: rawData.capturedAt
         )
-        await replayTask?.value
-        guard isMonitoring, monitoringSessionID == sessionID, !Task.isCancelled else { return }
-        await ingestJobs.enqueue(.ready(content, sessionID: sessionID))
+        guard isCurrentSession(sessionID) else { return }
+        await enqueueCapture(.ready(content, sessionID: sessionID))
         settle(currentChangeCount, ownWriteGeneration: generation, sessionID: sessionID)
     }
 
@@ -551,77 +566,124 @@ public final class ClipboardMonitor {
 
     // MARK: - Ingest Orchestration
 
-    /// Writes the durable envelope off the main actor, then queues it behind earlier captures.
-    /// Returns false when the envelope could not be written, so the caller can retry from memory.
-    private func submitDurableCapture(_ rawData: RawClipboardData, logFailure: Bool) async -> Bool {
-        let sessionID = monitoringSessionID
-        let envelopeURL: URL
-        let ingestDirectory = ingestSpoolDirectory
-        #if DEBUG
-        let beforePersistence = beforeDurablePersistenceForTesting
-        #endif
-        do {
-            envelopeURL = try await Task.detached(priority: .userInitiated) {
-                #if DEBUG
-                await beforePersistence?()
-                #endif
-                return try IngestSpool.persistPendingEnvelope(for: rawData, in: ingestDirectory)
-            }.value
-        } catch {
-            if logFailure {
-                ScopyLog.monitor.error(
-                    "Failed to persist ingest envelope; retrying from memory: \(error.localizedDescription, privacy: .private)"
-                )
-            }
-            return false
-        }
+    private var hasRoomForCapture: Bool {
+        pendingCaptureCount < ScopyThresholds.ingestMaxPendingItems
+            && unpersistedBytes < ScopyThresholds.ingestMaxUnpersistedBytes
+    }
 
-        await ClipboardIngestMetrics.shared.recordPersistedEnvelope()
+    private func isCurrentSession(_ sessionID: UInt64) -> Bool {
+        isMonitoring && monitoringSessionID == sessionID
+    }
+
+    private func enqueueCapture(_ job: IngestJob) async {
+        pendingCaptureCount += 1
+        if await !ingestJobs.enqueue(job) { pendingCaptureCount -= 1 }
+    }
+
+    /// Writes the durable envelope off the main actor, then queues it behind earlier captures.
+    /// When it cannot be written, the content itself is queued and the worker retries in order.
+    private func submitDurableCapture(_ rawData: RawClipboardData, sessionID: UInt64) async {
+        let id = UUID()
+        let envelopeURL = IngestSpool.pendingEnvelopeURL(id: id, in: ingestSpoolDirectory)
+        // Tracked before the file exists, so a replay scan never takes it for an earlier session's.
+        trackedPendingEnvelopePaths.insert(envelopeURL.path)
+        var capture = DurableCapture(id: id, envelopeURL: envelopeURL, unpersisted: rawData)
+        if await persist(rawData, id: id) { capture.unpersisted = nil }
 
         // A completed envelope is durable. If monitoring stopped while the write was in flight,
         // leave it on disk for the next replay instead of queueing it in a stopped session.
-        guard isMonitoring, monitoringSessionID == sessionID, !Task.isCancelled else { return true }
-        guard trackedPendingEnvelopePaths.insert(envelopeURL.path).inserted else { return true }
+        guard isCurrentSession(sessionID) else { return }
         if trackedPendingEnvelopePaths.count > ScopyThresholds.ingestMaxPendingItems {
             Task {
                 await ClipboardIngestMetrics.shared.recordSoftLimitHit()
             }
         }
         publishIngestSnapshot()
+        unpersistedBytes += capture.unpersistedBytes
+        await enqueueCapture(.envelope(capture, sessionID: sessionID))
+    }
 
-        await replayTask?.value
-        guard isMonitoring, monitoringSessionID == sessionID, !Task.isCancelled else { return true }
-        await ingestJobs.enqueue(.envelope(envelopeURL, sessionID: sessionID))
+    private func persist(_ rawData: RawClipboardData, id: UUID) async -> Bool {
+        let ingestDirectory = ingestSpoolDirectory
+        #if DEBUG
+        let beforePersistence = beforeDurablePersistenceForTesting
+        #endif
+        do {
+            try await Task.detached(priority: .userInitiated) {
+                #if DEBUG
+                await beforePersistence?()
+                #endif
+                _ = try IngestSpool.persistPendingEnvelope(for: rawData, id: id, in: ingestDirectory)
+            }.value
+        } catch {
+            ScopyLog.monitor.error(
+                "Failed to persist ingest envelope; keeping it in memory: \(error.localizedDescription, privacy: .private)"
+            )
+            return false
+        }
+        await ClipboardIngestMetrics.shared.recordPersistedEnvelope()
         return true
     }
 
     private func process(_ job: IngestJob) async {
+        if isCurrentSession(job.sessionID), replayedSessionID != job.sessionID {
+            replayedSessionID = job.sessionID
+            await replayEnvelopesFromDisk(sessionID: job.sessionID)
+        }
         switch job {
+        case .replay:
+            return
         case .ready(let content, let sessionID):
-            guard isMonitoring, monitoringSessionID == sessionID, !Task.isCancelled else { return }
-            await contentQueue.enqueue(content)
-        case .envelope(let envelopeURL, let sessionID):
-            await processEnvelope(at: envelopeURL, sessionID: sessionID)
+            // Nothing else holds this content, so a shutdown still hands it to the consumer.
+            if isCurrentSession(sessionID) { await contentQueue.enqueue(content) }
+        case .envelope(let capture, let sessionID):
+            let isPersisted = await persistIfNeeded(capture, sessionID: sessionID)
+            unpersistedBytes -= capture.unpersistedBytes
+            if isPersisted { await processEnvelope(at: capture.envelopeURL, sessionID: sessionID) }
+        }
+        pendingCaptureCount -= 1
+        if captureStatus.isPaused, hasRoomForCapture {
+            updateCaptureStatus(CaptureStatus(blockReason: captureStatus.blockReason))
         }
     }
 
+    /// Waits before another attempt. Stopping ends the wait early.
+    private func waitToRetry(_ delay: Duration) async {
+        guard shutdownTask == nil else { return }
+        let wait = Task { _ = try? await Task.sleep(for: delay) }
+        retryWait = wait
+        await wait.value
+        retryWait = nil
+    }
+
+    /// Returns true once the capture is on disk. A shutdown leaves time for one last attempt.
+    private func persistIfNeeded(_ capture: DurableCapture, sessionID: UInt64) async -> Bool {
+        guard let rawData = capture.unpersisted else { return true }
+        var backoff = RetryBackoff()
+        while isCurrentSession(sessionID) {
+            let isLastAttempt = shutdownTask != nil
+            if await persist(rawData, id: capture.id) {
+                setBlockReason(nil)
+                return true
+            }
+            guard !isLastAttempt else {
+                ScopyLog.monitor.error("Quitting with a capture that could not be written to disk")
+                return false
+            }
+            setBlockReason(.unwritableStorage)
+            await waitToRetry(backoff.next())
+        }
+        return false
+    }
+
     private func processEnvelope(at envelopeURL: URL, sessionID: UInt64) async {
-        // Retain the FIFO head across read failures. The existing bounded queue applies
-        // backpressure to later captures instead of letting them overtake this capture.
-        let retryDelays: [Duration] = [.milliseconds(100), .milliseconds(300), .seconds(1), .seconds(3), .seconds(10), .seconds(30)]
-        var retryIndex = 0
-        var retryDelay: Duration = .zero
-        while isMonitoring, monitoringSessionID == sessionID, !Task.isCancelled {
+        // Retain the FIFO head across read failures, so later captures cannot overtake it.
+        var backoff = RetryBackoff()
+        while isCurrentSession(sessionID), shutdownTask == nil {
             let ingestDirectory = ingestSpoolDirectory
             let processingDelay = ingestProcessingDelay
-            let wait = retryDelay
             let work = Task.detached(priority: .userInitiated) {
-                do {
-                    if wait > .zero { try await Task.sleep(for: wait) }
-                } catch {
-                    return IngestEnvelopeProcessor.Outcome.cancelled
-                }
-                return await IngestEnvelopeProcessor.buildContent(
+                await IngestEnvelopeProcessor.buildContent(
                     from: envelopeURL,
                     ingestDirectory: ingestDirectory,
                     delay: processingDelay
@@ -634,59 +696,71 @@ public final class ClipboardMonitor {
             publishIngestSnapshot()
 
             // Check every outcome, including invalid data, before touching any artifact.
-            guard isMonitoring, monitoringSessionID == sessionID, !Task.isCancelled else {
-                return
-            }
+            guard isCurrentSession(sessionID), shutdownTask == nil else { return }
             switch result {
             case .cancelled:
                 return
             case .content(let content):
-                setCaptureReadBlocked(false)
+                setBlockReason(nil)
                 await contentQueue.enqueue(content)
                 return
             case .invalid:
                 if IngestSpool.quarantinePendingEnvelope(at: envelopeURL, ingestDirectory: ingestDirectory) {
                     ScopyLog.monitor.warning("Rejected invalid ingest envelope; owned source bytes retained")
                     trackedPendingEnvelopePaths.remove(envelopeURL.path)
-                    setCaptureReadBlocked(false)
+                    setBlockReason(nil)
                     publishIngestSnapshot()
                     return
                 }
             case .unavailable:
                 break
             }
-            setCaptureReadBlocked(true)
-            retryDelay = retryDelays[retryIndex]
-            retryIndex = min(retryIndex + 1, retryDelays.count - 1)
+            setBlockReason(.unreadableItem)
+            await waitToRetry(backoff.next())
         }
     }
 
-    private func replayPendingLargeContentFromDisk() {
-        let persisted = IngestSpool.discoverPendingEnvelopeURLs(in: ingestSpoolDirectory)
-        let replayed = persisted.filter { trackedPendingEnvelopePaths.insert($0.path).inserted }
-        guard !replayed.isEmpty else { return }
-        publishIngestSnapshot()
-
-        // New captures wait for this task, so replayed envelopes stay ahead of them in the FIFO.
-        let sessionID = monitoringSessionID
-        let jobs = ingestJobs
-        replayTask = Task {
-            for envelopeURL in replayed {
-                guard !Task.isCancelled else { return }
-                await jobs.enqueue(.envelope(envelopeURL, sessionID: sessionID))
+    /// Runs before the session's first job, so new captures wait behind the envelopes it finds.
+    private func replayEnvelopesFromDisk(sessionID: UInt64) async {
+        let ingestDirectory = ingestSpoolDirectory
+        var backoff = RetryBackoff()
+        var discovered: [URL]?
+        while discovered == nil {
+            guard isCurrentSession(sessionID), shutdownTask == nil else { return }
+            do {
+                discovered = try await Task.detached(priority: .userInitiated) {
+                    try IngestSpool.discoverPendingEnvelopeURLs(in: ingestDirectory)
+                }.value
+            } catch {
+                ScopyLog.monitor.warning(
+                    "Failed to list the ingest spool: \(error.localizedDescription, privacy: .private)"
+                )
+                setBlockReason(.unreadableItem)
+                await waitToRetry(backoff.next())
             }
         }
-        Task {
-            await ClipboardIngestMetrics.shared.recordReplay(count: replayed.count)
+        guard isCurrentSession(sessionID) else { return }
+        setBlockReason(nil)
+        let replayed = (discovered ?? []).filter { trackedPendingEnvelopePaths.insert($0.path).inserted }
+        guard !replayed.isEmpty else { return }
+        publishIngestSnapshot()
+        await ClipboardIngestMetrics.shared.recordReplay(count: replayed.count)
+        for envelopeURL in replayed {
+            await processEnvelope(at: envelopeURL, sessionID: sessionID)
         }
     }
 
-    private func setCaptureReadBlocked(_ blocked: Bool) {
-        guard blocked != isCaptureReadBlocked else { return }
-        isCaptureReadBlocked = blocked
-        captureReadStatusRevision &+= 1
-        ScopyLog.monitor.notice("Ingest spool read blocked: \(blocked, privacy: .public)")
-        onCaptureReadBlockedChanged?(blocked, captureReadStatusRevision)
+    private func setBlockReason(_ reason: CaptureBlock.Reason?) {
+        updateCaptureStatus(CaptureStatus(blockReason: reason, isPaused: captureStatus.isPaused))
+    }
+
+    private func updateCaptureStatus(_ status: CaptureStatus) {
+        guard status != captureStatus else { return }
+        captureStatus = status
+        captureStatusRevision &+= 1
+        let reason = status.blockReason.map(String.init(describing:)) ?? "none"
+        ScopyLog.monitor.notice("Capture blocked: \(reason, privacy: .public), paused: \(status.isPaused, privacy: .public)")
+        onCaptureStatusChanged?(status, captureStatusRevision)
     }
 
     private func publishIngestSnapshot() {

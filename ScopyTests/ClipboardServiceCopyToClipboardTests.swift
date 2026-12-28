@@ -228,6 +228,25 @@ final class ClipboardServiceCopyToClipboardTests: XCTestCase {
         XCTAssertTrue(plainString.contains("Hello"))
     }
 
+    func testCopyingImageOnlyHTMLWritesItsBytesWithoutLoadingTheImage() async throws {
+        let listener = try LoopbackListener()
+        let html = Data("<img src=\"http://127.0.0.1:\(listener.port)/a.png\">".utf8)
+        let stack = try await RealStack.service(start: false)
+        let item = try await stack.insert("", type: .html, data: html)
+        try await stack.start()
+        do {
+            try await stack.client.copyToClipboard(itemID: item.id)
+        } catch {
+            await stack.tearDown()
+            throw error
+        }
+
+        XCTAssertFalse(listener.acceptConnection(), "Copying from history must not contact any address in the item")
+        XCTAssertEqual(stack.pasteboard.data(forType: .html), html)
+        XCTAssertNil(stack.pasteboard.string(forType: .string))
+        await stack.tearDown()
+    }
+
     func testCopyToClipboardImageWhenStoredPayloadIsLegacyTIFFPublishesValidPNG() async throws {
         guard let insertedLegacyImageItemID else {
             XCTFail("Missing inserted legacy image item ID")

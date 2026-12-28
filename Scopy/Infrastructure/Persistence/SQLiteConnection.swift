@@ -8,7 +8,7 @@ final class SQLiteConnection {
         }
 
         enum Category: String, Sendable {
-            case busy, full, corrupt, readonly, ioerr, constraint, interrupt, other
+            case busy, full, corrupt, readonly, ioerr, constraint, tooBig, interrupt, other
         }
 
         let operation: Operation
@@ -24,6 +24,7 @@ final class SQLiteConnection {
             case SQLITE_READONLY: return .readonly
             case SQLITE_IOERR: return .ioerr
             case SQLITE_CONSTRAINT: return .constraint
+            case SQLITE_TOOBIG: return .tooBig
             case SQLITE_INTERRUPT: return .interrupt
             default: return .other
             }

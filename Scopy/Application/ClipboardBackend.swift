@@ -179,6 +179,8 @@ actor ClipboardBackend {
     private var isStoppingCapture = false
     /// The running capture preparation (image compression), which stop cancels.
     private var capturePreparationTask: Task<ClipboardMonitor.ClipboardContent, Never>?
+    /// The wait before the head capture is written again, which stop ends early.
+    private var storageRetryWait: Task<Void, Never>?
     private var storageRootLock: StorageRootLock?
     private var memoryPressureSources: [any DispatchSourceMemoryPressure] = []
     private enum Lifecycle {
@@ -201,6 +203,10 @@ actor ClipboardBackend {
     private var orphanCleanupTask: Task<Void, Never>?
     private var captureStatusMonitorID: UUID?
     private var captureStatusRevision: UInt64 = 0
+    private var monitorCaptureStatus = ClipboardMonitor.CaptureStatus()
+    /// The capture at the head of the content stream could not be written to the database yet.
+    private var isStorageBlocked = false
+    private var publishedCaptureBlock: CaptureBlock?
     private var captureStatusTask: Task<Void, Never>?
 
     // MARK: - Cleanup Scheduling
@@ -348,6 +354,9 @@ actor ClipboardBackend {
         let captureStatusMonitorID = UUID()
         self.captureStatusMonitorID = captureStatusMonitorID
         self.captureStatusRevision = 0
+        monitorCaptureStatus = ClipboardMonitor.CaptureStatus()
+        isStorageBlocked = false
+        publishedCaptureBlock = nil
         let monitor = await MainActor.run {
             let pasteboard: NSPasteboard
             if let pasteboardName, !pasteboardName.isEmpty {
@@ -363,9 +372,9 @@ actor ClipboardBackend {
                 spoolAlreadyPrepared: true,
                 adaptivePolling: adaptivePolling
             )
-            monitor.onCaptureReadBlockedChanged = { [weak self] blocked, revision in
+            monitor.onCaptureStatusChanged = { [weak self] status, revision in
                 Task { [weak self] in
-                    await self?.publishCaptureReadStatus(blocked, revision: revision, monitorID: captureStatusMonitorID)
+                    await self?.receiveCaptureStatus(status, revision: revision, monitorID: captureStatusMonitorID)
                 }
             }
             return monitor
@@ -509,8 +518,9 @@ actor ClipboardBackend {
         captureStatusTask?.cancel()
         isStoppingCapture = true
         capturePreparationTask?.cancel()
-        // Closing the monitor ends its content stream after the captures already queued in it.
-        // The consumer is not cancelled, so it still stores in-memory captures, which have no
+        storageRetryWait?.cancel()
+        // Closing the monitor ends its content stream after every in-memory capture it has read.
+        // The consumer is not cancelled, so it still saves those captures, which have no
         // envelope to replay; envelope captures are skipped and replay on the next start.
         await monitor?.stopAndWait()
         await monitorTask?.value
@@ -834,10 +844,12 @@ actor ClipboardBackend {
         }
 
         let itemID = item.id
+        let plainText = await Task.detached(priority: .userInitiated) {
+            Self.resolvePlainText(for: item, data: data)
+        }.value
         try await MainActor.run {
             do {
                 if itemType == .rtf || itemType == .html {
-                    let plainText = Self.resolvePlainText(for: item, data: data)
                     try monitor.copyToClipboard(text: plainText, data: data, type: pasteboardType)
                 } else if itemType == .image,
                           imageWriteMode == .standard,
@@ -904,13 +916,19 @@ actor ClipboardBackend {
     }
 
     private func resolvedFileURLs(for item: ClipboardStoredItem, storage: StorageService) async -> [URL] {
-        if item.type == .file || item.type == .image {
-            let urlData = await storage.loadPayloadData(for: item)
-            if let data = urlData,
-               let fileURLs = Self.deserializeExistingFileURLs(data),
-               !fileURLs.isEmpty {
-                return fileURLs
+        let payload = item.type == .file || item.type == .image ? await storage.loadPayloadData(for: item) : nil
+        // Checking a path on a disconnected network volume can block for a long time. A dispatch
+        // thread takes that wait, so neither this actor nor the shared task pool is held up.
+        return await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                continuation.resume(returning: Self.existingFileURLs(for: item, payload: payload))
             }
+        }
+    }
+
+    nonisolated private static func existingFileURLs(for item: ClipboardStoredItem, payload: Data?) -> [URL] {
+        if let payload, let fileURLs = deserializeExistingFileURLs(payload), !fileURLs.isEmpty {
+            return fileURLs
         }
 
         // A managed external payload is always a regular file Scopy wrote itself.
@@ -926,7 +944,7 @@ actor ClipboardBackend {
     /// Restores the exact node list a file capture recorded, in copy order. Directories and
     /// packages are part of that list: Finder copies them as plain file URLs, and dropping them
     /// here is what makes a copied folder replay as its path text instead of the folder itself.
-    private static func deserializeExistingFileURLs(_ data: Data) -> [URL]? {
+    nonisolated private static func deserializeExistingFileURLs(_ data: Data) -> [URL]? {
         guard let paths = try? JSONDecoder().decode([String].self, from: data) else { return nil }
         let urls = paths.compactMap { path -> URL? in
             let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1003,12 +1021,9 @@ actor ClipboardBackend {
 
         switch item.type {
         case .rtf:
-            return NSAttributedString(rtf: data, documentAttributes: nil)?.string ?? ""
+            return CapturedTextExtraction.extractPlainTextFromRTF(data) ?? ""
         case .html:
-            let options: [NSAttributedString.DocumentReadingOptionKey: Any] = [
-                .documentType: NSAttributedString.DocumentType.html
-            ]
-            return (try? NSAttributedString(data: data, options: options, documentAttributes: nil))?.string ?? ""
+            return CapturedTextExtraction.extractPlainTextFromHTML(data) ?? ""
         default:
             return item.plainText
         }
@@ -1583,14 +1598,35 @@ actor ClipboardBackend {
 
     // MARK: - Internals
 
-    private func publishCaptureReadStatus(_ blocked: Bool, revision: UInt64, monitorID: UUID) {
-        // Callback tasks can arrive after stop/restart or out of order. The latest status owns
-        // its send task, so queue backpressure cannot keep an obsolete sender alive on shutdown.
+    private func receiveCaptureStatus(
+        _ status: ClipboardMonitor.CaptureStatus,
+        revision: UInt64,
+        monitorID: UUID
+    ) {
+        // Callback tasks can arrive after stop/restart or out of order.
         guard captureStatusMonitorID == monitorID, revision > captureStatusRevision else { return }
         captureStatusRevision = revision
+        monitorCaptureStatus = status
+        publishCaptureBlock()
+    }
+
+    private func setStorageBlocked(_ blocked: Bool) {
+        guard blocked != isStorageBlocked else { return }
+        isStorageBlocked = blocked
+        publishCaptureBlock()
+    }
+
+    private func publishCaptureBlock() {
+        guard captureStatusMonitorID != nil else { return }
+        let reason = isStorageBlocked ? .unwritableStorage : monitorCaptureStatus.blockReason
+        let block = reason.map { CaptureBlock(reason: $0, isPaused: monitorCaptureStatus.isPaused) }
+        guard block != publishedCaptureBlock else { return }
+        publishedCaptureBlock = block
+        // The latest status owns its send task, so queue backpressure cannot keep an obsolete
+        // sender alive on shutdown.
         captureStatusTask?.cancel()
         captureStatusTask = Task { [eventQueue] in
-            await eventQueue.enqueue(.captureReadBlocked(blocked))
+            await eventQueue.enqueue(.captureBlocked(block))
         }
     }
 
@@ -1639,32 +1675,97 @@ actor ClipboardBackend {
         capturePreparationTask = nil
         guard !(isStoppingCapture && preparedContent.payload.ingest != nil) else { return }
 
-        // An envelope stays on disk and replays after a failure; an in-memory capture would be
-        // lost, so it retries a busy or I/O-failing database a few times first.
-        var retryDelays = preparedContent.payload.ingest == nil ? Self.inMemoryCaptureRetryDelays : []
+        // Later captures wait in order while this one is retried.
+        var backoff = RetryBackoff()
+        var isRetry = false
         while true {
+            if isStoppingCapture, isStorageBlocked {
+                // Quitting cannot wait for the database. The spool replays this on the next start.
+                await saveForNextStart(preparedContent, storage: storage)
+                return
+            }
             do {
-                _ = try await storage.upsertItemWithOutcome(preparedContent)
+                // A failed rollback closes the database, and reopening it can fail for the same reason.
+                if isRetry { try await storage.open() }
+                // An envelope's receipt makes repeating it harmless. Without one, a failure that
+                // left the outcome open must not count the capture twice.
+                if isRetry, preparedContent.payload.ingest == nil, let capturedAt = preparedContent.capturedAt,
+                   try await storage.hasStored(contentHash: preparedContent.contentHash, capturedAt: capturedAt) {
+                    ScopyLog.app.notice("A capture reported as failed was already stored")
+                } else {
+                    _ = try await storage.upsertItemWithOutcome(preparedContent)
+                }
+                setStorageBlocked(false)
                 await acknowledgeIngestEnvelopeIfNeeded(preparedContent, storage: storage)
                 scheduleCleanup(storage: storage)
                 return
             } catch {
-                if let delay = retryDelays.first, Self.isTransientStorageFailure(error) {
-                    retryDelays.removeFirst()
-                    try? await Task.sleep(for: delay)
-                    continue
-                }
                 ScopyLog.app.warning("Failed to store clipboard item: \(error.localizedDescription, privacy: .private)")
-                return
+                guard Self.mayRecover(error) else {
+                    setStorageBlocked(false)
+                    return
+                }
+                isRetry = true
+                setStorageBlocked(true)
+                await waitToRetryStorage(backoff.next())
             }
         }
     }
 
-    private static let inMemoryCaptureRetryDelays: [Duration] = [.milliseconds(100), .milliseconds(400)]
+    private func waitToRetryStorage(_ delay: Duration) async {
+        guard !isStoppingCapture else { return }
+        let wait = Task { _ = try? await Task.sleep(for: delay) }
+        storageRetryWait = wait
+        await wait.value
+        storageRetryWait = nil
+    }
 
-    private static func isTransientStorageFailure(_ error: Error) -> Bool {
-        guard let error = error as? SQLiteConnection.SQLiteConnectionError else { return false }
-        return error.category == .busy || error.category == .ioerr
+    /// Moves an in-memory capture into the ingest spool; a capture with an envelope is already there.
+    private func saveForNextStart(_ content: ClipboardMonitor.ClipboardContent, storage: StorageService) async {
+        guard content.payload.ingest == nil else { return }
+        do {
+            // The last attempt may have been stored after all.
+            if let capturedAt = content.capturedAt,
+               (try? await storage.hasStored(contentHash: content.contentHash, capturedAt: capturedAt)) == true { return }
+            let directory = URL(fileURLWithPath: storage.ingestSpoolDirectoryPath, isDirectory: true)
+            try await Task.detached(priority: .userInitiated) {
+                _ = try IngestSpool.persistPendingEnvelope(
+                    for: ClipboardMonitor.RawClipboardData(
+                        type: content.type,
+                        plainText: content.plainText,
+                        rawData: content.rawData,
+                        appBundleID: content.appBundleID,
+                        sizeBytes: content.sizeBytes,
+                        precomputedHash: content.contentHash,
+                        capturedAt: content.capturedAt ?? Date()
+                    ),
+                    in: directory
+                )
+            }.value
+        } catch {
+            ScopyLog.app.error(
+                "Quitting with a capture that could not be saved: \(error.localizedDescription, privacy: .private)"
+            )
+        }
+    }
+
+    /// Whether writing the same content can succeed later. A damaged database, a row that is rejected
+    /// or too big for SQLite, or a spool file that is gone fails the same way every time and must not
+    /// hold back later captures.
+    private static func mayRecover(_ error: Error) -> Bool {
+        switch error {
+        case let error as SQLiteConnection.SQLiteConnectionError:
+            return ![.corrupt, .constraint, .tooBig].contains(error.category)
+        case let error as IngestSpool.ReadError:
+            if case .unavailable = error { return true }
+            return false
+        case SQLiteClipboardRepository.RepositoryError.databaseNotOpen:
+            return true
+        case is SQLiteClipboardRepository.RepositoryError, is StorageService.StorageError, is CancellationError:
+            return false
+        default:
+            return true // A file could not be written.
+        }
     }
 
     private func prepareContentForStorage(
@@ -1714,7 +1815,8 @@ actor ClipboardBackend {
             appBundleID: content.appBundleID,
             contentHash: contentHash,
             sizeBytes: sizeBytes,
-            fileSizeBytes: content.fileSizeBytes
+            fileSizeBytes: content.fileSizeBytes,
+            capturedAt: content.capturedAt
         )
     }
 
