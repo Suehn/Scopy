@@ -1112,7 +1112,6 @@ final class StorageServiceTests: XCTestCase {
 
         cleanupPolicy.maxItems = 1
         cleanupPolicy.maxContentBytes = 200 * 1024 * 1024
-        cleanupPolicy.maxExternalBytes = 800 * 1024 * 1024
         let gate = StorageMetadataUpdateGate()
         await primary.setCleanupInterlockForTesting { point in
             guard case .afterPlanBeforeCommit(let itemIDs) = point,
@@ -1159,7 +1158,6 @@ final class StorageServiceTests: XCTestCase {
 
         cleanupPolicy.maxItems = 1
         cleanupPolicy.maxContentBytes = 200 * 1024 * 1024
-        cleanupPolicy.maxExternalBytes = 800 * 1024 * 1024
         let gate = StorageMetadataUpdateGate()
         await primary.setCleanupInterlockForTesting { point in
             guard case .afterPlanBeforeCommit(let itemIDs) = point,
@@ -1216,7 +1214,6 @@ final class StorageServiceTests: XCTestCase {
         cleanupPolicy.maxItems = 2
         cleanupPolicy.maxAgeDays = 0
         cleanupPolicy.maxContentBytes = 200 * 1024 * 1024
-        cleanupPolicy.maxExternalBytes = 800 * 1024 * 1024
 
         let probe = CleanupFailureProbe()
         let cleanupCursor = diskStorage.commitJournal.currentMutationSeq
@@ -1279,7 +1276,6 @@ final class StorageServiceTests: XCTestCase {
 
         cleanupPolicy.maxItems = 1
         cleanupPolicy.maxContentBytes = 200 * 1024 * 1024
-        cleanupPolicy.maxExternalBytes = 800 * 1024 * 1024
         let result = try await diskStorage.performCleanup(mode: .light, policy: cleanupPolicy)
 
         XCTAssertEqual(result.deletedItemIDs, [oldest.id])
@@ -1353,6 +1349,39 @@ final class StorageServiceTests: XCTestCase {
         }
     }
 
+    /// The content size limit is the only size limit: external payloads have no separate cap, whether
+    /// they alone are large or the item count is over its limit in the same run.
+    func testCleanupKeepsLargeExternalPayloadsWithinContentLimit() async throws {
+        for (maxItems, expectedDeletions) in [(10, 0), (2, 1)] {
+            let (diskStorage, baseURL) = try await makeTemporaryStorage(
+                prefix: "scopy-cleanup-external-within-limit-\(maxItems)",
+                fileOps: .live
+            )
+            var images: [ClipboardStoredItem] = []
+            for index in 0..<3 {
+                let image = try await diskStorage.upsertItem(makeLargeTestContent())
+                try await diskStorage.replacePayloadForTesting(
+                    id: image.id,
+                    contentHash: "large-external-\(index)",
+                    sizeBytes: 500 * 1024 * 1024,
+                    storageRef: try XCTUnwrap(image.storageRef),
+                    rawData: nil
+                )
+                images.append(image)
+                try await Task.sleep(nanoseconds: 10_000_000)
+            }
+            var cleanupPolicy = StorageService.CleanupPolicy()
+            cleanupPolicy.maxItems = maxItems
+            cleanupPolicy.maxContentBytes = 2000 * 1024 * 1024
+
+            let result = try await diskStorage.performCleanup(mode: .light, policy: cleanupPolicy)
+
+            XCTAssertEqual(result.deletedItemIDs, images.prefix(expectedDeletions).map(\.id), "maxItems \(maxItems)")
+            await diskStorage.close()
+            try? FileManager.default.removeItem(at: baseURL)
+        }
+    }
+
     /// Every cleanup trigger deletes external payload files through the delete-plan executor,
     /// once per deleted row, and keeps the rows its policy does not select.
     func testEveryCleanupTriggerDeletesExternalFilesThroughDeletePlanExecutor() async throws {
@@ -1371,8 +1400,6 @@ final class StorageServiceTests: XCTestCase {
                     expectedRemovals: 1),
             Trigger(label: "content size", configure: { $0.maxItems = 10; $0.maxContentBytes = 1 * 1024 * 1024 },
                     textSurvives: false, images: 2, expectedRemovals: 2),
-            Trigger(label: "external size", configure: { $0.maxItems = 10; $0.maxExternalBytes = 0 },
-                    textSurvives: false, images: 1, expectedRemovals: 1),
         ]
         for trigger in triggers {
             let probe = RemoveFileProbe()
@@ -1382,7 +1409,6 @@ final class StorageServiceTests: XCTestCase {
             )
             var cleanupPolicy = StorageService.CleanupPolicy()
             cleanupPolicy.maxContentBytes = 200 * 1024 * 1024
-            cleanupPolicy.maxExternalBytes = 800 * 1024 * 1024
             trigger.configure(&cleanupPolicy)
 
             let text = trigger.textSurvives
@@ -1441,7 +1467,6 @@ final class StorageServiceTests: XCTestCase {
 
         cleanupPolicy.maxItems = 0
         cleanupPolicy.maxContentBytes = 200 * 1024 * 1024
-        cleanupPolicy.maxExternalBytes = 800 * 1024 * 1024
 
         try await routedStorage.performCleanup(mode: .light, policy: cleanupPolicy)
 
@@ -1580,7 +1605,6 @@ final class StorageServiceTests: XCTestCase {
 
         cleanupPolicy.maxItems = 1
         cleanupPolicy.maxContentBytes = 200 * 1024 * 1024
-        cleanupPolicy.maxExternalBytes = 800 * 1024 * 1024
 
         do {
             let lockFlags = SQLiteConnection.openFlags(for: dbPath, readOnly: false)

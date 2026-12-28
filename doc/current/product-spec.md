@@ -134,7 +134,7 @@ Scopy is a native macOS clipboard manager for users who need durable clipboard h
 | Appearance | Website icons | `true` | Fetch origin-only favicons and cache them for offline preview/export |
 | Appearance | Link enrichment | `false` | Fetch Open Graph titles and downscaled images for the bare links of recognized assistant content and freeze them locally |
 | Storage | Max items | `10,000` | History retention remains policy-controlled, not architecturally capped |
-| Storage | Content budget | `200 MB` | Budget applies to content estimate, not raw DB file size |
+| Storage | Content budget | `200 MB` | Budget applies to content estimate, inline and external payloads together, not raw DB file size. It is the only size limit; external files have no separate cap |
 | Storage | Cleanup images only | `false` | When enabled, auto-cleanup should preserve text/rich text while removing image items |
 
 ## Behavioral Requirements

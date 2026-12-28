@@ -57,20 +57,6 @@ actor SQLiteClipboardRepository {
         case alreadyApplied(ClipboardStoredItem?)
     }
 
-    static func mergeDeletePlans(_ plans: [DeletePlan]) -> DeletePlan {
-        guard !plans.isEmpty else { return .empty }
-
-        var mergedCandidates: [DeleteCandidate] = []
-        var seenIDs: Set<UUID> = []
-
-        for plan in plans {
-            for candidate in plan.candidates where seenIDs.insert(candidate.id).inserted {
-                mergedCandidates.append(candidate)
-            }
-        }
-        return DeletePlan(candidates: mergedCandidates)
-    }
-
     struct ExternalStorageSizeRecord: Sendable {
         let id: UUID
         let contentHash: String
@@ -782,13 +768,6 @@ actor SQLiteClipboardRepository {
         return Int(min(value, Int64(Int.max)))
     }
 
-    func getExternalSize() throws -> Int {
-        let stmt = try prepare("SELECT external_size_bytes FROM scopy_meta WHERE id = 1")
-        guard try stmt.step() else { return 0 }
-        let value = stmt.columnInt64(0)
-        return Int(min(value, Int64(Int.max)))
-    }
-
     func updateItemSizeBytesBatchInTransaction(updates: [SizeBytesUpdate]) throws -> Int {
         guard !updates.isEmpty else { return 0 }
         var updatedCount = 0
@@ -973,82 +952,6 @@ actor SQLiteClipboardRepository {
             accumulatedSize = overflow ? Int.max : sum
 
             if accumulatedSize >= excessBytes {
-                break
-            }
-        }
-
-        return DeletePlan(candidates: candidates)
-    }
-
-    func sumExternalBytes(ids: [UUID]) throws -> Int {
-        guard !ids.isEmpty else { return 0 }
-
-        let batchSize = 900
-        var total: Int64 = 0
-
-        for batchStart in stride(from: 0, to: ids.count, by: batchSize) {
-            let batchEnd = min(batchStart + batchSize, ids.count)
-            let batch = Array(ids[batchStart..<batchEnd])
-            let placeholders = batch.map { _ in "?" }.joined(separator: ",")
-            let sql = """
-                SELECT COALESCE(SUM(size_bytes), 0)
-                FROM clipboard_items
-                WHERE storage_ref IS NOT NULL AND storage_ref <> '' AND deleted_at IS NULL
-                  AND id IN (\(placeholders))
-                """
-            let stmt = try prepare(sql)
-            for (index, id) in batch.enumerated() {
-                try stmt.bindText(id.uuidString, at: Int32(index + 1))
-            }
-            guard try stmt.step() else { continue }
-            total += max(0, stmt.columnInt64(0))
-        }
-
-        return Int(min(total, Int64(Int.max)))
-    }
-
-    func planCleanupExternalStorage(excessBytes: Int) throws -> DeletePlan {
-        try planCleanupExternalStorage(excessBytes: excessBytes, typeFilter: nil, excludingIDs: [])
-    }
-
-    func planCleanupExternalStorage(excessBytes: Int, typeFilter: ClipboardItemType?) throws -> DeletePlan {
-        try planCleanupExternalStorage(excessBytes: excessBytes, typeFilter: typeFilter, excludingIDs: [])
-    }
-
-    func planCleanupExternalStorage(
-        excessBytes: Int,
-        typeFilter: ClipboardItemType?,
-        excludingIDs: Set<UUID>
-    ) throws -> DeletePlan {
-        var sql = """
-            SELECT id, type, content_hash, last_used_at, size_bytes, storage_ref
-            FROM clipboard_items
-            WHERE is_pinned = 0 AND deleted_at IS NULL AND storage_ref IS NOT NULL
-        """
-        if typeFilter != nil {
-            sql += " AND type = ?"
-        }
-        sql += " AND storage_ref <> ''"
-        sql += " ORDER BY last_used_at ASC, id ASC"
-        let stmt = try prepare(sql)
-        if let typeFilter {
-            try stmt.bindText(typeFilter.rawValue, at: 1)
-        }
-
-        var candidates: [DeleteCandidate] = []
-        var accumulatedSize: Int64 = 0
-        let targetBytes = Int64(max(0, excessBytes))
-
-        while try stmt.step() {
-            guard let candidate = try parseDeleteCandidate(from: stmt),
-                  candidate.storageRef != nil else { continue }
-            if excludingIDs.contains(candidate.id) { continue }
-
-            candidates.append(candidate)
-            let size = max(Int64(0), Int64(candidate.sizeBytes))
-            accumulatedSize += size
-
-            if accumulatedSize >= targetBytes {
                 break
             }
         }

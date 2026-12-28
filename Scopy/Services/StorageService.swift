@@ -210,8 +210,6 @@ actor StorageService {
         var maxItems: Int = 10_000
         /// Limit on `total_size_bytes`, which counts inline and external payload bytes.
         var maxContentBytes: Int = 200 * 1024 * 1024
-        /// Limit on external payload bytes.
-        var maxExternalBytes: Int = 800 * 1024 * 1024
         var imagesOnly: Bool = false
         /// `nil` keeps items regardless of age.
         var maxAgeDays: Int?
@@ -1108,11 +1106,6 @@ actor StorageService {
         return updatedCount
     }
 
-    /// External payload bytes as maintained by triggers in `scopy_meta` (O(1)).
-    nonisolated func getExternalStorageSize() async throws -> Int {
-        try await repository.getExternalSize()
-    }
-
     /// Directory size, computable off the actor.
     nonisolated private static func calculateDirectorySize(at path: String) throws -> Int {
         let url = URL(fileURLWithPath: path)
@@ -1212,32 +1205,13 @@ actor StorageService {
         let cleanupImagesOnly = policy.imagesOnly
         let modeText = (mode == .full) ? "full" : "light"
         let maxItems = policy.maxItems
-        let maxLargeBytes = policy.maxExternalBytes
         ScopyLog.storage.info(
-            "Cleanup start: mode=\(modeText, privacy: .public) imagesOnly=\(cleanupImagesOnly, privacy: .public) maxItems=\(maxItems, privacy: .public) maxContentBytes=\(policy.maxContentBytes, privacy: .public) maxExternalBytes=\(maxLargeBytes, privacy: .public)"
+            "Cleanup start: mode=\(modeText, privacy: .public) imagesOnly=\(cleanupImagesOnly, privacy: .public) maxItems=\(maxItems, privacy: .public) maxContentBytes=\(policy.maxContentBytes, privacy: .public)"
         )
         var aggregateResult = CleanupResult.empty
 
-        // 0. Composite path (count + external): reduce duplicated DB scans and delete passes.
-        var currentCount = try await getItemCount()
-        if currentCount > maxItems {
-            let currentExternalSize = try await getExternalStorageSize()
-            if currentExternalSize > maxLargeBytes {
-                let compositeResult = try await cleanupCountAndExternalIfNeeded(
-                    currentCount: currentCount,
-                    externalSize: currentExternalSize,
-                    maxItems: maxItems,
-                    maxLargeBytes: maxLargeBytes,
-                    cleanupImagesOnly: cleanupImagesOnly
-                )
-                aggregateResult = aggregateResult.merging(compositeResult)
-                if !compositeResult.deletedItemIDs.isEmpty {
-                    currentCount = try await getItemCount()
-                }
-            }
-        }
-
         // 1. By count
+        let currentCount = try await getItemCount()
         if currentCount > maxItems {
             if cleanupImagesOnly {
                 ScopyLog.storage.info(
@@ -1300,30 +1274,9 @@ actor StorageService {
             }
         }
 
-        // 4. By space (large content / external storage)
-        let externalSize = try await getExternalStorageSize()
-        if externalSize > maxLargeBytes {
-            ScopyLog.storage.info(
-                "Cleanup external storage: currentBytes=\(externalSize, privacy: .public) maxBytes=\(maxLargeBytes, privacy: .public) imagesOnly=\(cleanupImagesOnly, privacy: .public)"
-            )
-            if cleanupImagesOnly {
-                let phaseResult = try await cleanupExternalStorage(
-                    targetBytes: maxLargeBytes,
-                    typeFilter: .image
-                )
-                aggregateResult = aggregateResult.merging(phaseResult)
-            } else {
-                let phaseResult = try await cleanupExternalStorage(
-                    targetBytes: maxLargeBytes,
-                    typeFilter: nil
-                )
-                aggregateResult = aggregateResult.merging(phaseResult)
-            }
-        }
-
         guard mode == .full else { return aggregateResult }
 
-        // 5. SQLite housekeeping
+        // 4. SQLite housekeeping
         // Only when the WAL has grown well past its steady-state size, so this stays off the
         // routine cleanup path. A truncating checkpoint is the operation that actually reclaims
         // it; the database is not in incremental-auto-vacuum mode, so `incremental_vacuum` was
@@ -1333,7 +1286,7 @@ actor StorageService {
             await repository.walCheckpointTruncate()
         }
 
-        // 6. Clean up orphaned files (files not referenced in database)
+        // 5. Clean up orphaned files (files not referenced in database)
         try await cleanupOrphanedFiles()
         try await cleanupOrphanedThumbnails()
         return aggregateResult
@@ -1537,53 +1490,6 @@ actor StorageService {
         }
     }
 
-    private func cleanupCountAndExternalIfNeeded(
-        currentCount: Int,
-        externalSize: Int,
-        maxItems: Int,
-        maxLargeBytes: Int,
-        cleanupImagesOnly: Bool
-    ) async throws -> CleanupResult {
-        let deleteCount = max(0, currentCount - maxItems)
-        let excessBytes = max(0, externalSize - maxLargeBytes)
-        guard deleteCount > 0 || excessBytes > 0 else { return .empty }
-
-        let countPlan: SQLiteClipboardRepository.DeletePlan
-        if deleteCount > 0 {
-            if cleanupImagesOnly {
-                countPlan = try await repository.planCleanupUnpinnedImages(limit: deleteCount)
-            } else {
-                countPlan = try await repository.planCleanupByCount(target: maxItems)
-            }
-        } else {
-            countPlan = .empty
-        }
-
-        let estimatedFreedByCount = try await repository.sumExternalBytes(ids: countPlan.ids)
-        let remainingExcess = max(0, excessBytes - estimatedFreedByCount)
-        let externalPlan: SQLiteClipboardRepository.DeletePlan
-        if remainingExcess > 0 {
-            externalPlan = try await repository.planCleanupExternalStorage(
-                excessBytes: remainingExcess,
-                typeFilter: cleanupImagesOnly ? .image : nil,
-                excludingIDs: Set(countPlan.ids)
-            )
-        } else {
-            externalPlan = .empty
-        }
-
-        let merged = SQLiteClipboardRepository.mergeDeletePlans([countPlan, externalPlan])
-        guard !merged.ids.isEmpty else { return .empty }
-
-        ScopyLog.storage.info(
-            "cleanupComposite: deleting \(merged.ids.count, privacy: .public) items (count=\(countPlan.ids.count, privacy: .public), external=\(externalPlan.ids.count, privacy: .public), files=\(merged.storageRefs.count, privacy: .public), remainingExcess=\(remainingExcess, privacy: .public))"
-        )
-        return try await applyDeletePlan(
-            merged,
-            logContext: "cleanupComposite"
-        )
-    }
-
     private func applyDeletePlan(
         _ plan: SQLiteClipboardRepository.DeletePlan,
         logContext: StaticString
@@ -1698,26 +1604,6 @@ actor StorageService {
         return try await applyDeletePlan(
             plan,
             logContext: "cleanupBySize"
-        )
-    }
-
-    /// Selects the oldest items until the size target is met and deletes them in one transaction.
-    private func cleanupExternalStorage(
-        targetBytes: Int,
-        typeFilter: ClipboardItemType?
-    ) async throws -> CleanupResult {
-        let currentSize = try await getExternalStorageSize()
-        if currentSize <= targetBytes { return .empty }
-
-        let excessBytes = currentSize - targetBytes
-        let plan = try await repository.planCleanupExternalStorage(excessBytes: excessBytes, typeFilter: typeFilter)
-        guard !plan.ids.isEmpty else { return .empty }
-        ScopyLog.storage.info(
-            "cleanupExternalStorage: deleting \(plan.ids.count, privacy: .public) items (files=\(plan.storageRefs.count, privacy: .public)) excessBytes=\(excessBytes, privacy: .public) type=\(String(describing: typeFilter), privacy: .public)"
-        )
-        return try await applyDeletePlan(
-            plan,
-            logContext: "cleanupExternalStorage"
         )
     }
 
