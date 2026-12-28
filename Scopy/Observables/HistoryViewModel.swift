@@ -1139,7 +1139,7 @@ final class HistoryViewModel {
     }
 
     func openContainingFolder(_ item: ClipboardItemDTO) async {
-        let urls = await Task.detached { Self.realFileURLs(for: item) }.value
+        let urls = await BlockingFileIO.run { Self.realFileURLs(for: item) }
         guard !urls.isEmpty else {
             reportActionFailure(message: String(localized: "No file to show in Finder"))
             return
@@ -1419,7 +1419,7 @@ final class HistoryViewModel {
         if let urls = try? await service.fileURLs(itemID: item.id), !urls.isEmpty {
             return urls
         }
-        return await Task.detached { FilePreviewSupport.fileURLs(from: item.plainText) }.value
+        return await BlockingFileIO.run { FilePreviewSupport.fileURLs(from: item.plainText) }
     }
 
     /// Reads the disk, so never on the main thread: a path may be on a volume that has stopped answering.

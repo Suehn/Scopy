@@ -917,13 +917,7 @@ actor ClipboardBackend {
 
     private func resolvedFileURLs(for item: ClipboardStoredItem, storage: StorageService) async -> [URL] {
         let payload = item.type == .file || item.type == .image ? await storage.loadPayloadData(for: item) : nil
-        // Checking a path on a disconnected network volume can block for a long time. A dispatch
-        // thread takes that wait, so neither this actor nor the shared task pool is held up.
-        return await withCheckedContinuation { continuation in
-            DispatchQueue.global(qos: .userInitiated).async {
-                continuation.resume(returning: Self.existingFileURLs(for: item, payload: payload))
-            }
-        }
+        return await BlockingFileIO.run { Self.existingFileURLs(for: item, payload: payload) }
     }
 
     nonisolated private static func existingFileURLs(for item: ClipboardStoredItem, payload: Data?) -> [URL] {

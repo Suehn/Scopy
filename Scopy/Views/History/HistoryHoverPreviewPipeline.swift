@@ -215,9 +215,7 @@ enum HistoryHoverPreviewPipeline {
         request: Request,
         getImageData: @escaping @MainActor () async -> Data? = { nil },
         readTextFile: @escaping (URL, Int) async -> String? = { url, maxBytes in
-            await runBudgetedDetached(using: userFileTaskPool, priority: .utility) {
-                FilePreviewSupport.readTextFile(url: url, maxBytes: maxBytes)
-            } ?? nil
+            await readUserFile { FilePreviewSupport.readTextFile(url: url, maxBytes: maxBytes) } ?? nil
         },
         isCurrent: @escaping @MainActor () -> Bool,
         emit: @escaping @MainActor (Event) -> Void
@@ -399,9 +397,7 @@ enum HistoryHoverPreviewPipeline {
         guard !Task.isCancelled, isCurrent() else { return }
 
         let path = previewInfo.url.path
-        let exists = await runBudgetedDetached(using: userFileTaskPool, priority: .userInitiated) {
-            FileManager.default.fileExists(atPath: path)
-        }
+        let exists = await readUserFile { FileManager.default.fileExists(atPath: path) }
         guard !Task.isCancelled, isCurrent(), let exists else { return }
         emit(.fileAvailability(exists))
         guard exists else { return }
@@ -412,38 +408,38 @@ enum HistoryHoverPreviewPipeline {
         }
 
         if previewInfo.kind == .image {
-            let pixelSize = await runBudgetedDetached(using: userFileTaskPool, priority: .userInitiated) {
-                HoverPreviewLoader.displayPixelSize(fromFileAtPath: path)
-            } ?? nil
+            let pixelSize = await readUserFile { HoverPreviewLoader.displayPixelSize(fromFileAtPath: path) } ?? nil
             guard !Task.isCancelled, isCurrent() else { return }
             if let pixelSize { emit(.imagePixelSize(pixelSize)) }
         }
 
         // Hover uses a QuickLook still; the live QuickLook view belongs to a pinned window.
-        let sendable = await runBudgetedDetached(using: userFileTaskPool, priority: .userInitiated) { () async -> SendableCGImage? in
-            let cgImage: CGImage?
-            switch previewInfo.kind {
-            case .image:
-                cgImage = HoverPreviewLoader.makePreviewCGImage(
-                    fromFileAtPath: previewInfo.url.path,
+        let sendable: SendableCGImage?
+        switch previewInfo.kind {
+        case .image:
+            sendable = await readUserFile {
+                HoverPreviewLoader.makePreviewCGImage(
+                    fromFileAtPath: path,
                     targetWidthPixels: plan.targetWidthPixels,
                     maxLongSidePixels: plan.maxLongSidePixels
-                )
-            case .video:
-                cgImage = FilePreviewSupport.makeVideoPreviewCGImage(
+                ).map(SendableCGImage.init)
+            } ?? nil
+        case .video:
+            sendable = await readUserFile {
+                FilePreviewSupport.makeVideoPreviewCGImage(
                     from: previewInfo.url,
                     maxSidePixels: plan.maxLongSidePixels
-                )
-            case .other:
-                cgImage = await FilePreviewSupport.makeQuickLookPreviewCGImage(
+                ).map(SendableCGImage.init)
+            } ?? nil
+        case .other:
+            sendable = await runBudgetedDetached(using: userFileTaskPool, priority: .userInitiated) {
+                await FilePreviewSupport.makeQuickLookPreviewCGImage(
                     from: previewInfo.url,
                     maxSidePixels: plan.quickLookMaxSidePixels,
                     scale: scale
-                )
-            }
-            guard let cgImage else { return nil }
-            return SendableCGImage(image: cgImage)
-        } ?? nil
+                ).map(SendableCGImage.init)
+            } ?? nil
+        }
 
         let cgImage = sendable?.image
         guard !Task.isCancelled, isCurrent() else { return }
@@ -453,7 +449,7 @@ enum HistoryHoverPreviewPipeline {
         emit(.image(cgImage))
 
         guard cgImage == nil else { return }
-        let icon = await runBudgetedDetached(using: userFileTaskPool, priority: .userInitiated) {
+        let icon = await readUserFile {
             FilePreviewSupport.fileIcon(for: previewInfo.url, sidePixels: fileIconSidePixels).map(SendableCGImage.init)
         } ?? nil
         guard !Task.isCancelled, isCurrent(), let icon else { return }
@@ -640,6 +636,13 @@ enum HistoryHoverPreviewPipeline {
                     ScrollPerformanceProfile.recordTiming(name: "hover.markdown_render_ms", elapsedMs: elapsedMs)
                 }
             }
+        }
+    }
+
+    /// Reads one of the user's files, which may be on a volume that has stopped answering.
+    private static func readUserFile<T: Sendable>(_ read: @escaping @Sendable () -> T) async -> T? {
+        await runBudgetedDetached(using: userFileTaskPool, priority: .userInitiated) {
+            await BlockingFileIO.run(read)
         }
     }
 
